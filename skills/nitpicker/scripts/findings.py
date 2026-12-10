@@ -209,7 +209,12 @@ _PEM_RE = re.compile(
 # run from each one, 1.4 s for 16 KB. The lookbehind admits one start per run
 # and matches the same addresses; a leading `.`, `+` or `-` glued to one is now
 # replaced with it.
-_EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]+@(?![vV]?\d)[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b")
+#
+# The domain is `[\w-](?:[\w-]|\.(?!\.))*`, not `[\w-]+(?:\.[\w-]+)*`: the same
+# labels (no empty one, so no `..`), read one character at a time instead of
+# through a quantifier nested in a repeated group, which opengrep's regex-dos rule
+# flags by shape.
+_EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]+@(?![vV]?\d)[\w-](?:[\w-]|\.(?!\.))*\.[A-Za-z]{2,}\b")
 
 
 def _mask(token: str) -> str:

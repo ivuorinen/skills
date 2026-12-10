@@ -122,8 +122,11 @@ LANGUAGES = {
 # Declaration shapes for the non-Python fallback. Python uses `ast`; everything
 # else gets one regex per family, which finds declarations well enough to give a
 # candidate an enclosing name and deliberately does not pretend to be a parser.
+# The modifier run is `(?:modifier\s|\s)*`, not `(?:modifier\s+)*`: the same
+# matches, without a quantifier nested in a repeated group, which opengrep's
+# regex-dos rule flags by shape.
 _DECL = re.compile(
-    r"^\s*(?:export\s+(?:default\s+)?)?(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*"
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:(?:public|private|protected|static|async)\s|\s)*"
     r"(?:function|class|interface|type|struct|enum|trait|impl|def|fn|func|const|resource|module|job)"
     r"\s+[\"']?([A-Za-z_$][\w$.-]*)"
 )

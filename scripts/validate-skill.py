@@ -650,11 +650,18 @@ def _alias_errors(skill_md: Path, skill_body: str, table_cmds: set[str]) -> list
 # so does a quoted path, because the closing quote separates name and subcommand.
 # Global options may sit between the name and the subcommand (`findings.py --root
 # x list`); requiring the subcommand directly after the name let that bare,
-# unresolvable form pass (audit-bc3ed860). The option run is bounded, like the
-# env run in _UNSAFE_SHELL_RE, so the repeat cannot backtrack catastrophically.
-_BARE_FINDINGS_CLI = re.compile(
-    r"(?<![/\w])findings\.py`?(?:\s+--?[\w-]+(?:[= ][^\s`]+)?){0,8}\s+"
-    r"(?:new|resolve|list|show|validate|index|export|recheck|baseline|migrate|migrate-resolved)\b"
+# unresolvable form pass (audit-bc3ed860). _is_bare_findings_call walks the
+# options with the three patterns below. One regex with a repeated option group
+# let a space-separated value also read as the next option (`--a --b`), so each
+# option doubled the paths tried: 400 lines of ten options took 2.4 s, and
+# opengrep's regex-dos rule flagged it. Here an option-shaped token is always an
+# option, so each token is read one way. The walk stops after sixteen options:
+# that regex took eight option-value pairs, and a value may look like an option.
+_FINDINGS_NAME = re.compile(r"(?<![/\w])findings\.py`?")
+_FINDINGS_OPTION = re.compile(r"\s+--?[\w-]+(?:=[^\s`]+)?")
+_FINDINGS_VALUE = re.compile(r" (?!--?[\w-]+(?:[\s=`]|$))[^\s`]+")
+_FINDINGS_SUBCOMMAND = re.compile(
+    r"\s+(?:new|resolve|list|show|validate|index|export|recheck|baseline|migrate|migrate-resolved)\b"
 )
 # The findings store accepts only these; a domain severity guide inventing a
 # level describes findings that cannot be filed.
@@ -678,6 +685,31 @@ def _conventions_headings(commands_dir: Path) -> set[str] | None:
     except OSError:
         return None
     return {m.group(2) for ln in lines if (m := _HEADING.match(ln)) and len(m.group(1)) == 2}
+
+
+def _is_bare_findings_call(command: str) -> bool:
+    """True when a `findings.py` without a path is followed by a subcommand.
+
+    Up to sixteen global options may come between them, each optionally with a
+    value (`--root=x` or `--root x`). The subcommand is checked before a value is
+    taken, so `--json list` reads `list` as the subcommand.
+    """
+    for name in _FINDINGS_NAME.finditer(command):
+        pos = name.end()
+        for _ in range(16):
+            if _FINDINGS_SUBCOMMAND.match(command, pos):
+                return True
+            option = _FINDINGS_OPTION.match(command, pos)
+            if option is None:
+                break
+            pos = option.end()
+            value = _FINDINGS_VALUE.match(command, pos)
+            if value and not _FINDINGS_SUBCOMMAND.match(command, pos):
+                pos = value.end()
+        else:
+            if _FINDINGS_SUBCOMMAND.match(command, pos):
+                return True
+    return False
 
 
 def _bare_findings_cli_errors(text: str) -> list[str]:
@@ -704,7 +736,7 @@ def _bare_findings_cli_errors(text: str) -> list[str]:
         f"line {lineno}: bare `findings.py` call does not resolve outside the skill "
         'directory — use python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py"'
         for lineno, command in commands
-        if _BARE_FINDINGS_CLI.search(command)
+        if _is_bare_findings_call(command)
     ]
 
 
