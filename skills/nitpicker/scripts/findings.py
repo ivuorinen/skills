@@ -210,11 +210,16 @@ _PEM_RE = re.compile(
 # and matches the same addresses; a leading `.`, `+` or `-` glued to one is now
 # replaced with it.
 #
-# The domain is `[\w-](?:[\w-]|\.(?!\.))*`, not `[\w-]+(?:\.[\w-]+)*`: the same
-# labels (no empty one, so no `..`), read one character at a time instead of
+# The domain is `[\w-](?:[\w-]|\.(?!\.)){0,252}`, not `[\w-]+(?:\.[\w-]+)*`: the
+# same labels (no empty one, so no `..`), read one character at a time instead of
 # through a quantifier nested in a repeated group, which opengrep's regex-dos rule
-# flags by shape.
-_EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]+@(?![vV]?\d)[\w-](?:[\w-]|\.(?!\.))*\.[A-Za-z]{2,}\b")
+# flags. The bound is DNS's 253-character name limit. Unbounded, the per-character
+# group kept backtracking state for every character, and a 1 MB domain on
+# `new --body -` held 117 MiB; bounded it holds 35 KiB. A longer run is not an
+# address and is left as it is.
+_EMAIL_RE = re.compile(
+    r"(?<![\w.+-])[\w.+-]+@(?![vV]?\d)[\w-](?:[\w-]|\.(?!\.)){0,252}\.[A-Za-z]{2,}\b"
+)
 
 
 def _mask(token: str) -> str:

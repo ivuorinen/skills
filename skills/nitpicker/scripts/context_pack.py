@@ -122,13 +122,15 @@ LANGUAGES = {
 # Declaration shapes for the non-Python fallback. Python uses `ast`; everything
 # else gets one regex per family, which finds declarations well enough to give a
 # candidate an enclosing name and deliberately does not pretend to be a parser.
-# The modifier run is `(?:modifier\s|\s)*`, not `(?:modifier\s+)*`: the same
-# matches, without a quantifier nested in a repeated group, which opengrep's
-# regex-dos rule flags by shape.
+# It runs on the line with its whitespace collapsed to single spaces (see
+# _regex_symbols), so every separator is one literal space. `(?:modifier\s+)*`
+# nests a quantifier in a repeated group, which opengrep's regex-dos rule flags;
+# `(?:modifier\s|\s)*` avoids that but lets a long whitespace run split many
+# ways (16,000 spaces took 11 s).
 _DECL = re.compile(
-    r"^\s*(?:export\s+(?:default\s+)?)?(?:(?:public|private|protected|static|async)\s|\s)*"
+    r"(?:export (?:default )?)?(?:(?:public|private|protected|static|async) )*"
     r"(?:function|class|interface|type|struct|enum|trait|impl|def|fn|func|const|resource|module|job)"
-    r"\s+[\"']?([A-Za-z_$][\w$.-]*)"
+    r" [\"']?([A-Za-z_$][\w$.-]*)"
 )
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -618,7 +620,7 @@ def _regex_symbols(source: str) -> list[tuple[str, int, int]]:
     starts: list[tuple[str, int]] = []
     lines = _lines(source)
     for index, line in enumerate(lines, start=1):
-        match = _DECL.match(line)
+        match = _DECL.match(" ".join(line.split()))
         if match:
             starts.append((match.group(1), index))
     total = len(lines)
