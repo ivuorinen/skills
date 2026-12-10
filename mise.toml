@@ -4,4 +4,11 @@ uv = "0.13.13"
 ruff = "0.17.6"
 "npm:pyright" = "1.1.414"
 prek = "0.6.0"
-opengrep = "1.33.1"
+# github: backend, not the registry's aqua:opengrep/opengrep: opengrep 2.x renamed
+# its Linux assets (opengrep_manylinux_* became opengrep_linux_*) and the
+# aqua-registry recipe has no override for >= 2.0.0, so mise cannot resolve 2.x
+# for Linux through it. The aqua recipe verified opengrep's cosign signature; the
+# github: backend verifies GitHub's release attestation instead, and mise.lock
+# pins each asset's checksum. Return to `opengrep = "<version>"` once
+# aqua-registry supports 2.x.
+"github:opengrep/opengrep" = "2.1.0"

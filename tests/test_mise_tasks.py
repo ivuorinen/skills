@@ -51,7 +51,7 @@ FORMER_TARGETS = {
 # pyright runs on node, and mise's npm backend never installs node for an npm: tool.
 # Names only: the versions live in mise.toml, where Renovate's mise manager moves
 # them, and a copy here failed every tool bump (#174, #175, #177, #178).
-TOOLS = {"node", "uv", "ruff", "npm:pyright", "prek", "opengrep"}
+TOOLS = {"node", "uv", "ruff", "npm:pyright", "prek", "github:opengrep/opengrep"}
 # An exact release, never a range, `latest` or a bare major: CI installs with
 # MISE_LOCKED=1 whatever this resolves to.
 EXACT_VERSION = re.compile(r"\d+(\.\d+)+")
