@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 from pathlib import Path
 from typing import ClassVar
 
@@ -3786,6 +3787,20 @@ def test_redact_is_linear_on_dotless_jwt_fragments():
 )
 def test_email_redaction_matches_the_same_addresses(text, expected):
     assert findings.redact(text) == expected
+
+
+def test_email_redaction_holds_bounded_memory_on_a_long_domain():
+    """A per-character domain group kept backtracking state for every character:
+    a 1 MB domain held 117 MiB. The 253-character DNS bound caps it."""
+    body = "x@" + "a" * 1_000_000 + ".com"
+    tracemalloc.start()
+    try:
+        findings.redact(body)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 16 * 1024 * 1024
+    assert findings.redact("x@" + "a" * 240 + ".com") == "<email>"
 
 
 class TestStoreLockDeadline:
