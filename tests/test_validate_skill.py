@@ -3,6 +3,7 @@
 import re
 import runpy
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -466,6 +467,8 @@ class TestCommandValidation:
             "findings.py --root x list",
             "findings.py --root=docs/audit/findings show abc",
             "findings.py -v --root x resolve abc",
+            # A flag with no value: the subcommand must not be read as its value.
+            "findings.py --json list",
         ],
     )
     def test_bare_findings_cli_with_options_before_the_subcommand_rejected(self, tmp_path, call):
@@ -474,6 +477,20 @@ class TestCommandValidation:
         bad = _cmd("alpha") + f"\nRun `{call}`.\n"
         errors = _run_commands(tmp_path, {"alpha.md": bad, "beta.md": _cmd("beta")})
         assert _has(errors, "line 9: bare `findings.py` call"), call
+
+    @pytest.mark.parametrize(("flags", "bare"), [(16, True), (17, False)])
+    def test_bare_findings_cli_option_walk_stops_after_sixteen(self, flags, bare):
+        """The single regex took eight option-value pairs, and a value may look
+        like an option, so sixteen option-shaped tokens are still one call."""
+        assert _mod._is_bare_findings_call("findings.py" + " --a" * flags + " list") is bare
+
+    def test_bare_findings_cli_check_reads_each_option_once(self):
+        """A space-separated value that also read as the next option doubled the
+        paths per option: 400 such lines took 2.4 s under the single regex."""
+        text = ("findings.py" + " --a --b" * 5 + " zz\n") * 400
+        start = time.monotonic()
+        assert _mod._bare_findings_cli_errors(text) == []
+        assert time.monotonic() - start < 1.0
 
     def test_findings_cli_with_a_path_or_named_without_a_subcommand_passes(self, tmp_path):
         ok = _cmd("alpha") + (
