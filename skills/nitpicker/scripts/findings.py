@@ -210,16 +210,12 @@ _PEM_RE = re.compile(
 # and matches the same addresses; a leading `.`, `+` or `-` glued to one is now
 # replaced with it.
 #
-# The domain is `[\w-](?:[\w-]|\.(?!\.)){0,252}`, not `[\w-]+(?:\.[\w-]+)*`: the
-# same labels (no empty one, so no `..`), read one character at a time instead of
-# through a quantifier nested in a repeated group, which opengrep's regex-dos rule
-# flags. The bound is DNS's 253-character name limit. Unbounded, the per-character
-# group kept backtracking state for every character, and a 1 MB domain on
-# `new --body -` held 117 MiB; bounded it holds 35 KiB. A longer run is not an
-# address and is left as it is.
-_EMAIL_RE = re.compile(
-    r"(?<![\w.+-])[\w.+-]+@(?![vV]?\d)[\w-](?:[\w-]|\.(?!\.)){0,252}\.[A-Za-z]{2,}\b"
-)
+# The pattern stops at the `@` and only looks ahead at the domain; `_mask_emails`
+# finds where the address ends. One pattern for both, `[\w-]+(?:\.[\w-]+)*`,
+# nests a quantifier in a repeated group, which opengrep's regex-dos rule flags
+# and which keeps backtracking state for every repetition.
+_EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]+@(?![vV]?\d)(?=([\w-][\w.-]*))")
+_DOMAIN_RE = re.compile(r"[\w.-]*\.[A-Za-z]{2,}\b")
 
 
 def _mask(token: str) -> str:
@@ -228,11 +224,25 @@ def _mask(token: str) -> str:
     return f"{token[:4]}***{token[-4:]}" if len(token) > 8 else "[REDACTED]"
 
 
+def _mask_emails(text: str) -> str:
+    kept: list[str] = []
+    end = 0
+    for match in _EMAIL_RE.finditer(text):
+        if match.start() < end:
+            continue  # inside the domain of the address just masked
+        # No label is empty, so the domain ends at the first `..`.
+        domain = _DOMAIN_RE.match(match[1].partition("..")[0])
+        if domain:
+            kept += text[end : match.start()], "<email>"
+            end = match.end() + domain.end()
+    return "".join(kept) + text[end:]
+
+
 def redact(text: str) -> str:
     """Strip credentials and email addresses from text bound for the store."""
     text = _PEM_RE.sub("[REDACTED PRIVATE KEY]", text)
     text = _SECRET_RE.sub(lambda m: _mask(m.group()), text)
-    return _EMAIL_RE.sub("<email>", text)
+    return _mask_emails(text)
 
 
 # In-store .gitattributes: written by findings.py in its own domain so it never

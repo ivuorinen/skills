@@ -3783,6 +3783,12 @@ def test_redact_is_linear_on_dotless_jwt_fragments():
         ("mail foo.bar@example.com.", "mail <email>."),
         ("checkout@v4.1.1", "checkout@v4.1.1"),
         ("a.b@example.org,c@example.net", "<email>,<email>"),
+        ("ask bob@example.com...maybe", "ask <email>...maybe"),
+        ("a@b..com", "a@b..com"),
+        ("a@b.com.v2", "<email>.v2"),
+        ("a@b.com-x", "<email>-x"),
+        ("a@b@c.com", "a@<email>"),
+        ("a@b.com@c@d.com", "<email>@<email>"),
     ],
 )
 def test_email_redaction_matches_the_same_addresses(text, expected):
@@ -3790,17 +3796,17 @@ def test_email_redaction_matches_the_same_addresses(text, expected):
 
 
 def test_email_redaction_holds_bounded_memory_on_a_long_domain():
-    """A per-character domain group kept backtracking state for every character:
-    a 1 MB domain held 117 MiB. The 253-character DNS bound caps it."""
+    """A domain matched through a repeated group kept backtracking state per
+    repetition: 117 MiB for this 1 MB one. It is redacted whole, at any length."""
     body = "x@" + "a" * 1_000_000 + ".com"
     tracemalloc.start()
     try:
-        findings.redact(body)
+        redacted = findings.redact(body)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
+    assert redacted == "<email>"
     assert peak < 16 * 1024 * 1024
-    assert findings.redact("x@" + "a" * 240 + ".com") == "<email>"
 
 
 class TestStoreLockDeadline:
