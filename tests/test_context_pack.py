@@ -12,6 +12,7 @@ import os
 import runpy
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -368,6 +369,28 @@ def test_python_syntax_error_falls_back_to_the_regex_outline():
 
 def test_non_python_uses_the_declaration_regex():
     assert [n for n, _, _ in cp.symbols_of(Path("m.js"), JS)] == ["alpha", "Beta"]
+
+
+@pytest.mark.parametrize(
+    ("line", "name"),
+    [
+        ("export default async function alpha() {}", "alpha"),
+        ("  public  static\tasync  function beta() {", "beta"),
+        ("\tprivate static class Gamma {", "Gamma"),
+        ("export\t default\u00a0class 'delta'", "delta"),
+        ("export async  public fn epsilon()", "epsilon"),
+    ],
+)
+def test_regex_outline_names_a_declaration_after_any_modifier_run(line, name):
+    assert [n for n, _, _ in cp.symbols_of(Path("m.js"), line + "\n")] == [name]
+
+
+def test_regex_outline_reads_a_long_whitespace_line_in_linear_time():
+    """A `\\s` alternative beside the leading `\\s*` split a blank run many ways:
+    16,000 spaces took 11 s."""
+    start = time.monotonic()
+    assert cp.symbols_of(Path("m.js"), " " * 200_000 + "\nfunction alpha() {}\n")[0][0] == "alpha"
+    assert time.monotonic() - start < 1.0
 
 
 def test_regex_outline_ends_a_symbol_at_the_next_declaration():

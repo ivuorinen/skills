@@ -51,6 +51,7 @@ import subprocess  # nosec B404
 import sys
 import tempfile
 import time
+from itertools import pairwise
 from pathlib import Path
 from typing import IO
 
@@ -206,10 +207,15 @@ _PEM_RE = re.compile(
 #
 # security-6bfd9bed: the opener was `\b`, which restarts at every word boundary
 # inside a long `[\w.+-]` run — `a.a.a.…` with no `@` rescanned the rest of the
-# run from each one, 1.4 s for 16 KB. The lookbehind admits one start per run
-# and matches the same addresses; a leading `.`, `+` or `-` glued to one is now
-# replaced with it.
-_EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]+@(?![vV]?\d)[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b")
+# run from each one, 1.4 s for 16 KB. `_mask_emails` takes each run whole, so it
+# is read once; a leading `.`, `+` or `-` glued to an address is replaced with it.
+#
+# An address is a run, one `@`, and a domain at the start of the next run. One
+# pattern for all three nests a quantifier in a repeated group
+# (`[\w-]+(?:\.[\w-]+)*`), which opengrep's regex-dos rule flags, or retries the
+# local part from every position, which CodeQL's polynomial-redos rule flags.
+_RUN_RE = re.compile(r"[\w.+-]+")
+_DOMAIN_RE = re.compile(r"^(?![vV]?\d)[\w-][\w.-]*\.[A-Za-z]{2,}\b")
 
 
 def _mask(token: str) -> str:
@@ -218,11 +224,26 @@ def _mask(token: str) -> str:
     return f"{token[:4]}***{token[-4:]}" if len(token) > 8 else "[REDACTED]"
 
 
+def _mask_emails(text: str) -> str:
+    kept: list[str] = []
+    end = 0
+    for local, after in pairwise(_RUN_RE.finditer(text)):
+        # A run before `end` is the domain of the address just masked.
+        if local.start() < end or text[local.end() : after.start()] != "@":
+            continue
+        # No label is empty, so the domain ends at the first `..`.
+        domain = _DOMAIN_RE.match(after[0].partition("..")[0])
+        if domain:
+            kept += text[end : local.start()], "<email>"
+            end = after.start() + domain.end()
+    return "".join(kept) + text[end:]
+
+
 def redact(text: str) -> str:
     """Strip credentials and email addresses from text bound for the store."""
     text = _PEM_RE.sub("[REDACTED PRIVATE KEY]", text)
     text = _SECRET_RE.sub(lambda m: _mask(m.group()), text)
-    return _EMAIL_RE.sub("<email>", text)
+    return _mask_emails(text)
 
 
 # In-store .gitattributes: written by findings.py in its own domain so it never

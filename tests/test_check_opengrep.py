@@ -443,8 +443,8 @@ def test_opengrep_is_pinned_by_mise_and_locked():
     number, which Renovate moves (#175 failed on a copy)."""
     tools = tomllib.loads((REPO_ROOT / "mise.toml").read_text(encoding="utf-8"))["tools"]
     lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
-    entry = lock["tools"]["opengrep"][0]
-    assert entry["version"] == tools["opengrep"]
+    entry = lock["tools"]["github:opengrep/opengrep"][0]
+    assert entry["version"] == tools["github:opengrep/opengrep"]
     assert entry["platforms.linux-x64"]["checksum"].startswith("sha256:")
     workflow = (REPO_ROOT / ".github/workflows/validate-skills.yml").read_text(encoding="utf-8")
     assert "OPENGREP_VERSION" not in workflow
