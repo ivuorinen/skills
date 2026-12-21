@@ -874,9 +874,10 @@ def _validate_store(args: dict) -> str:
 @tool(
     "np_context_pack",
     "Return a bounded repository context pack: file coordinates, line ranges, enclosing "
-    "symbols and match reasons — never file bodies. Modes: 'inventory' (what exists, no "
-    "source), 'symbols' (declaration outlines), 'diff' (changed hunks plus the symbol "
-    "enclosing each), 'evidence' (smallest ranges matching `goal`, packed to "
+    "symbols and match reasons — never file bodies. Modes: 'inventory' (what exists, and "
+    "under `formatters` the project's configured format entry points, read from config "
+    "and never run; no source), 'symbols' (declaration outlines), 'diff' (changed hunks "
+    "plus the symbol enclosing each), 'evidence' (smallest ranges matching `goal`, packed to "
     "`budget_tokens`). Use this to decide what to open. Re-read the original source at "
     "the returned ranges before filing a finding — a pack locates evidence, it is not "
     "evidence. Set `self_test: true` to run the known-positive controls that prove the "

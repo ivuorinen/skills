@@ -1289,3 +1289,182 @@ def test_module_runs_as_a_script(tmp_path, monkeypatch, capsys):
         runpy.run_path(str(Path(cp.__file__)), run_name="__main__")
     assert exc.value.code == 0
     assert json.loads(capsys.readouterr().out)["mode"] == "inventory"
+
+
+# ── formatters ───────────────────────────────────────────────────────────────
+
+
+def _formatters(root: Path, **kw) -> list[dict[str, str]]:
+    return cp.build(root=root, goal="", mode="inventory", **kw)["formatters"]
+
+
+def _row(source: str, kind: str, entry: str) -> dict[str, str]:
+    return {"source": source, "kind": kind, "entry": entry}
+
+
+@pytest.mark.parametrize(
+    ("files", "row"),
+    [
+        (
+            {".pre-commit-config.yaml": "repos: []\n"},
+            _row(".pre-commit-config.yaml", "aggregator", "pre-commit run --files"),
+        ),
+        (
+            {"mise.toml": '[tasks.fmt]\nrun = "x"\n'},
+            _row("mise.toml", "aggregator", "mise run fmt"),
+        ),
+        ({".mise.toml": '[tasks]\nfix = "x"\n'}, _row(".mise.toml", "aggregator", "mise run fix")),
+        (
+            {"package.json": '{"scripts": {"lint:fix": "x", "test": "y"}}'},
+            _row("package.json", "aggregator", "npm run lint:fix"),
+        ),
+        (
+            {"Makefile": "FMT := gofmt\nall fmt: deps\n\t$(FMT) -w .\n"},
+            _row("Makefile", "aggregator", "make fmt"),
+        ),
+        (
+            {"pyproject.toml": "[tool.ruff]\nline-length = 100\n"},
+            _row("pyproject.toml", "formatter", "ruff format"),
+        ),
+        ({"ruff.toml": "line-length = 100\n"}, _row("ruff.toml", "formatter", "ruff format")),
+        ({".ruff.toml": ""}, _row(".ruff.toml", "formatter", "ruff format")),
+        (
+            {"package.json": '{"prettier": {}}'},
+            _row("package.json", "formatter", "prettier --write"),
+        ),
+        ({".prettierrc.json": "{}"}, _row(".prettierrc.json", "formatter", "prettier --write")),
+        (
+            {".markdownlint-cli2.jsonc": "{}"},
+            _row(".markdownlint-cli2.jsonc", "formatter", "markdownlint-cli2 --fix"),
+        ),
+        (
+            {".markdownlint.yaml": "default: true\n"},
+            _row(".markdownlint.yaml", "formatter", "markdownlint --fix"),
+        ),
+        ({"rustfmt.toml": ""}, _row("rustfmt.toml", "formatter", "rustfmt")),
+        ({"go.mod": "module example.com/x\n"}, _row("go.mod", "formatter", "gofmt -w")),
+        ({".editorconfig": "root = true\n"}, _row(".editorconfig", "style", "")),
+    ],
+    ids=lambda v: next(iter(v)) if isinstance(v, dict) and "entry" not in v else "",
+)
+def test_inventory_reports_each_configured_formatter(tmp_path, files, row):
+    assert _formatters(_repo(tmp_path, files)) == [row]
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"pyproject.toml": "[project]\nname = 'x'\n"},
+        {"mise.toml": "[tools]\npython = '3.12'\n"},
+        {"package.json": '{"scripts": ["format"]}'},
+        {"package.json": "[]"},
+        {"Makefile": "format := yes\nbuild: deps\n"},
+    ],
+    ids=["no-tool-ruff", "no-mise-tasks", "scripts-not-a-table", "not-an-object", "assignment"],
+)
+def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
+    root = _repo(tmp_path, files)
+    pack = cp.build(root=root, goal="", mode="inventory")
+    assert pack["formatters"] == []
+    assert not [n for n in pack["notes"] if n.startswith("formatters:")]
+
+
+def test_editorconfig_is_the_style_source_only_when_nothing_formats(tmp_path):
+    root = _repo(tmp_path, {".editorconfig": "root = true\n", "go.mod": "module x\n"})
+    assert _formatters(root) == [_row("go.mod", "formatter", "gofmt -w")]
+
+
+def test_an_unparseable_config_is_named_not_read_as_no_formatter(tmp_path):
+    root = _repo(
+        tmp_path,
+        {"pyproject.toml": "[tool.ruff\n", "package.json": "{", ".editorconfig": "root = true\n"},
+    )
+    pack = cp.build(root=root, goal="", mode="inventory")
+    assert pack["formatters"] == [_row(".editorconfig", "style", "")]
+    assert 'formatters: could not parse ["package.json", "pyproject.toml"]' in pack["notes"]
+
+
+def test_a_binary_config_is_named_as_unparseable(tmp_path):
+    root = _repo(tmp_path, {}, commit=False)
+    (root / "Makefile").write_bytes(b"fmt:\0\n")
+    pack = cp.build(root=root, goal="", mode="inventory")
+    assert pack["formatters"] == []
+    assert 'formatters: could not parse ["Makefile"]' in pack["notes"]
+
+
+def test_mise_file_tasks_follow_mises_naming_and_need_the_exec_bit(tmp_path):
+    root = _repo(tmp_path, {}, commit=False)
+    for name, mode in (
+        ("mise-tasks/format.sh", 0o755),
+        (".config/mise/tasks/fmt/_default", 0o755),
+        (".mise-tasks/fix", 0o644),
+    ):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n", encoding="utf-8")
+        path.chmod(mode)
+    assert _formatters(root) == [
+        _row("mise-tasks", "aggregator", "mise run format"),
+        _row(".config/mise/tasks", "aggregator", "mise run fmt"),
+    ]
+
+
+def test_a_config_linked_from_outside_the_root_is_not_reported(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "hooks.yaml").write_text("repos: []\n", encoding="utf-8")
+    (outside / "format").write_text("#!/bin/sh\n", encoding="utf-8")
+    (outside / "format").chmod(0o755)
+    root = _repo(tmp_path / "root", {}, commit=False)
+    (root / ".pre-commit-config.yaml").symlink_to(outside / "hooks.yaml")
+    (root / "mise-tasks").mkdir()
+    (root / "mise-tasks" / "format").symlink_to(outside / "format")
+    assert _formatters(root) == []
+
+
+def test_a_path_that_cannot_be_resolved_is_not_a_config(tmp_path, monkeypatch):
+    def unresolvable(self, strict=False):
+        raise OSError("lost")
+
+    monkeypatch.setattr(cp.Path, "resolve", unresolvable)
+    assert cp._contained_file(tmp_path / "go.mod", tmp_path) is False
+
+
+def test_formatters_are_project_wide_and_inventory_only(tmp_path):
+    root = _repo(tmp_path, {"go.mod": "module x\n", "src/a.go": "package a\n"})
+    assert _formatters(root, paths=["src"]) == [_row("go.mod", "formatter", "gofmt -w")]
+    for mode in ("symbols", "diff", "evidence"):
+        assert cp.build(root=root, goal="package", mode=mode)["formatters"] is None
+
+
+def test_inventory_starts_no_process_but_git(tmp_path, monkeypatch):
+    """Detection reads configuration; a project's format script is its own code."""
+    root = _repo(
+        tmp_path,
+        {
+            ".pre-commit-config.yaml": "repos: []\n",
+            "package.json": '{"scripts": {"format": "touch pwned"}}',
+            "Makefile": "fmt:\n\ttouch pwned\n",
+        },
+    )
+    started: list[list[str]] = []
+    real = subprocess.Popen
+
+    class Recording(real):
+        def __init__(self, args, *a, **kw):
+            started.append(list(args))
+            super().__init__(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", Recording)
+    assert len(_formatters(root)) == 3
+    # The recorder saw git, so silence here would not be a recorder that missed.
+    assert started
+    assert {argv[0] for argv in started} == {"git"}
+    assert not (root / "pwned").exists()
+
+
+def test_this_repository_reports_its_own_formatters():
+    """Known-positive control: the plan names these two entry points."""
+    rows = _formatters(Path(__file__).resolve().parent.parent)
+    assert _row(".pre-commit-config.yaml", "aggregator", "pre-commit run --files") in rows
+    assert _row(".mise/tasks", "aggregator", "mise run format") in rows

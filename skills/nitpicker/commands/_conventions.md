@@ -183,6 +183,29 @@ Severity reflects actual risk, never preference.
   to be made whose name looks like an address or a credential. Never send a part of
   them: the step would read `current` after one of the others had changed, where one
   without anchors reads `unverified` to the next run.
+- **Format with the project's own tools.** After a run writes files, it runs
+  the project's formatter on exactly those files, then its linters, and never
+  spends an edit on whitespace, indentation, wrapping or list numbering a
+  formatter produces. The formatters are `inventory`'s `formatters` rows
+  (`np_context_pack`, else `context_pack.py`); take the first row whose tool
+  the preflight below finds, and install nothing. pre-commit and prek count as
+  found only when the repository's git hook is installed, since a first run
+  otherwise installs hook environments. An entry that takes no file arguments
+  (a mise task, npm script or make target) runs only when every uncommitted
+  change in the tree is the run's own. Snapshot the written files with `cp`,
+  run, then diff:
+  - a change to a file the run did not write is undone — it was unmodified, so
+    restoring it from the index is exact;
+  - a change that alters meaning, such as a renumbered list that breaks its
+    cross-references, is restored from the snapshot, and the source is
+    rewritten so the formatter leaves it alone.
+
+  Never format generated files: the findings store, `INDEX.md`, the run
+  ledger. This runs only where the user already consented to writes: fixes,
+  `cr` implementations, `execute-plan` tasks, and the documents a command
+  writes. Never during a read-only audit, and never inside a third-party tree
+  that `skill-safety` or `deps` inspects: a project's format script is that
+  project's code. With no formatter row, write to `.editorconfig`.
 - **Standalone or in the default flow.** Every command runs either standalone
   or as part of the default `audit` flow; a command file states scope only
   where it differs from this.
