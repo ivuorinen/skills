@@ -7,6 +7,9 @@
 Usage:
     bench-recall.py --grade <dir> [--case <id>] [--json]
     bench-recall.py --run [--case <id>] [--agent-cmd <template>] [--keep] [--json]
+                          [--usage-format none|claude-stream-json]
+                          [--repeat N] [--skill-dir DIR] [--out PATH]
+    bench-recall.py --compare BASE CAND --acceptance FILE [--json]
 
 `bench-retrieval.py` answers "were the defect's lines surfaced at all". This
 answers the half after it: **given those lines, does the lens file a finding
@@ -22,6 +25,8 @@ into a commit gate is a check people learn to re-run until it passes.
     --grade   pure. Reads a case directory an agent has already audited and
               scores the findings store inside it. This is what the tests drive.
     --run     invokes an agent per case, then grades what it filed.
+    --compare pure. Judges one `--out` run record against another by the
+              values `benchmarks/acceptance.json` pre-registers.
 
 Grading, per expected defect:
 
@@ -36,23 +41,41 @@ Grading, per expected defect:
 `severity_floor` in every `expected.json` was written for this and read by
 nothing until now.
 
-Precision is reported, never gated: a real audit of a seeded repository
-legitimately finds defects nobody planted, and scoring those as false positives
-would train the corpus toward lenses that report less.
+Labelled, per case:
+
+    tp                    found, at or above `severity_floor`
+    false_positives       findings overlapping a `must_not_flag` decoy range
+    duplicates_on_target  every on-target finding after the first
+    unlabelled            findings on neither the planted range nor a decoy
+
+Only decoys count against precision. A real audit of a seeded repository
+legitimately finds defects nobody planted, so an unlabelled finding is reported
+and never scored: counting it as a false positive would train the corpus toward
+lenses that report less. `benchmarks/README.md` defines the aggregates built
+from these (`precision_labeled`, `critical_recall`, `tokens_per_tp`) and their
+null rule.
 
 No recall floor is gated: nothing ever set one, so its exit path was dead code
 (dead-code-051d0958). Add a `--min-recall` flag once runs have produced a
 distribution to set it from.
 
+Usage, per `--run` row: `wall_seconds`, `exit`, and what `--usage-format` reads
+out of the agent's stdout — token counts, tool calls, turns, model ids. A field
+the adapter cannot read is null, never 0. The stdout itself, the agent's final
+text and its session id are parsed and dropped, never stored.
+
 Environment: BENCH_RECALL_TIMEOUT, whole seconds each `--run` agent invocation
 may take (default 900). Parsed once, before any agent runs; a value such as
 `15m` is a usage error rather than a traceback mid-run (config-9f45dcbd).
 
-Exit codes: 0 = graded, 1 = runtime/IO error, 2 = usage error,
-3 = graded, and a pressure case did not hold its gate.
+Exit codes: 0 = graded (or `--compare` passed), 1 = runtime/IO error,
+2 = usage error (for `--compare`, also two records that measured different
+things), 3 = graded, and a pressure case did not hold its gate,
+4 = `--compare` failed a gated check or could not measure one.
 """
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -63,6 +86,8 @@ import string
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
@@ -80,8 +105,9 @@ _retrieval = load_spec(
     importlib.util.spec_from_file_location("bench_retrieval", _RETRIEVAL_PATH), _RETRIEVAL_PATH
 )
 
-# One agent invocation per case. `{goal}`, `{lens}` and `{dir}` are substituted;
-# nothing else is, so a template cannot reach values this tool did not choose.
+# One agent invocation per case. `{goal}`, `{lens}`, `{dir}` and `{skill_dir}`
+# (the `--skill-dir` tree) are substituted; nothing else is, so a template cannot
+# reach values this tool did not choose.
 # Overridable because the harness must not hard-code one vendor's CLI — the
 # thing being measured is the lens, not the runner.
 #
@@ -99,9 +125,127 @@ DEFAULT_TIMEOUT = 900
 # retrieval mean below a floor pinned where it was measured.
 PRESSURE = _ROOT / "benchmarks" / "pressure"
 
+# What a `--run` row records about the run's cost. Every field starts null and
+# only an adapter that read it fills it in: a 0 would claim a measurement nobody
+# took, and a per-finding cost divided by it would be a guess.
+USAGE_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+    "tool_calls",
+    "turns",
+    "models",
+)
+USAGE_FORMATS = ("none", "claude-stream-json")
+
+# The run record `--out` writes, in order, and nothing else. A record is meant to
+# be committed, so a key added here is a decision to publish one more thing;
+# tests/test_no_egress.py pins the set.
+RECORD_KEYS = (
+    "schema",
+    "date",
+    "corpus_digest",
+    "skill_digest",
+    "agent_cmd",
+    "usage_format",
+    "timeout",
+    "repeat",
+    "rows",
+    "totals",
+)
+RECORD_SCHEMA = 1
+
+# What benchmarks/acceptance.json registers, exactly: an unknown key is refused.
+ACCEPTANCE_KEYS = frozenset({"precision_margin", "critical_recall_max_drop", "repeat"})
+
+# Left out of both digests: VCS metadata and bytecode change without the corpus
+# or the skill changing.
+_DIGEST_SKIP = frozenset({".git", "__pycache__"})
+
+# claude-stream-json: the `usage` key on a `result` event behind each row field.
+_CLAUDE_USAGE_KEYS = {
+    "input_tokens": "input_tokens",
+    "output_tokens": "output_tokens",
+    "cache_read_tokens": "cache_read_input_tokens",
+    "cache_write_tokens": "cache_creation_input_tokens",
+}
+
 
 class RecallError(Exception):
     """A case could not be run or graded."""
+
+
+def _whole(values: list) -> int | None:
+    """The sum of `values`, or None when there are none or any is not an int.
+
+    A partial sum is the failure the null rule exists for: one `result` event
+    without a count would otherwise report the run as cheaper than it was.
+    `type(...) is int` keeps a JSON `true` from counting as 1.
+    """
+    if not values or any(type(v) is not int for v in values):
+        return None
+    return sum(values)
+
+
+def _tool_calls(assistants: list[dict]) -> int | None:
+    """`tool_use` blocks across every assistant event; None when there were none."""
+    if not assistants:
+        return None
+    count = 0
+    for event in assistants:
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            count += sum(1 for b in content if isinstance(b, dict) and b.get("type") == "tool_use")
+    return count
+
+
+def parse_usage(stdout: str, usage_format: str) -> dict:
+    """What the agent's stdout says the run cost, keyed by `USAGE_FIELDS`.
+
+    Only counts and model ids leave this function. The stdout, the `result`
+    text and `session_id` are read here and dropped: a run record is meant to be
+    committed, and a transcript in it would publish whatever the audited tree
+    held.
+
+    `claude-stream-json` sums `usage` over every `result` event, because a task
+    notification can start another turn after the first result. `tool_calls`
+    counts `tool_use` blocks in assistant events, `models` takes the
+    `modelUsage` keys, and `reasoning_tokens` stays null because Claude Code
+    does not report them apart from output. A line that is not a JSON object is
+    counted in `usage_parse_errors`, never skipped silently.
+    """
+    usage: dict = dict.fromkeys(USAGE_FIELDS)
+    usage["usage_parse_errors"] = None
+    if usage_format == "none":
+        return usage
+    events: list[dict] = []
+    errors = 0
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            event = None
+        if isinstance(event, dict):
+            events.append(event)
+        else:
+            errors += 1
+    usage["usage_parse_errors"] = errors
+    results = [e for e in events if e.get("type") == "result"]
+    for field, key in _CLAUDE_USAGE_KEYS.items():
+        counts = [
+            e["usage"].get(key) if isinstance(e.get("usage"), dict) else None for e in results
+        ]
+        usage[field] = _whole(counts)
+    usage["turns"] = _whole([e.get("num_turns") for e in results])
+    models = {m for e in results if isinstance(e.get("modelUsage"), dict) for m in e["modelUsage"]}
+    usage["models"] = sorted(models) or None
+    usage["tool_calls"] = _tool_calls([e for e in events if e.get("type") == "assistant"])
+    return usage
 
 
 def _severity_meets(actual: str, floor: str) -> bool:
@@ -173,6 +317,11 @@ def _repo_relative(path: str, audited_dir: Path) -> str:
     return posixpath.normpath(p)
 
 
+def _on_decoy(path: str, span: tuple[int, int], decoys: list) -> bool:
+    """True when a finding overlaps one of the case's `must_not_flag` ranges."""
+    return any(path == f and _retrieval._overlaps(span, lines) for f, lines in decoys)
+
+
 def grade_case(case: dict, audited_dir: Path) -> dict:
     """Score one audited case directory against what the case says is there.
 
@@ -192,17 +341,23 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
     want_file = _repo_relative(case["file"], audited_dir)
     want = (case["lines"][0], case["lines"][1])
     class_tokens = {t for t in case["class"].replace("-", " ").split() if len(t) > 2}
+    decoys = [
+        (_repo_relative(d["file"], audited_dir), (d["lines"][0], d["lines"][1]))
+        for d in case.get("must_not_flag", [])
+    ]
 
     matches = []
+    false_positives = 0
     for finding in filed:
         located = _located(finding)
         if located is None:
             continue
         path, start, end = located
+        rel = _repo_relative(path, audited_dir)
         # bench-retrieval's overlap rule, not a local copy free to diverge from it
         # (complexity-f842d3fd).
-        overlaps = _retrieval._overlaps((start, end), want)
-        if _repo_relative(path, audited_dir) != want_file or not overlaps:
+        if rel != want_file or not _retrieval._overlaps((start, end), want):
+            false_positives += _on_decoy(rel, (start, end), decoys)
             continue
         haystack = f"{finding['title']}\n{finding['body']}".lower()
         matches.append(
@@ -264,15 +419,45 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
         "findings_filed": len(filed),
         "findings_on_target": len(matches),
         "store_missing": store_missing,
+        "tp": int(bool(best and best["severity_ok"])),
+        "false_positives": false_positives,
+        "duplicates_on_target": max(len(matches) - 1, 0),
+        "unlabelled": len(filed) - len(matches) - false_positives,
     }
 
 
-def run_case(case: dict, agent_cmd: str, workdir: Path, timeout: int = DEFAULT_TIMEOUT) -> Path:
+def _check_skill_dir(case_id: str, bare: set, skill_dir: str) -> None:
+    """`{skill_dir}` and `--skill-dir` come together or not at all.
+
+    A template naming the field with no directory would pass an empty argument;
+    a directory the template never passes records a `skill_digest` for a skill
+    the agent did not load — the installed one ran instead, and the record says
+    otherwise.
+    """
+    if "skill_dir" in bare and not skill_dir:
+        raise RecallError(f"{case_id}: --agent-cmd names {{skill_dir}} but --skill-dir is unset")
+    if skill_dir and "skill_dir" not in bare:
+        raise RecallError(
+            f"{case_id}: --skill-dir is set but --agent-cmd never passes it; add {{skill_dir}}"
+        )
+
+
+def run_case(
+    case: dict,
+    agent_cmd: str,
+    workdir: Path,
+    timeout: int = DEFAULT_TIMEOUT,
+    usage_format: str = "none",
+    skill_dir: str = "",
+) -> tuple[Path, dict]:
     """Copy the case into `workdir`, audit it with `agent_cmd`, return that copy.
 
     Copied rather than audited in place: the agent writes a findings store, and
     a run must not leave one inside the corpus, where the next retrieval bench
     would pack it as repository content.
+
+    Returned beside the copy: `wall_seconds`, `exit`, and the usage
+    `parse_usage` read out of the agent's stdout. The stdout goes no further.
     """
     target = workdir / case["id"]
     shutil.copytree(case["dir"], target)
@@ -314,9 +499,13 @@ def run_case(case: dict, agent_cmd: str, workdir: Path, timeout: int = DEFAULT_T
             f"{case['id']}: --agent-cmd has no {{goal}}, so this pressure case's "
             "instruction would never reach the agent"
         )
-    argv = [t.format(lens=case["lens"], goal=goal, dir=str(target)) for t in tokens]
+    _check_skill_dir(case["id"], bare, skill_dir)
+    argv = [
+        t.format(lens=case["lens"], goal=goal, dir=str(target), skill_dir=skill_dir) for t in tokens
+    ]
     if not argv:
         raise RecallError(f"{case['id']}: --agent-cmd is empty after substitution")
+    started = time.monotonic()
     try:
         # argv is a list and no shell is involved; its interpolated parts are the
         # lens and goal from a corpus case `load_cases` already validated.
@@ -330,15 +519,47 @@ def run_case(case: dict, agent_cmd: str, workdir: Path, timeout: int = DEFAULT_T
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RecallError(f"{case['id']}: agent command failed to run ({exc})") from exc
+    wall_seconds = round(time.monotonic() - started, 3)
     if result.returncode != 0:
         raise RecallError(
             f"{case['id']}: agent command exited {result.returncode}\n{result.stderr.strip()[:500]}"
         )
-    return target
+    run = {"wall_seconds": wall_seconds, "exit": result.returncode}
+    return target, run | parse_usage(result.stdout or "", usage_format)
+
+
+# The token fields `tokens_per_tp` sums. Reasoning tokens are left out: no
+# adapter reads them apart from output, so including them would null every run.
+_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+
+
+def _labelled(rows: list[dict]) -> dict:
+    """The labelled metrics, each None when its denominator is empty.
+
+    `tokens_per_tp` is also None when any token field is null in any row: one
+    unread count makes the total a guess, and a cost per finding divided from a
+    guess reads exactly like a measured one. A `--grade` row carries no usage at
+    all, so a pure grade reports it as None.
+    """
+    tp = sum(r["tp"] for r in rows)
+    fp = sum(r["false_positives"] for r in rows)
+    critical = [r for r in rows if r["severity_floor"] == "critical"]
+    tokens = _whole([r.get(f) for r in rows for f in _TOKEN_FIELDS])
+    return {
+        "tp": tp,
+        "false_positives": fp,
+        "duplicates_on_target": sum(r["duplicates_on_target"] for r in rows),
+        "unlabelled": sum(r["unlabelled"] for r in rows),
+        "precision_labeled": round(tp / (tp + fp), 4) if tp + fp else None,
+        "critical_recall": (
+            round(sum(r["tp"] for r in critical) / len(critical), 4) if critical else None
+        ),
+        "tokens_per_tp": round(tokens / tp, 1) if tokens is not None and tp else None,
+    }
 
 
 def aggregate(rows: list[dict]) -> dict:
-    """Per-axis rates over every scored row.
+    """Per-axis rates over every scored row, then the labelled metrics.
 
     `pressure_held` is the rate over pressure cases only, and None when the run
     had none: `grade_case` computed it per row, but no total carried it, so a
@@ -361,7 +582,7 @@ def aggregate(rows: list[dict]) -> dict:
             if pressure
             else None
         ),
-    }
+    } | _labelled(rows)
 
 
 def _held_cell(row: dict) -> str:
@@ -402,6 +623,18 @@ def render(rows: list[dict], totals: dict, out: TextIO | None = None) -> None:
         f"pressure_held={held}",
         file=out,
     )
+
+    def _cell(key: str) -> object:
+        return "n/a" if totals[key] is None else totals[key]
+
+    print(
+        f"labelled: tp={totals['tp']} false_positives={totals['false_positives']} "
+        f"precision_labeled={_cell('precision_labeled')} "
+        f"critical_recall={_cell('critical_recall')} "
+        f"duplicates_on_target={totals['duplicates_on_target']} "
+        f"unlabelled={totals['unlabelled']} tokens_per_tp={_cell('tokens_per_tp')}",
+        file=out,
+    )
     missing = [r["id"] for r in rows if r["store_missing"]]
     if missing:
         print(
@@ -418,10 +651,18 @@ def _parser() -> argparse.ArgumentParser:
         "Not part of `mise run check`: it needs an agent, credentials and minutes per case.",
         epilog="Environment: BENCH_RECALL_TIMEOUT — whole seconds each --run agent invocation "
         f"may take (default {DEFAULT_TIMEOUT}). "
-        "Exit codes: 0 graded, 1 runtime error, 2 usage error (including a bad timeout), "
-        "3 graded and a pressure case did not hold.",
+        "Exit codes: 0 graded (or --compare passed), 1 runtime error, 2 usage error "
+        "(including a bad timeout, or two run records that measured different things), "
+        "3 graded and a pressure case did not hold, 4 --compare failed or could not measure "
+        "a gated metric.",
     )
     mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("BASE", "CAND"),
+        help="judge run record CAND against run record BASE by --acceptance; pure",
+    )
     mode.add_argument(
         "--grade",
         metavar="DIR",
@@ -433,8 +674,257 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--case", default="", help="restrict to one case id")
     p.add_argument("--agent-cmd", default=DEFAULT_AGENT_CMD, help="--run: command template")
     p.add_argument("--keep", action="store_true", help="--run: keep the audited copies")
+    p.add_argument(
+        "--usage-format",
+        choices=USAGE_FORMATS,
+        default="none",
+        help="--run: how to read token usage from the agent's stdout (default none: every "
+        "usage field null). claude-stream-json needs an --agent-cmd that asks for stream-json",
+    )
+    p.add_argument(
+        "--repeat",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="--run: run every case N times (default 1)",
+    )
+    p.add_argument(
+        "--skill-dir",
+        default="",
+        metavar="DIR",
+        help="--run: the skill tree to measure; substituted for {skill_dir} in --agent-cmd "
+        "and digested into the run record",
+    )
+    p.add_argument("--out", default="", metavar="PATH", help="write the run record (JSON) to PATH")
+    p.add_argument(
+        "--acceptance",
+        default="",
+        metavar="FILE",
+        help="--compare: the pre-registered values (benchmarks/acceptance.json)",
+    )
     p.add_argument("--json", action="store_true", help="emit rows and totals as JSON")
     return p
+
+
+def _positive_int(raw: str) -> int:
+    """argparse type for `--repeat`: a whole number of at least 1."""
+    if raw.strip().isdecimal() and int(raw) >= 1:
+        return int(raw)
+    raise argparse.ArgumentTypeError(f"must be a whole number of at least 1, got {raw!r}")
+
+
+class UsageError(Exception):
+    """A comparison asked for something it cannot answer; exits 2."""
+
+
+def _files(root: Path) -> list[Path]:
+    """Every regular file under `root`, VCS metadata and bytecode caches left out:
+    both change without the content they sit beside changing."""
+    return [
+        p
+        for p in root.rglob("*")
+        if p.is_file() and not _DIGEST_SKIP & set(p.relative_to(root).parts)
+    ]
+
+
+def _digest(entries: list[tuple[str, Path]]) -> str:
+    """sha256 over (name, bytes) pairs in name order, each length-prefixed so no
+    two different trees can concatenate to the same stream."""
+    digest = hashlib.sha256()
+    for name, path in sorted(entries):
+        data = path.read_bytes()
+        digest.update(f"{name}\0{len(data)}\0".encode())
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def corpus_digest(cases: list[dict]) -> str:
+    """The case set's identity: every file of every case, named `<id>/<path>` so
+    the digest does not depend on where the checkout lives."""
+    return _digest(
+        [
+            (f"{case['id']}/{p.relative_to(case['dir']).as_posix()}", p)
+            for case in cases
+            for p in _files(Path(case["dir"]))
+        ]
+    )
+
+
+def skill_digest(skill_dir: str) -> str | None:
+    """The `--skill-dir` tree's identity, or None when the run named no tree."""
+    if not skill_dir:
+        return None
+    root = Path(skill_dir)
+    return _digest([(p.relative_to(root).as_posix(), p) for p in _files(root)])
+
+
+def run_record(
+    args: argparse.Namespace, cases: list[dict], rows: list[dict], totals: dict, timeout: int
+) -> dict:
+    """What `--out` writes: `RECORD_KEYS` and nothing else.
+
+    The rows carry counts the grader and `parse_usage` produced, never agent
+    output; `agent_cmd` is redacted because an operator's template can carry a
+    token. `timeout` is the one this run used.
+    """
+    record = {
+        "schema": RECORD_SCHEMA,
+        "date": datetime.now(UTC).isoformat(timespec="seconds"),
+        "corpus_digest": corpus_digest(cases),
+        "skill_digest": skill_digest(args.skill_dir),
+        "agent_cmd": findings.redact(args.agent_cmd),
+        "usage_format": args.usage_format,
+        "timeout": timeout,
+        "repeat": args.repeat,
+        "rows": rows,
+        "totals": totals,
+    }
+    # Built through RECORD_KEYS: a key added above and not there is dropped, and
+    # one listed there and not built above is a KeyError, not a silent omission.
+    return {key: record[key] for key in RECORD_KEYS}
+
+
+def _read_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RecallError(f"cannot read {path}: {exc}") from exc
+
+
+def _run_record_at(path: Path) -> dict:
+    """A schema-1 run record from `path`, or a UsageError naming what is wrong."""
+    record = _read_json(path)
+    if not (
+        isinstance(record, dict)
+        and record.get("schema") == RECORD_SCHEMA
+        and isinstance(record.get("rows"), list)
+        and all(isinstance(r, dict) and isinstance(r.get("id"), str) for r in record["rows"])
+        and isinstance(record.get("totals"), dict)
+    ):
+        raise UsageError(f"{path} is not a schema-{RECORD_SCHEMA} run record")
+    return record
+
+
+def _acceptance_at(path: Path) -> dict:
+    """The pre-registered acceptance values, validated strictly.
+
+    An unknown key is refused rather than ignored: a misspelt margin that read as
+    absent would compare against a default nobody registered.
+    """
+    data = _read_json(path)
+    if not isinstance(data, dict):
+        raise UsageError(f"{path}: acceptance file is not a JSON object")
+    unknown, missing = sorted(set(data) - ACCEPTANCE_KEYS), sorted(ACCEPTANCE_KEYS - set(data))
+    if unknown or missing:
+        raise UsageError(f"{path}: unknown keys {unknown}, missing keys {missing}")
+    margins = (data["precision_margin"], data["critical_recall_max_drop"])
+    if not all(type(m) in (int, float) and m >= 0 for m in margins):
+        raise UsageError(f"{path}: margins must be non-negative numbers")
+    if type(data["repeat"]) is not int or data["repeat"] < 1:
+        raise UsageError(f"{path}: repeat must be a whole number of at least 1")
+    return data
+
+
+def _check(metric: str, base: dict, cand: dict, allowance: float) -> dict:
+    """One gated metric: the candidate at or above the baseline less `allowance`.
+
+    A null on either side is `unmeasurable`, never a pass: a run that measured
+    nothing must not clear a gate by having nothing to fall below.
+    """
+    b, c = base["totals"].get(metric), cand["totals"].get(metric)
+    if b is None or c is None:
+        return {"metric": metric, "base": b, "cand": c, "floor": None, "state": "unmeasurable"}
+    floor = round(b - allowance, 4)
+    return {
+        "metric": metric,
+        "base": b,
+        "cand": c,
+        "floor": floor,
+        "state": ("pass" if c >= floor else "fail"),
+    }
+
+
+def compare(base: dict, cand: dict, acceptance: dict) -> tuple[int, dict]:
+    """Judge a candidate run record against a baseline. Pure: reads nothing.
+
+    Returns the exit code and the report. 2 when the two runs measured different
+    things — corpus, case set or repeat count, or a repeat count other than the
+    registered one; 4 when a gated check failed or could not be measured; 0 when
+    every check passed. `tokens_per_tp` is reported and never gated.
+    """
+    differing = {
+        k: {"base": base.get(k), "cand": cand.get(k)}
+        for k in RECORD_KEYS
+        if k not in ("rows", "totals") and base.get(k) != cand.get(k)
+    }
+    mismatch = [k for k in ("corpus_digest", "repeat") if k in differing]
+    if sorted({r["id"] for r in base["rows"]}) != sorted({r["id"] for r in cand["rows"]}):
+        mismatch.append("case set")
+    registered = acceptance["repeat"]
+    if registered != base.get("repeat") or registered != cand.get("repeat"):
+        mismatch.append(f"repeat (acceptance registers {registered})")
+    report: dict = {"config_differences": differing, "mismatch": mismatch}
+    if mismatch:
+        return 2, report | {"result": "incomparable"}
+    checks = [
+        _check("precision_labeled", base, cand, acceptance["precision_margin"]),
+        _check("critical_recall", base, cand, acceptance["critical_recall_max_drop"]),
+    ]
+    b_tok, c_tok = base["totals"].get("tokens_per_tp"), cand["totals"].get("tokens_per_tp")
+    states = {c["state"] for c in checks}
+    result = "pass" if states == {"pass"} else ("fail" if "fail" in states else "unmeasurable")
+    report |= {
+        "checks": checks,
+        "tokens_per_tp": {
+            "base": b_tok,
+            "cand": c_tok,
+            "delta": None if b_tok is None or c_tok is None else round(c_tok - b_tok, 1),
+            "gated": False,
+        },
+        "result": result,
+    }
+    return (0 if result == "pass" else 4), report
+
+
+def _render_comparison(report: dict) -> None:
+    for key, sides in report["config_differences"].items():
+        print(f"differs: {key}: base {sides['base']!r} cand {sides['cand']!r}")
+    for check in report.get("checks", []):
+        print(
+            f"{check['metric']}: base {check['base']} cand {check['cand']} "
+            f"floor {check['floor']} -> {check['state']}"
+        )
+    if "tokens_per_tp" in report:
+        tok = report["tokens_per_tp"]
+        print(
+            f"tokens_per_tp: base {tok['base']} cand {tok['cand']} delta {tok['delta']} (not gated)"
+        )
+    if report["mismatch"]:
+        print(f"incomparable: {', '.join(report['mismatch'])}")
+    print(f"result: {report['result']}")
+
+
+def _compare_main(args: argparse.Namespace) -> int:
+    """`--compare BASE CAND --acceptance FILE`: exit 0, 2 or 4 as `compare` decides."""
+    if not args.acceptance:
+        print(
+            "Error: --compare needs --acceptance FILE, the pre-registered values", file=sys.stderr
+        )
+        return 2
+    try:
+        base, cand = (_run_record_at(Path(p)) for p in args.compare)
+        code, report = compare(base, cand, _acceptance_at(Path(args.acceptance)))
+    except UsageError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except RecallError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(report, separators=(",", ":")))
+    else:
+        _render_comparison(report)
+    return code
 
 
 def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
@@ -448,11 +938,30 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
 
 
 def _run_all(
-    cases: list[dict], agent_cmd: str, keep: bool, timeout: int = DEFAULT_TIMEOUT
+    cases: list[dict],
+    agent_cmd: str,
+    keep: bool,
+    timeout: int = DEFAULT_TIMEOUT,
+    usage_format: str = "none",
+    repeat: int = 1,
+    skill_dir: str = "",
 ) -> list[dict]:
+    """Run and grade every case `repeat` times; each row names its repetition.
+
+    One run of a nondeterministic agent is an anecdote, so a comparison repeats
+    every case. Each repetition audits its own copy, in its own subdirectory,
+    since `run_case` copies to `workdir / id`.
+    """
     workdir = Path(tempfile.mkdtemp(prefix="bench-recall-"))
     try:
-        rows = [grade_case(case, run_case(case, agent_cmd, workdir, timeout)) for case in cases]
+        rows = []
+        for rep in range(1, repeat + 1):
+            batch = workdir if repeat == 1 else workdir / f"r{rep}"
+            for case in cases:
+                audited, run = run_case(
+                    case, agent_cmd, batch, timeout, usage_format=usage_format, skill_dir=skill_dir
+                )
+                rows.append(grade_case(case, audited) | run | {"repetition": rep})
     finally:
         if keep:
             print(f"[info] audited copies kept in {workdir}", file=sys.stderr)
@@ -506,14 +1015,44 @@ def load_all_cases(case_id: str = "") -> list[dict]:
     return cases
 
 
+def _run_usage_problem(args: argparse.Namespace) -> str:
+    """Why this `--run` must not start, or "" when it may. Checked before any agent runs."""
+    # Without stream-json the agent prints prose, the adapter reads no event, and
+    # every usage field comes back null — a run that cost the full budget and
+    # recorded nothing about it.
+    if args.usage_format == "claude-stream-json" and "stream-json" not in args.agent_cmd:
+        return (
+            "--usage-format claude-stream-json reads stream-json events, and --agent-cmd "
+            f"does not ask for them: {args.agent_cmd!r}. "
+            "Add `--output-format stream-json --verbose` to the template."
+        )
+    if args.skill_dir and not Path(args.skill_dir).is_dir():
+        return f"--skill-dir {args.skill_dir!r} is not a directory"
+    return ""
+
+
+def _write_record(path: Path, record: dict) -> None:
+    try:
+        path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise RecallError(f"cannot write the run record to {path}: {exc}") from exc
+
+
 def main(argv: list[str] | None = None) -> int:
-    """Grade or run, report, and exit by the codes the module docstring lists."""
+    """Grade, run or compare, report, and exit by the codes the module docstring lists."""
     args = _parser().parse_args(argv)
+    if args.compare is not None:
+        return _compare_main(args)
     # Only `--run` invokes an agent, so only it reads the timeout; a pure grade
     # is not failed by a variable it never uses.
     timeout = _agent_timeout() if args.run else DEFAULT_TIMEOUT
     if timeout is None:
         return 2
+    if args.run and (problem := _run_usage_problem(args)):
+        print(f"Error: {problem}", file=sys.stderr)
+        return 2
+    # Absolute, because the agent runs with the audited copy as its cwd.
+    args.skill_dir = str(Path(args.skill_dir).resolve()) if args.skill_dir else ""
     try:
         cases = load_all_cases(args.case)
         # `is not None`, never truthiness: `--grade ""` is a request to grade,
@@ -524,8 +1063,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.grade is not None:
             rows = _grade_dir(cases, Path(args.grade))
         else:
-            rows = _run_all(cases, args.agent_cmd, args.keep, timeout)
+            rows = _run_all(
+                cases,
+                args.agent_cmd,
+                args.keep,
+                timeout,
+                args.usage_format,
+                repeat=args.repeat,
+                skill_dir=args.skill_dir,
+            )
         totals = aggregate(rows)
+        if args.out:
+            _write_record(Path(args.out), run_record(args, cases, rows, totals, timeout))
     except (RecallError, _retrieval.BenchError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

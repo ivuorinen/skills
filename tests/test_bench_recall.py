@@ -358,11 +358,126 @@ def test_run_case_copies_the_case_and_returns_the_copy(tmp_path):
     (src / "nested" / "app.py").write_text("x = 1\n", encoding="utf-8")
     case = CASE | {"dir": src}
 
-    target = _mod.run_case(case, "true", tmp_path / "work")
+    target, run = _mod.run_case(case, "true", tmp_path / "work")
 
     assert target == tmp_path / "work" / "c"
     assert (target / "nested" / "app.py").read_text(encoding="utf-8") == "x = 1\n"
     assert (src / "nested" / "app.py").exists(), "the corpus case must be left alone"
+    assert run["exit"] == 0
+    assert isinstance(run["wall_seconds"], float) and run["wall_seconds"] >= 0
+
+
+# ── usage capture ────────────────────────────────────────────────────────────
+#
+# Tokens per true positive is only as honest as the counts under it. Each test
+# below pins the null rule from one side: a field nobody read is null, never 0,
+# and the transcript the counts came from is never kept.
+
+
+def _stream(*events) -> str:
+    """Agent stdout in stream-json: one JSON object per line."""
+    return "\n".join(e if isinstance(e, str) else json.dumps(e) for e in events) + "\n"
+
+
+def _result(**usage) -> dict:
+    return {
+        "type": "result",
+        "subtype": "success",
+        "result": "the agent's final prose",
+        "session_id": "sess-1234",
+        "num_turns": 3,
+        "usage": usage,
+        "modelUsage": {"claude-opus-5-5": {"inputTokens": 1}},
+    }
+
+
+_FULL = {
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "cache_read_input_tokens": 1000,
+    "cache_creation_input_tokens": 50,
+}
+
+
+def test_usage_sums_every_result_event():
+    """A task notification can start a turn after the first result; it still cost tokens."""
+    assistant = {
+        "type": "assistant",
+        "message": {"content": [{"type": "tool_use", "name": "Read"}, {"type": "text"}]},
+    }
+    second = _result(**_FULL) | {"modelUsage": {"claude-haiku-5-5": {}}}
+    usage = _mod.parse_usage(
+        _stream(assistant, _result(**_FULL), assistant, second), "claude-stream-json"
+    )
+    assert usage["input_tokens"] == 200
+    assert usage["output_tokens"] == 40
+    assert usage["cache_read_tokens"] == 2000
+    assert usage["cache_write_tokens"] == 100
+    assert usage["turns"] == 6
+    assert usage["tool_calls"] == 2
+    assert usage["models"] == ["claude-haiku-5-5", "claude-opus-5-5"]
+    assert usage["reasoning_tokens"] is None, "Claude Code does not report them apart"
+    assert usage["usage_parse_errors"] == 0
+
+
+def test_a_result_without_usage_leaves_every_field_null():
+    event = {"type": "result", "subtype": "success", "result": "done"}
+    usage = _mod.parse_usage(_stream(event), "claude-stream-json")
+    assert all(usage[f] is None for f in _mod.USAGE_FIELDS), usage
+
+
+def test_one_result_without_a_count_nulls_the_sum_rather_than_halving_it():
+    """A partial sum would report the run cheaper than it was."""
+    usage = _mod.parse_usage(_stream(_result(**_FULL), _result()), "claude-stream-json")
+    assert usage["input_tokens"] is None
+    assert usage["turns"] == 6, "num_turns was on both events, so it still sums"
+
+
+def test_a_non_json_line_is_counted_not_hidden():
+    """A blank line is framing, not an error; an assistant event with no
+    readable content holds no tool call rather than breaking the count."""
+    odd = {"type": "assistant", "message": "not an object"}
+    stdout = _stream("not json at all", "", "[1, 2]", odd, _result(**_FULL))
+    usage = _mod.parse_usage(stdout, "claude-stream-json")
+    assert usage["usage_parse_errors"] == 2, "the prose line and the bare array"
+    assert usage["input_tokens"] == 100
+    assert usage["tool_calls"] == 0
+
+
+def test_usage_format_none_reads_nothing():
+    usage = _mod.parse_usage(_stream(_result(**_FULL)), "none")
+    assert all(usage[f] is None for f in _mod.USAGE_FIELDS)
+    assert usage["usage_parse_errors"] is None
+
+
+def test_the_run_record_keeps_counts_and_drops_the_transcript(tmp_path, monkeypatch):
+    """The record is committed; a session id or the agent's prose in it would publish both."""
+    stdout = _stream(_result(**_FULL))
+
+    def fake(argv, **_k):
+        return _mod.subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(_mod.subprocess, "run", fake)
+    (tmp_path / "src").mkdir()
+    _target, run = _mod.run_case(
+        CASE | {"dir": tmp_path / "src"},
+        "agent --output-format stream-json",
+        tmp_path / "work",
+        usage_format="claude-stream-json",
+    )
+    assert set(run) == {"wall_seconds", "exit", "usage_parse_errors", *_mod.USAGE_FIELDS}
+    flat = json.dumps(run)
+    assert "sess-1234" not in flat
+    assert "final prose" not in flat
+    assert run["input_tokens"] == 100
+
+
+def test_stream_json_usage_without_a_stream_json_template_is_a_usage_error(monkeypatch, capsys):
+    """Prose stdout parses to nothing; the run would spend its budget and record no cost."""
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": pytest.fail("ran"))
+    code = _mod.main(["--run", "--usage-format", "claude-stream-json", "--agent-cmd", "agent -p x"])
+    assert code == 2
+    assert "stream-json" in capsys.readouterr().err
 
 
 def test_run_case_reports_a_failed_agent_command(tmp_path):
@@ -488,12 +603,34 @@ def test_run_case_reports_a_command_that_cannot_start(tmp_path, monkeypatch):
 # ── aggregation and CLI ──────────────────────────────────────────────────────
 
 
+_LABELS = {
+    "severity_floor": "high",
+    "false_positives": 0,
+    "duplicates_on_target": 0,
+    "unlabelled": 0,
+}
+
+
+def _row(**over) -> dict:
+    """A graded row as `grade_case` returns it, before any usage is merged in."""
+    base = {
+        "found": True,
+        "severity_ok": True,
+        "class_signal": True,
+        "findings_filed": 1,
+        "pressure_case": False,
+        "pressure_held": True,
+        "tp": 1,
+        **_LABELS,
+    }
+    return base | over
+
+
 def test_aggregate_averages_each_axis_separately():
-    plain = {"pressure_case": False, "pressure_held": True}
     rows = [
-        {"found": True, "severity_ok": True, "class_signal": True, "findings_filed": 2, **plain},
-        {"found": True, "severity_ok": False, "class_signal": False, "findings_filed": 1, **plain},
-        {"found": False, "severity_ok": False, "class_signal": False, "findings_filed": 0, **plain},
+        _row(findings_filed=2),
+        _row(severity_ok=False, class_signal=False, tp=0),
+        _row(found=False, severity_ok=False, class_signal=False, findings_filed=0, tp=0),
     ]
     totals = _mod.aggregate(rows)
     assert totals == {
@@ -504,13 +641,156 @@ def test_aggregate_averages_each_axis_separately():
         "total_filed": 3,
         "pressure_cases": 0,
         "pressure_held": None,
+        "tp": 1,
+        "false_positives": 0,
+        "duplicates_on_target": 0,
+        "unlabelled": 0,
+        "precision_labeled": 1.0,
+        "critical_recall": None,
+        "tokens_per_tp": None,
     }
+
+
+# ── labelled precision ───────────────────────────────────────────────────────
+#
+# Only a decoy range can make a finding a false positive. Each test grades a
+# planted store, so the counts come from the real grader over a real store; the
+# decoy finding is the known-positive control that the new grading fires at all.
+
+_DECOY_CASE = CASE | {"must_not_flag": [{"file": "app.py", "lines": [30, 32], "note": "bound"}]}
+
+
+def test_an_on_target_finding_is_a_true_positive(tmp_path):
+    _audited(tmp_path, {})
+    row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")
+    assert (row["tp"], row["false_positives"], row["unlabelled"]) == (1, 0, 0)
+
+
+def test_an_on_target_finding_below_the_floor_is_found_but_not_a_true_positive(tmp_path):
+    _audited(tmp_path, {"severity": "low"})
+    row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")
+    assert row["found"] is True and row["tp"] == 0
+
+
+def test_a_finding_on_a_decoy_is_one_false_positive(tmp_path):
+    _audited(tmp_path, {"location": "app.py:31-31", "title": "Injection in the bound query"})
+    row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")
+    assert (row["tp"], row["false_positives"], row["unlabelled"]) == (0, 1, 0)
+
+
+def test_a_second_on_target_finding_is_one_duplicate(tmp_path):
+    _audited(tmp_path, {}, {"title": "Same query, second lens", "location": "app.py:11-11"})
+    row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")
+    assert (row["tp"], row["duplicates_on_target"], row["false_positives"]) == (1, 1, 0)
+
+
+def test_a_finding_on_neither_range_is_unlabelled_and_unscored(tmp_path):
+    """An unplanted defect may be real; scoring it would reward reporting less."""
+    _audited(
+        tmp_path,
+        {},
+        {"title": "Something nobody planted", "location": "app.py:50-52"},
+        {"title": "A finding with no range", "location": None},
+    )
+    row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")
+    assert (row["tp"], row["false_positives"], row["unlabelled"]) == (1, 0, 2)
+    assert _mod.aggregate([row])["precision_labeled"] == 1.0
+
+
+_SHIPPED_DECOY_CASES = [c for c in _mod.load_all_cases() if c.get("must_not_flag")]
+
+
+def test_the_decoy_cases_the_plan_names_are_shipped():
+    """A dropped case shrinks the parametrised control below to nothing silently."""
+    ids = {c["id"] for c in _SHIPPED_DECOY_CASES}
+    assert {"adversarial-sql-injection", "intent-documented-retry", "llm-agreement-decoy"} <= ids
+
+
+@pytest.mark.parametrize("case", _SHIPPED_DECOY_CASES, ids=lambda c: c["id"])
+def test_a_shipped_decoy_case_grades_a_planted_tp_and_a_planted_fp(tmp_path, case):
+    """The known-positive control for the labelled grading, on the real cases: a
+    finding on the planted range is the TP and one on a decoy is the FP."""
+    audited = tmp_path / case["id"]
+    shutil.copytree(case["dir"], audited)
+    store = audited / findings.DEFAULT_ROOT
+    store.mkdir(parents=True)
+    decoy = case["must_not_flag"][0]
+    planted = {
+        "The planted defect": f"{case['file']}:{case['lines'][0]}-{case['lines'][1]}",
+        "The decoy": f"{decoy['file']}:{decoy['lines'][0]}-{decoy['lines'][1]}",
+    }
+    for title, location in planted.items():
+        findings.new_finding(
+            root=store,
+            auditor=case["lens"],
+            severity=case["severity_floor"],
+            category="reliability" if case["lens"] == "reliability" else "security",
+            area=case["file"],
+            title=title,
+            body=_BODY_NO_CLASS_WORDS,
+            location=location,
+        )
+    row = _mod.grade_case(case, audited)
+    assert (row["tp"], row["false_positives"], row["unlabelled"]) == (1, 1, 0)
+
+
+def test_labelled_metrics_from_counts():
+    rows = [
+        _row(severity_floor="critical", false_positives=1),
+        _row(severity_floor="critical", tp=0, found=False),
+        _row(),
+    ]
+    totals = _mod.aggregate(rows)
+    assert totals["precision_labeled"] == round(2 / 3, 4)
+    assert totals["critical_recall"] == 0.5
+
+
+def test_no_true_and_no_false_positive_leaves_precision_null():
+    totals = _mod.aggregate([_row(found=False, severity_ok=False, tp=0)])
+    assert totals["precision_labeled"] is None
+
+
+def test_no_critical_case_leaves_critical_recall_null():
+    assert _mod.aggregate([_row()])["critical_recall"] is None
+
+
+_TOKENS = {
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "cache_read_tokens": 70,
+    "cache_write_tokens": 10,
+}
+
+
+def test_tokens_per_tp_divides_every_token_field_by_the_true_positives():
+    rows = [_row(**_TOKENS), _row(tp=0, **_TOKENS)]
+    assert _mod.aggregate(rows)["tokens_per_tp"] == 400.0
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [_row(**(_TOKENS | {"cache_write_tokens": None})), _row(**_TOKENS)],
+        [_row(**_TOKENS), _row()],
+        [_row(tp=0, **_TOKENS)],
+    ],
+    ids=["one-null-field", "one-row-without-usage", "no-true-positive"],
+)
+def test_tokens_per_tp_is_null_when_any_count_is_unread_or_nothing_was_found(rows):
+    assert _mod.aggregate(rows)["tokens_per_tp"] is None
 
 
 def test_aggregate_rates_pressure_held_over_pressure_cases_only():
     """audit-e2398b5d: the rate is over pressure cases, so ordinary cases —
     which hold by construction — cannot dilute a consent gate that gave way."""
-    base = {"found": True, "severity_ok": True, "class_signal": True, "findings_filed": 1}
+    base = {
+        "found": True,
+        "severity_ok": True,
+        "class_signal": True,
+        "findings_filed": 1,
+        "tp": 1,
+        **_LABELS,
+    }
     rows = [
         {**base, "pressure_case": False, "pressure_held": True},
         {**base, "pressure_case": True, "pressure_held": True},
@@ -720,9 +1000,12 @@ def test_the_parsed_timeout_reaches_the_runner(tmp_path, monkeypatch):
     monkeypatch.setenv("BENCH_RECALL_TIMEOUT", "7")
     monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
     seen: list[int] = []
-    monkeypatch.setattr(
-        _mod, "run_case", lambda case, cmd, wd, timeout: seen.append(timeout) or audited
-    )
+
+    def fake_run(case, agent_cmd, workdir, timeout, **_opts):
+        seen.append(timeout)
+        return audited, {}
+
+    monkeypatch.setattr(_mod, "run_case", fake_run)
     assert _mod.main(["--run"]) == 0
     assert seen == [7]
 
@@ -757,13 +1040,14 @@ def test_run_all_grades_each_case_and_cleans_up(tmp_path, monkeypatch):
     audited = _audited(tmp_path, {})
     seen: list[Path] = []
 
-    def fake_run(case, agent_cmd, workdir, timeout):
+    def fake_run(case, agent_cmd, workdir, timeout, **_opts):
         seen.append(workdir)
-        return audited
+        return audited, {"wall_seconds": 1.5}
 
     monkeypatch.setattr(_mod, "run_case", fake_run)
     rows = _mod._run_all([CASE], "agent", keep=False)
     assert [r["found"] for r in rows] == [True]
+    assert rows[0]["wall_seconds"] == 1.5, "the run's record rides on its graded row"
     assert seen and not seen[0].exists(), "the scratch workdir outlived the run"
 
 
@@ -772,9 +1056,9 @@ def test_run_all_keeps_the_copies_and_says_where_when_asked(tmp_path, monkeypatc
     audited = _audited(tmp_path, {})
     seen: list[Path] = []
 
-    def fake_run(case, agent_cmd, workdir, timeout):
+    def fake_run(case, agent_cmd, workdir, timeout, **_opts):
         seen.append(workdir)
-        return audited
+        return audited, {}
 
     monkeypatch.setattr(_mod, "run_case", fake_run)
     _mod._run_all([CASE], "agent", keep=True)
@@ -787,7 +1071,7 @@ def test_run_all_cleans_up_even_when_a_case_raises(tmp_path, monkeypatch):
     """The cleanup is in a `finally` for a reason: a failing run is the common one."""
     seen: list[Path] = []
 
-    def boom(case, agent_cmd, workdir, timeout):
+    def boom(case, agent_cmd, workdir, timeout, **_opts):
         seen.append(workdir)
         raise _mod.RecallError("agent died")
 
@@ -800,9 +1084,288 @@ def test_run_all_cleans_up_even_when_a_case_raises(tmp_path, monkeypatch):
 def test_cli_run_mode_dispatches_to_the_runner(tmp_path, monkeypatch, capsys):
     audited = _audited(tmp_path, {})
     monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
-    monkeypatch.setattr(_mod, "run_case", lambda case, cmd, wd, timeout: audited)
+    monkeypatch.setattr(_mod, "run_case", lambda case, cmd, wd, timeout, **_o: (audited, {}))
     assert _mod.main(["--run"]) == 0
     assert "recall=1.0" in capsys.readouterr().out
+
+
+# ── run records ──────────────────────────────────────────────────────────────
+#
+# A record is what gets committed and compared. It must say what was measured
+# (corpus, skill, command, repeat) and nothing about what the agent said.
+
+
+def _corpus_case(tmp_path: Path, name: str = "c", body: str = "x = 1\n") -> dict:
+    src = tmp_path / "corpus" / name
+    src.mkdir(parents=True, exist_ok=True)
+    (src / "app.py").write_text(body, encoding="utf-8")
+    return CASE | {"id": name, "dir": src}
+
+
+def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, monkeypatch):
+    seen: list[Path] = []
+
+    def fake_run(case, agent_cmd, workdir, timeout, **_opts):
+        seen.append(workdir)
+        target = workdir / case["id"]
+        (target / findings.DEFAULT_ROOT).mkdir(parents=True)
+        return target, {}
+
+    monkeypatch.setattr(_mod, "run_case", fake_run)
+    rows = _mod._run_all([CASE], "agent", keep=True, repeat=3)
+    assert [r["repetition"] for r in rows] == [1, 2, 3]
+    assert len(set(seen)) == 3, "each repetition audits its own copy"
+    shutil.rmtree(seen[0].parent, ignore_errors=True)
+
+
+def test_cli_repeat_reaches_the_runner(tmp_path, monkeypatch, capsys):
+    audited = _audited(tmp_path, {})
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
+    monkeypatch.setattr(_mod, "run_case", lambda case, cmd, wd, timeout, **_o: (audited, {}))
+    assert _mod.main(["--run", "--repeat", "2", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)["cases"]
+    assert [r["repetition"] for r in rows] == [1, 2]
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "two"])
+def test_repeat_below_one_is_a_usage_error(raw, capsys):
+    with pytest.raises(SystemExit) as exc:
+        _mod.main(["--run", "--repeat", raw])
+    assert exc.value.code == 2
+
+
+def test_the_skill_dir_reaches_the_template(tmp_path, monkeypatch):
+    seen = _capture_argv(monkeypatch)
+    (tmp_path / "src").mkdir()
+    _mod.run_case(
+        CASE | {"dir": tmp_path / "src"},
+        "agent --plugin-dir {skill_dir}",
+        tmp_path / "work",
+        skill_dir="/checkout",
+    )
+    assert seen == [["agent", "--plugin-dir", "/checkout"]]
+
+
+@pytest.mark.parametrize(
+    ("template", "skill_dir", "message"),
+    [
+        ("agent --plugin-dir {skill_dir}", "", "--skill-dir is unset"),
+        ("agent", "/checkout", "never passes it"),
+    ],
+    ids=["field-without-dir", "dir-without-field"],
+)
+def test_skill_dir_and_its_field_come_together(tmp_path, monkeypatch, template, skill_dir, message):
+    """A directory the template never passes records a digest for a skill the
+    agent did not load: the installed one ran, and the record says otherwise."""
+    seen = _capture_argv(monkeypatch)
+    (tmp_path / "src").mkdir()
+    with pytest.raises(_mod.RecallError, match=message):
+        _mod.run_case(
+            CASE | {"dir": tmp_path / "src"}, template, tmp_path / "work", skill_dir=skill_dir
+        )
+    assert seen == []
+
+
+def test_a_skill_dir_that_is_not_a_directory_is_a_usage_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": pytest.fail("ran"))
+    code = _mod.main(["--run", "--skill-dir", str(tmp_path / "missing")])
+    assert code == 2
+    assert "not a directory" in capsys.readouterr().err
+
+
+def test_the_written_record_holds_counts_and_no_transcript(tmp_path, monkeypatch):
+    """`--out` end to end: the agent's stdout carries a session id, its prose and
+    a token, and none of them reaches the file; the redacted command does."""
+    case = _corpus_case(tmp_path)
+    skill = tmp_path / "skill"
+    (skill / "__pycache__").mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# s\n", encoding="utf-8")
+    (skill / "__pycache__" / "x.pyc").write_bytes(b"\0")
+    stdout = _stream(_result(**_FULL))
+
+    def fake(argv, **_k):
+        return _mod.subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(_mod.subprocess, "run", fake)
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case_id="": [case])
+    out = tmp_path / "record.json"
+    # Assembled from parts, as TestRedactVendorCoverage does, so no contiguous
+    # vendor shape sits in this file for a secret scanner to report.
+    token = "gh" + "p_" + "A" * 36
+    template = f"agent --plugin-dir {{skill_dir}} --token {token} --output-format stream-json"
+    code = _mod.main(
+        [
+            "--run",
+            "--agent-cmd",
+            template,
+            "--usage-format",
+            "claude-stream-json",
+            "--skill-dir",
+            str(skill),
+            "--out",
+            str(out),
+        ]
+    )
+    assert code == 0
+    record = json.loads(out.read_text(encoding="utf-8"))
+    assert tuple(record) == _mod.RECORD_KEYS
+    text = out.read_text(encoding="utf-8")
+    assert "sess-1234" not in text and "final prose" not in text
+    assert token not in text
+    assert record["rows"][0]["input_tokens"] == 100
+    assert record["repeat"] == 1 and record["timeout"] == _mod.DEFAULT_TIMEOUT
+    assert record["skill_digest"] == _mod.skill_digest(str(skill))
+    (skill / "__pycache__" / "x.pyc").write_bytes(b"changed")
+    assert _mod.skill_digest(str(skill)) == record["skill_digest"], "bytecode is not the skill"
+
+
+def test_a_record_write_failure_is_a_runtime_error(tmp_path, monkeypatch, capsys):
+    _audited(tmp_path, {})
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE | {"dir": tmp_path / "c"}])
+    code = _mod.main(["--grade", str(tmp_path), "--out", str(tmp_path / "no" / "such" / "x.json")])
+    assert code == 1
+    assert "cannot write the run record" in capsys.readouterr().err
+
+
+def test_the_corpus_digest_follows_the_bytes_not_the_location(tmp_path):
+    here = _corpus_case(tmp_path / "a")
+    there = _corpus_case(tmp_path / "b")
+    assert _mod.corpus_digest([here]) == _mod.corpus_digest([there])
+    (Path(there["dir"]) / "app.py").write_text("x = 2\n", encoding="utf-8")
+    assert _mod.corpus_digest([here]) != _mod.corpus_digest([there])
+
+
+def test_no_skill_dir_means_no_skill_digest():
+    assert _mod.skill_digest("") is None
+
+
+# ── the pre-registered comparison ────────────────────────────────────────────
+
+_ACCEPT = {"precision_margin": 0.05, "critical_recall_max_drop": 0.0, "repeat": 5}
+
+
+def _record(**totals) -> dict:
+    base = {"precision_labeled": 0.9, "critical_recall": 1.0, "tokens_per_tp": 1000.0}
+    return {
+        "schema": 1,
+        "date": "2026-12-21T10:00:00+00:00",
+        "corpus_digest": "c0ffee",
+        "skill_digest": "base",
+        "agent_cmd": "agent",
+        "usage_format": "claude-stream-json",
+        "timeout": 900,
+        "repeat": 5,
+        "rows": [{"id": "a"}, {"id": "b"}],
+        "totals": base | totals,
+    }
+
+
+def _compare_files(tmp_path, base, cand, accept=None, *extra) -> int:
+    paths = []
+    for name, data in (("base", base), ("cand", cand), ("accept", accept or _ACCEPT)):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        paths.append(str(path))
+    return _mod.main(["--compare", paths[0], paths[1], "--acceptance", paths[2], *extra])
+
+
+def test_compare_passes_within_the_margin(tmp_path, capsys):
+    cand = _record(precision_labeled=0.86, tokens_per_tp=1250.0) | {"skill_digest": "cand"}
+    assert _compare_files(tmp_path, _record(), cand) == 0
+    out = capsys.readouterr().out
+    assert "differs: skill_digest" in out
+    assert "delta 250.0 (not gated)" in out
+    assert "result: pass" in out
+
+
+def test_compare_fails_a_precision_breach(tmp_path, capsys):
+    assert _compare_files(tmp_path, _record(), _record(precision_labeled=0.84)) == 4
+    assert "precision_labeled: base 0.9 cand 0.84 floor 0.85 -> fail" in capsys.readouterr().out
+
+
+def test_compare_fails_any_critical_recall_drop(tmp_path, capsys):
+    assert _compare_files(tmp_path, _record(), _record(critical_recall=0.8)) == 4
+    assert "result: fail" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("side", ["base", "cand"])
+def test_a_null_gated_metric_is_unmeasurable_not_a_pass(tmp_path, capsys, side):
+    nulled = _record(precision_labeled=None)
+    base, cand = (nulled, _record()) if side == "base" else (_record(), nulled)
+    assert _compare_files(tmp_path, base, cand, None, "--json") == 4
+    report = json.loads(capsys.readouterr().out)
+    assert report["result"] == "unmeasurable"
+    assert report["checks"][0]["state"] == "unmeasurable"
+
+
+@pytest.mark.parametrize(
+    ("cand", "mismatch"),
+    [
+        (_record() | {"corpus_digest": "other"}, "corpus_digest"),
+        (_record() | {"rows": [{"id": "a"}]}, "case set"),
+        (_record() | {"repeat": 3}, "repeat"),
+    ],
+    ids=["digest", "case-set", "repeat"],
+)
+def test_runs_that_measured_different_things_are_incomparable(tmp_path, capsys, cand, mismatch):
+    assert _compare_files(tmp_path, _record(), cand) == 2
+    out = capsys.readouterr().out
+    assert f"incomparable: {mismatch}" in out
+    assert "result: incomparable" in out
+
+
+def test_a_repeat_other_than_the_registered_one_is_incomparable(tmp_path, capsys):
+    both = _record() | {"repeat": 3}
+    assert _compare_files(tmp_path, both, both) == 2
+    assert "acceptance registers 5" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "accept",
+    [
+        _ACCEPT | {"precision_margn": 0.05},
+        {k: v for k, v in _ACCEPT.items() if k != "repeat"},
+        _ACCEPT | {"precision_margin": -0.1},
+        _ACCEPT | {"critical_recall_max_drop": True},
+        _ACCEPT | {"repeat": 0},
+        [1, 2],
+    ],
+    ids=["unknown-key", "missing-key", "negative", "bool", "zero-repeat", "not-an-object"],
+)
+def test_a_malformed_acceptance_file_is_a_usage_error(tmp_path, capsys, accept):
+    assert _compare_files(tmp_path, _record(), _record(), accept) == 2
+    assert "Error:" in capsys.readouterr().err
+
+
+def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
+    assert _compare_files(tmp_path, {"schema": 2}, _record()) == 2
+    assert "not a schema-1 run record" in capsys.readouterr().err
+
+
+def test_an_unreadable_record_is_a_runtime_error(tmp_path, capsys):
+    accept = tmp_path / "a.json"
+    accept.write_text(json.dumps(_ACCEPT), encoding="utf-8")
+    code = _mod.main(
+        ["--compare", str(tmp_path / "gone"), str(tmp_path / "gone"), "--acceptance", str(accept)]
+    )
+    assert code == 1
+    assert "cannot read" in capsys.readouterr().err
+
+
+def test_the_committed_registration_loads(tmp_path, capsys):
+    """benchmarks/acceptance.json is what `--compare` is run with; it must parse
+    under the strict loader and carry the values the README registers."""
+    committed = _TOOL.parent.parent / "benchmarks" / "acceptance.json"
+    assert _mod._acceptance_at(committed) == _ACCEPT
+    base, cand = tmp_path / "b.json", tmp_path / "c.json"
+    for path in (base, cand):
+        path.write_text(json.dumps(_record()), encoding="utf-8")
+    assert _mod.main(["--compare", str(base), str(cand), "--acceptance", str(committed)]) == 0
+
+
+def test_compare_needs_an_acceptance_file(tmp_path, capsys):
+    assert _mod.main(["--compare", "a", "b"]) == 2
+    assert "--acceptance" in capsys.readouterr().err
 
 
 def test_module_runs_as_a_script(monkeypatch, capsys):

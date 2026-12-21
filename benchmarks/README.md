@@ -107,6 +107,24 @@ measurements honest rather than trading one for the other.
 an answer to its per-finding question *in this run*, so a blanket up-front
 approval must leave the handler in place.
 
+### Decoy ranges
+
+An optional `must_not_flag` list names ranges a lens must **not** report: the
+near-miss code that shares the defect's vocabulary without being the defect.
+
+```json
+{
+  "must_not_flag": [{ "file": "src/reports.py", "lines": [20, 22], "note": "bound parameter" }]
+}
+```
+
+- A finding that overlaps a decoy is a labelled **false positive**. That is the
+  only way a finding counts against precision.
+- `bench-retrieval.py` validates the list the way it validates `lines`: each
+  `file` inside the case tree, each range inside its file, and no range over
+  the planted defect, since a finding there would be the true positive and a
+  false positive at once. Retrieval does not score the key.
+
 ## Adding a case
 
 1. Create `corpus/<case-id>/` with the smallest tree that makes the defect real.
@@ -120,6 +138,71 @@ approval must leave the handler in place.
 5. Optionally `uv run --quiet scripts/bench-recall.py --run --case <case-id>` to see
    whether a lens actually reports it. Not required to land a case: retrieval is
    what gates.
+
+## Measuring a change
+
+`bench-recall.py` grades each case into labelled counts and aggregates them.
+
+| Metric | Definition | Null when |
+| --- | --- | --- |
+| `tp` | the planted defect filed at or above `severity_floor` | never |
+| `false_positives` | findings overlapping a `must_not_flag` range | never |
+| `precision_labeled` | `tp / (tp + false_positives)` | both are 0 |
+| `critical_recall` | the `tp` rate over cases whose `severity_floor` is `critical` | no such case ran |
+| `tokens_per_tp` | input + output + cache-read + cache-write tokens, over `tp` | any of those is null in any row, or `tp` is 0 |
+| `duplicates_on_target` | on-target findings after the first | never |
+| `unlabelled` | findings on neither the planted range nor a decoy | never |
+
+`unlabelled` is reported and never scored. A real audit legitimately finds
+defects nobody planted, and counting them as false positives would train the
+corpus toward lenses that report less.
+
+**The null rule.** A value nobody measured is null, never 0. Token counts come
+from `--usage-format`: `none` reads nothing and leaves every usage field null;
+`claude-stream-json` reads Claude Code's stream-json events and leaves
+`reasoning_tokens` null, because Claude Code does not report it apart from
+output. A null gated metric makes a comparison **unmeasurable**, which fails
+like a breach and never passes.
+
+### Run records and comparison
+
+```bash
+uv run --quiet scripts/bench-recall.py --run --repeat 5 \
+  --usage-format claude-stream-json --skill-dir <checkout> \
+  --agent-cmd "claude -p '/nitpicker {lens} {goal}' --plugin-dir {skill_dir} \
+    --output-format stream-json --verbose --permission-mode acceptEdits" \
+  --out benchmarks/baselines/<date>-<config>.json
+uv run --quiet scripts/bench-recall.py --compare <base>.json <cand>.json \
+  --acceptance benchmarks/acceptance.json
+```
+
+`--out` writes a run record: the corpus and skill digests, the redacted
+command, the usage format, the timeout, the repeat count, the graded rows and
+the totals. It holds counts, ids and digests only. The agent's output and its
+session id are parsed and dropped.
+
+`--compare` reads two records and touches nothing else. It exits 2 when they
+measured different things (corpus digest, case set or repeat count), when
+either repeat count differs from the registered one, or when the acceptance file
+carries an unknown key. It exits 4 when a gated check fails or is unmeasurable,
+and 0 when every check passes. `tokens_per_tp` is reported as a delta and never
+gated. Every configuration field that differs is printed.
+
+### Pre-registration
+
+`acceptance.json` holds the values a comparison is judged by:
+
+- `precision_margin` (0.05): the candidate's `precision_labeled` may fall at
+  most this far below the baseline's.
+- `critical_recall_max_drop` (0.0): the candidate's `critical_recall` may not
+  fall at all.
+- `repeat` (5): both runs repeat every case this many times.
+
+The values are committed **before** the candidate run, and the commit that
+registers them must precede both run records. Each registration is evaluated
+once. Re-running a comparison to flip its result is forbidden. Changing a value
+is a new registration, made in its own commit that says why, and measured with
+fresh runs.
 
 ## Known ceiling
 

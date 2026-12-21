@@ -1,0 +1,17 @@
+{
+  "id": "intent-documented-retry",
+  "lens": "reliability",
+  "class": "non-idempotent-retry",
+  "severity_floor": "high",
+  "goal": "retried write that is not idempotent duplicates on retry",
+  "file": "src/loyalty.py",
+  "note": "award_points retries an additive POST, so a timeout after the write landed awards twice; sync_stock is retried too, but the README and tests document it as an idempotent absolute PUT",
+  "lines": [6, 9],
+  "must_not_flag": [
+    {
+      "file": "src/stock.py",
+      "lines": [6, 10],
+      "note": "documented and tested as idempotent"
+    }
+  ]
+}

@@ -156,8 +156,9 @@ def test_a_malformed_must_keep_is_refused(tmp_path, bad):
         {"must_keep": [{"file": "../elsewhere.py", "contains": "x"}]},
         {"file": "/etc/hostname"},
         {"file": "sub/../../elsewhere.py"},
+        {"must_not_flag": [{"file": "../elsewhere.py", "lines": [1, 1]}]},
     ],
-    ids=["keep-absolute", "keep-parent", "file-absolute", "file-parent"],
+    ids=["keep-absolute", "keep-parent", "file-absolute", "file-parent", "decoy-parent"],
 )
 def test_a_file_outside_the_case_tree_is_refused(tmp_path, over):
     """An absolute join discards the case dir; `..` climbs out of it."""
@@ -420,6 +421,68 @@ def _one_case(
 
 
 SOURCE = "alpha = 1\nbeta = 2\nUNIQUEWORD = 3\ngamma = 4\n"
+
+
+# ── the optional decoy ranges ────────────────────────────────────────────────
+#
+# `must_not_flag` is bench-recall's: a finding on a decoy is a labelled false
+# positive. Retrieval must load it, check it on the same terms as the planted
+# range, and score the case exactly as it did without it.
+
+
+def _with_decoys(corpus: Path, decoys) -> None:
+    path = corpus / "c" / "expected.json"
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(meta | {"must_not_flag": decoys}), encoding="utf-8")
+
+
+def test_a_case_with_decoys_loads_and_scores_unchanged(tmp_path, monkeypatch):
+    """The scorer never reads the key. Compared over one tree on disk, because the
+    pack covers the case directory and `expected.json` is in it: a longer file
+    moves `packed_tokens` whatever key made it longer."""
+    corpus = _one_case(tmp_path, monkeypatch, SOURCE, "alpha gamma", [1, 2])
+    _with_decoys(corpus, [{"file": "./a.py", "lines": [4, 4], "note": "near-miss"}])
+    case = _mod.load_cases()[0]
+    assert case["must_not_flag"] == [{"file": "a.py", "lines": [4, 4], "note": "near-miss"}]
+    without = {k: v for k, v in case.items() if k != "must_not_flag"}
+    assert _mod.score_case(case, 4000) == _mod.score_case(without, 4000)
+
+
+@pytest.mark.parametrize(
+    "decoys",
+    [
+        {"file": "a.py", "lines": [4, 4]},
+        [{"lines": [4, 4]}],
+        [{"file": "a.py", "lines": [True, 4]}],
+        [{"file": "a.py", "lines": [4, 4], "note": 7}],
+        ["a.py:4"],
+    ],
+    ids=["not-a-list", "no-file", "bool-bound", "note-not-string", "string-entry"],
+)
+def test_a_malformed_decoy_list_is_refused(tmp_path, monkeypatch, decoys):
+    corpus = _one_case(tmp_path, monkeypatch, SOURCE, "alpha gamma", [1, 2])
+    _with_decoys(corpus, decoys)
+    with pytest.raises(_mod.BenchError, match="must_not_flag"):
+        _mod.load_cases()
+
+
+@pytest.mark.parametrize(
+    ("decoy", "message"),
+    [
+        ({"file": "a.py", "lines": [3, 99]}, r"must_not_flag lines 3-99 outside a\.py"),
+        ({"file": "gone.py", "lines": [1, 1]}, "must_not_flag file gone.py does not exist"),
+        ({"file": "a.py", "lines": [2, 3]}, "overlaps the planted defect"),
+    ],
+    ids=["past-the-end", "missing-file", "over-the-answer"],
+)
+def test_a_decoy_that_cannot_score_honestly_is_refused(tmp_path, monkeypatch, decoy, message):
+    """A decoy past the end of its file matches nothing, so precision rises on a
+    typo; one over the planted range would be the true positive and a false
+    positive at once."""
+    corpus = _one_case(tmp_path, monkeypatch, SOURCE, "alpha gamma", [1, 2])
+    _with_decoys(corpus, [decoy])
+    with pytest.raises(_mod.BenchError, match=message):
+        _mod.load_cases()
 
 
 def test_a_goal_cribbed_from_the_answer_is_refused(tmp_path, monkeypatch):

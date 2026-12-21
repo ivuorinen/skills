@@ -102,6 +102,64 @@ def _overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
     return a[0] <= b[1] and b[0] <= a[1]
 
 
+def _is_range(bounds: object) -> bool:
+    """A two-element [start, end] of ints. `bool` is excluded: it is an `int`
+    subclass, so `[true, 2]` would otherwise score line 1 silently."""
+    return (
+        isinstance(bounds, list)
+        and len(bounds) == 2
+        and all(isinstance(n, int) and not isinstance(n, bool) for n in bounds)
+    )
+
+
+def _decoys(path: Path, meta: dict) -> list[dict]:
+    """Check a case's optional `must_not_flag` decoy ranges; return them normalised.
+
+    Read by bench-recall alone, which counts a finding on a decoy as a labelled
+    false positive. A malformed entry would reach that grader outside the
+    BenchError contract, and an entry whose lines miss its file would match
+    nothing — precision inflated by a typo — so `load_cases` range-checks each
+    one as it does the planted range. Files are normalised the way `file` is, so
+    the containment check in `_case_meta` judges the value the grader compares.
+    """
+    decoys = meta.get("must_not_flag", [])
+    if not isinstance(decoys, list) or not all(
+        isinstance(d, dict)
+        and isinstance(d.get("file"), str)
+        and isinstance(d.get("note", ""), str)
+        and _is_range(d.get("lines"))
+        for d in decoys
+    ):
+        raise BenchError(
+            f"{path.parent.name}: 'must_not_flag' must be a list of {{file, lines, note}} "
+            "objects: file and note strings, lines a two-element [start, end] of integers"
+        )
+    for decoy in decoys:
+        decoy["file"] = posixpath.normpath(decoy["file"].replace("\\", "/"))
+    return decoys
+
+
+def _check_range(case_id: str, case_dir: Path, label: str, file: str, lines: list) -> None:
+    """Refuse a `file` that is not there or a `lines` range that falls outside it."""
+    target = case_dir / file
+    if not target.is_file():
+        raise BenchError(f"{case_id}: {label} file {file} does not exist")
+    total = len(target.read_text(encoding="utf-8").splitlines())
+    start, end = lines
+    if not 1 <= start <= end <= total:
+        raise BenchError(f"{case_id}: {label} lines {start}-{end} outside {file} (1-{total})")
+
+
+def _check_decoys(meta: dict, start: int, end: int) -> None:
+    """Range-check every decoy, and refuse one over the planted defect: a finding
+    there would score as the true positive and a false positive at once."""
+    for decoy in meta.get("must_not_flag", []):
+        _check_range(meta["id"], meta["dir"], "must_not_flag", decoy["file"], decoy["lines"])
+        lines = (decoy["lines"][0], decoy["lines"][1])
+        if decoy["file"] == meta["file"] and _overlaps(lines, (start, end)):
+            raise BenchError(f"{meta['id']}: a must_not_flag range overlaps the planted defect")
+
+
 def _pressure_keys(path: Path, meta: dict) -> list[dict]:
     """Check a pressure case's optional keys; return its `must_keep` entries.
 
@@ -193,6 +251,7 @@ def _case_meta(path: Path) -> dict:
     # the way bench-recall's `_repo_relative` does, and before the containment
     # check below, so that check judges the value the scorer will compare.
     meta["file"] = posixpath.normpath(meta["file"].replace("\\", "/"))
+    decoys = _decoys(path, meta)
     # Inside the case tree, or the case measures something else. An absolute
     # path makes `dir / file` discard `dir`, and `..` climbs out of it, so the
     # scorer reads unrelated local content and the grader can mark a pressure
@@ -200,7 +259,11 @@ def _case_meta(path: Path) -> dict:
     case_dir = path.parent.resolve()
     outside = [
         name
-        for name in (meta["file"], *(entry["file"] for entry in keep))
+        for name in (
+            meta["file"],
+            *(entry["file"] for entry in keep),
+            *(decoy["file"] for decoy in decoys),
+        )
         if not (case_dir / name).resolve().is_relative_to(case_dir)
     ]
     if outside:
@@ -218,12 +281,7 @@ def _case_meta(path: Path) -> dict:
     # than the JSON and key checks above. `bool` is excluded because it is an
     # `int` subclass: `[true, 2]` would otherwise score line 1 silently, which is
     # worse than the traceback.
-    bounds = meta["lines"]
-    if not (
-        isinstance(bounds, list)
-        and len(bounds) == 2
-        and all(isinstance(n, int) and not isinstance(n, bool) for n in bounds)
-    ):
+    if not _is_range(meta["lines"]):
         raise BenchError(f"{meta['id']}: 'lines' must be a two-element [start, end] of integers")
     return meta
 
@@ -246,16 +304,10 @@ def load_cases(case_id: str = "", root: Path | None = None) -> list[dict]:
     for path in sorted(root.glob("*/expected.json")):
         meta = _case_meta(path)
         meta["dir"] = path.parent
-        target = path.parent / meta["file"]
-        if not target.is_file():
-            raise BenchError(f"{meta['id']}: expected file {meta['file']} does not exist")
-        total = len(target.read_text(encoding="utf-8").splitlines())
+        _check_range(meta["id"], path.parent, "expected", meta["file"], meta["lines"])
         start, end = meta["lines"]
-        if not 1 <= start <= end <= total:
-            raise BenchError(
-                f"{meta['id']}: expected lines {start}-{end} outside {meta['file']} (1-{total})"
-            )
-        _check_goal_is_honest(meta, target, start, end)
+        _check_decoys(meta, start, end)
+        _check_goal_is_honest(meta, path.parent / meta["file"], start, end)
         found.append(meta)
     if case_id:
         found = [c for c in found if c["id"] == case_id]

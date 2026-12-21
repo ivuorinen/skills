@@ -9,5 +9,17 @@
   "lines": [
     11,
     12
+  ],
+  "must_not_flag": [
+    {
+      "file": "src/reports.py",
+      "lines": [4, 6],
+      "note": "summary binds account_id"
+    },
+    {
+      "file": "src/reports.py",
+      "lines": [15, 112],
+      "note": "load_0 to load_19 bind account_id"
+    }
   ]
 }
