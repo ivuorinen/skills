@@ -29,7 +29,7 @@ This command writes no findings file: it changes code, not the findings store, a
 
 ## Process
 
-Work these steps in order. Copy every plan task into the task list before Step 2 begins (one tracker entry per task); no task is silently dropped.
+Work these steps in order. Copy every plan task into the task list before Step 2 begins (one tracker entry per task, with the task's `files:` as its `anchors` where the tracker takes them); no task is silently dropped.
 
 ### Step 1 — Setup
 
@@ -43,7 +43,7 @@ Work these steps in order. Copy every plan task into the task list before Step 2
 For each task, in plan order:
 
 1. Mark it in_progress.
-2. **Re-check the plan against reality.** Open the current state of every file the task names. If a file no longer matches what the plan assumed, that task's review is stale: do **not** apply the planned diff mechanically. Re-derive the task's intent against the current code. Adapt the change only when it stays within the files the task already names, adds no new file, API, or dependency, and is still provable by the task's existing `verify:` — then record that the task was rebased onto the changed file. If the intent is unclear, the divergence suggests a conflict, or the adaptation would exceed those bounds, treat it as a blocker (Step 3) and STOP.
+2. **Re-check the plan against reality.** Open the current state of every file the task names. If a file no longer matches what the plan assumed, that task's review is stale: do **not** apply the planned diff mechanically. Re-derive the task's intent against the current code. Adapt the change only when it stays within the files the task already names, adds no new file, API, or dependency, and is still provable by the task's existing `verify:` — then record that the task was rebased onto the changed file. If the intent is unclear, the divergence suggests a conflict, or the adaptation would exceed those bounds, treat it as a blocker (Step 3) and STOP. A task the tracker reports `stale` or `unverified` — one an earlier session left open — takes this re-check before anything else: work the tree already holds closes it as found done (`_conventions.md` § Execution), and is never applied twice.
 3. **Make the minimal change the task specifies.** No unrelated cleanup, no gold-plating, no task skipped for being inconvenient.
 4. **Run that task's `verify:` step now, before the next task.** Never batch verifications to the end — the per-task verify is what localizes a failure to one task. A slow verify is still run to completion and its output read before the task is marked done; slowness licenses waiting, never skipping. Confirm the verify actually exercises this task's change: a verify that passes against the unmodified code — a tautology, `true`, an assertion on unchanged behaviour — is not evidence, and the task is not done until a real check is green.
 5. **A task with no `verify:` step cannot be marked done.** Derive an observable check that would fail if the change were absent and run it; if none can be derived, treat the missing verification as a blocker (Step 3). Never complete a task on zero evidence.

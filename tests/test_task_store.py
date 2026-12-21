@@ -1,0 +1,345 @@
+"""task_store: the file-backed list behind the MCP task tools, on real files and real git."""
+
+import json
+import os
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from _loader import load_path
+
+_TOOL = (
+    Path(__file__).resolve().parent.parent / "skills" / "nitpicker" / "scripts" / "task_store.py"
+)
+task_store = load_path("task_store", _TOOL)
+
+
+def _git(*args: str, cwd: Path) -> None:
+    """Run git with no inherited repository variables, so a test run from a git
+    hook cannot initialise or commit into the repository running the hook."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+
+
+def _repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git("init", "-q", cwd=path)
+    return path
+
+
+def _path(tmp_path: Path) -> Path:
+    """A tasks file inside a `.git` directory, where `locate` puts it.
+
+    The `.git` beside it is what ends the store lock's symlink walk at the
+    repository, as it does in a real checkout.
+    """
+    (tmp_path / ".git").mkdir(exist_ok=True)
+    return tmp_path / ".git" / "nitpicker" / "tasks.json"
+
+
+def _record(tid: str = "1", **over) -> dict:
+    stamp = datetime.now(UTC).isoformat(timespec="seconds")
+    task = {
+        "id": tid,
+        "subject": f"task {tid}",
+        "description": "",
+        "active_form": "",
+        "status": "pending",
+        "owner": "",
+        "blocks": [],
+        "blocked_by": [],
+        "metadata": {},
+        "created": stamp,
+        "updated": stamp,
+        "session": "earlier",
+        "anchors": [],
+        "origin": "task",
+    }
+    return task | over
+
+
+def _write(path: Path, tasks: list, next_id: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ids = [int(t["id"]) for t in tasks]
+    payload = {"schema": 1, "next_id": next_id or max(ids, default=0) + 1, "tasks": tasks}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+# ── where the list lives ──────────────────────────────────────────────────────
+
+
+def test_the_list_lives_in_the_git_dir(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    path = task_store.locate(repo)
+    assert path is not None
+    assert path.resolve() == (repo / ".git" / "nitpicker" / "tasks.json").resolve()
+
+
+def test_each_worktree_gets_its_own_list(tmp_path):
+    main = _repo(tmp_path / "main")
+    identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+    no_side_effects = ("-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null")
+    _git(*identity, *no_side_effects, "commit", "-q", "--allow-empty", "-m", "x", cwd=main)
+    _git("worktree", "add", "-q", str(tmp_path / "wt"), cwd=main)
+    in_main, in_worktree = task_store.locate(main), task_store.locate(tmp_path / "wt")
+    assert in_main is not None and in_worktree is not None
+    assert in_main != in_worktree
+    assert "worktrees" in in_worktree.parts
+
+
+def test_outside_a_repository_there_is_no_file(tmp_path):
+    assert task_store.locate(tmp_path) is None
+    # An empty `.git` is a marker to `find_repo_root`, not a repository to git.
+    (tmp_path / ".git").mkdir()
+    assert task_store.locate(tmp_path) is None
+
+
+def test_without_git_there_is_no_file(tmp_path, monkeypatch):
+    repo = _repo(tmp_path / "repo")
+    monkeypatch.setenv("PATH", str(tmp_path / "no-binaries-here"))
+    assert task_store.locate(repo) is None
+
+
+def test_an_inherited_git_dir_does_not_redirect_the_list(tmp_path, monkeypatch):
+    """A server started from a git hook inherits GIT_DIR, which names the hook's
+    repository, not the project's."""
+    project, other = _repo(tmp_path / "project"), _repo(tmp_path / "other")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    path = task_store.locate(project)
+    assert path is not None
+    assert path.resolve().is_relative_to((project / ".git").resolve())
+
+
+# ── persistence ───────────────────────────────────────────────────────────────
+
+
+def test_a_restart_returns_every_task_and_continues_the_ids(tmp_path):
+    path = _path(tmp_path)
+    first = task_store.Store(path)
+    with first.transaction() as state:
+        kept = task_store.add(state, "s1", "one")
+        dropped = task_store.add(state, "s1", "two")
+    with first.transaction() as state:
+        task_store.delete(state, task_store.find(state, dropped["id"]))
+
+    restarted = task_store.Store(path)
+    assert restarted.persistent is True
+    assert [*restarted.read()["tasks"]] == [kept["id"]]
+    with restarted.transaction() as state:
+        # Past the deleted id, not back to it: a stale reference must not
+        # resolve to a different task after a restart either.
+        assert task_store.add(state, "s2", "three")["id"] == "3"
+    assert json.loads(path.read_text(encoding="utf-8"))["schema"] == 1
+
+
+def test_two_stores_writing_in_turn_keep_both_writes(tmp_path):
+    path = _path(tmp_path)
+    project, plugin = task_store.Store(path), task_store.Store(path)
+    with project.transaction() as state:
+        task_store.add(state, "project", "from the project server")
+    with plugin.transaction() as state:
+        task_store.add(state, "plugin", "from the plugin server")
+    for store in (project, plugin):
+        subjects = [t["subject"] for t in store.read()["tasks"].values()]
+        assert subjects == ["from the project server", "from the plugin server"]
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_a_failed_transaction_writes_nothing(tmp_path, persistent):
+    store = task_store.Store(_path(tmp_path) if persistent else None)
+    with store.transaction() as state:
+        task_store.add(state, "s", "kept")
+    before = store.read()
+    with pytest.raises(ValueError, match="refused"), store.transaction() as state:
+        task_store.add(state, "s", "half-done")
+        raise ValueError("refused")
+    assert store.read() == before
+
+
+def test_a_memory_read_is_a_copy():
+    store = task_store.Store(None)
+    assert store.persistent is False
+    store.read()["tasks"]["1"] = _record()
+    assert store.read() == {"next_id": 1, "tasks": {}}
+
+
+def test_an_unknown_id_names_itself():
+    with pytest.raises(ValueError, match="no task with id '7'"):
+        task_store.find({"next_id": 1, "tasks": {}}, "7")
+
+
+# ── a file this module did not write ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"{not json",
+        b"\xff\xfe\x00",
+        b"[]",
+        json.dumps({"schema": 2, "next_id": 1, "tasks": []}).encode(),
+        json.dumps({"schema": 1, "next_id": 0, "tasks": []}).encode(),
+        json.dumps({"schema": 1, "next_id": True, "tasks": []}).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": {}}).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": ["1"]}).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record() | {"owner": None}]}).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(status="done")]}).encode(),
+        json.dumps({"schema": 1, "next_id": 9, "tasks": [_record("01")]}).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record("2")]}).encode(),
+        json.dumps({"schema": 1, "next_id": 3, "tasks": [_record(), _record()]}).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(updated="yesterday")]}).encode(),
+        json.dumps(
+            {"schema": 1, "next_id": 2, "tasks": [_record(updated="2026-01-01T00:00:00")]}
+        ).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(origin="import")]}).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(anchors=["a.py"])]}).encode(),
+        json.dumps(
+            {"schema": 1, "next_id": 2, "tasks": [_record(anchors=[{"anchor": "a.py"}])]}
+        ).encode(),
+    ],
+    ids=[
+        "not-json",
+        "not-utf8",
+        "not-an-object",
+        "other-schema",
+        "zero-next-id",
+        "bool-next-id",
+        "tasks-not-a-list",
+        "task-not-an-object",
+        "field-of-the-wrong-type",
+        "unknown-status",
+        "non-canonical-id",
+        "id-next-id-would-reuse",
+        "repeated-id",
+        "unparseable-timestamp",
+        "naive-timestamp",
+        "unknown-origin",
+        "anchor-not-an-object",
+        "anchor-without-fingerprint",
+    ],
+)
+def test_a_malformed_file_is_an_error_and_is_never_overwritten(tmp_path, content):
+    path = _path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    store = task_store.Store(path)
+    with pytest.raises(task_store.TaskStoreError, match="left as it is") as read:
+        store.read()
+    assert str(path) in str(read.value)
+    with pytest.raises(task_store.TaskStoreError), store.transaction() as state:
+        task_store.add(state, "s", "would have replaced the file")
+    assert path.read_bytes() == content
+
+
+def test_an_unreadable_file_is_an_error(tmp_path):
+    path = _path(tmp_path)
+    path.mkdir(parents=True)  # a directory where the file should be
+    with pytest.raises(task_store.TaskStoreError, match="cannot read the task list"):
+        task_store.Store(path).read()
+
+
+@pytest.mark.parametrize("linked", ["file", "directory"])
+def test_a_symlinked_list_is_refused(tmp_path, linked):
+    path = _path(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _write(elsewhere / "tasks.json", [_record()])
+    original = (elsewhere / "tasks.json").read_bytes()
+    if linked == "file":
+        path.parent.mkdir(parents=True)
+        path.symlink_to(elsewhere / "tasks.json")
+    else:
+        path.parent.symlink_to(elsewhere, target_is_directory=True)
+    store = task_store.Store(path)
+    with pytest.raises(task_store.TaskStoreError, match="is a symlink"):
+        store.read()
+    # The store lock refuses the linked directory before the read does.
+    with pytest.raises(Exception, match="symlink"), store.transaction() as state:
+        task_store.add(state, "s", "written through the link")
+    assert (elsewhere / "tasks.json").read_bytes() == original
+
+
+# ── retention and redaction ───────────────────────────────────────────────────
+
+
+def test_retention_drops_an_old_completed_task_and_keeps_an_old_open_one(tmp_path):
+    path = _path(tmp_path)
+    old = (datetime.now(UTC) - timedelta(days=8)).isoformat(timespec="seconds")
+    recent = (datetime.now(UTC) - timedelta(days=1)).isoformat(timespec="seconds")
+    _write(
+        path,
+        [
+            _record("1", status="completed", updated=old, blocks=["2"]),
+            _record("2", status="pending", updated=old, blocked_by=["1"]),
+            _record("3", status="completed", updated=recent),
+        ],
+    )
+    store = task_store.Store(path)
+    with store.transaction():
+        pass
+    tasks = store.read()["tasks"]
+    assert [*tasks] == ["2", "3"]
+    # The dropped task's links go with it, so nothing stays blocked by a ghost.
+    assert tasks["2"]["blocked_by"] == []
+
+
+def test_text_is_redacted_before_it_is_stored(tmp_path):
+    token = "gh" + "p_" + "A" * 36
+    path = _path(tmp_path)
+    store = task_store.Store(path)
+    with store.transaction() as state:
+        task = task_store.add(
+            state,
+            "s1",
+            f"rotate {token}",
+            description=f"found {token}",
+            metadata={"notes": [f"leaked {token}"], "count": 3},
+        )
+        task_store.edit(task, "s2", {"owner": f"by {token}", "status": "in_progress"}, None)
+    stored = path.read_text(encoding="utf-8")
+    assert token not in stored
+    task = store.read()["tasks"][task["id"]]
+    assert task["metadata"]["count"] == 3
+    assert (task["status"], task["session"]) == ("in_progress", "s2")
+
+
+# ── anchors ───────────────────────────────────────────────────────────────────
+
+
+def test_a_file_swapped_for_a_link_out_of_the_project_reads_as_changed(tmp_path):
+    """The link is never followed: what it points at is not the project's file."""
+    root, outside = tmp_path / "root", tmp_path / "outside.py"
+    root.mkdir()
+    (root / "app.py").write_text("x\n", encoding="utf-8")
+    outside.write_text("x\n", encoding="utf-8")
+    (name,) = task_store.anchors(root, ["app.py"])
+    before = task_store.fingerprint(root, name)
+    (root / "app.py").unlink()
+    (root / "app.py").symlink_to(outside)
+    assert before != task_store.ABSENT
+    assert task_store.fingerprint(root, name) == task_store.ABSENT
+    # And a link that already points out is refused as an anchor in the first place.
+    with pytest.raises(ValueError, match="outside the project root"):
+        task_store.anchors(root, ["app.py"])
+
+
+def test_what_cannot_be_read_fingerprints_as_absent(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    assert task_store.fingerprint(tmp_path, "pkg") == task_store.ABSENT
+    assert task_store.fingerprint(tmp_path, "") == task_store.ABSENT
+
+
+def test_anchors_need_a_root():
+    assert task_store.anchors(None, []) == []
+    with pytest.raises(ValueError, match="anchors need a project root"):
+        task_store.anchors(None, ["app.py"])
+    with pytest.raises(ValueError, match="anchors need a project root"):
+        task_store.add({"next_id": 1, "tasks": {}}, "s", "t", anchors=["app.py"])
+
+
+def test_an_anchored_task_without_a_root_to_check_it_against_is_unverified(tmp_path):
+    state = {"next_id": 1, "tasks": {}}
+    task = task_store.add(state, "s", "t", anchors=["app.py"], root=tmp_path)
+    assert task_store.validation(task, tmp_path, "s") == "current"
+    assert task_store.validation(task, None, "s") == "unverified"
