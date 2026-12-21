@@ -148,12 +148,17 @@ def _sarif_result(row: dict) -> dict:
     physical: dict = {"artifactLocation": {"uri": uri}}
     if region:
         physical["region"] = region
+    properties = {"status": row["status"], "auditor": row["auditor"]}
+    # Only when recorded: a finding filed before the key existed has none, and
+    # an empty string would read as a value. SARIF's `kind` stays unchanged.
+    if row.get("verification"):
+        properties["verification"] = row["verification"]
     return {
         "ruleId": row["id"],
         "level": SARIF_LEVEL.get(row["severity"], "warning"),
         "message": {"text": row["title"]},
         "locations": [{"physicalLocation": physical}],
-        "properties": {"status": row["status"], "auditor": row["auditor"]},
+        "properties": properties,
     }
 
 

@@ -12,6 +12,7 @@ something — anything — is how a recall benchmark becomes a participation pri
 
 import contextlib
 import hashlib
+import io
 import json
 import os
 import resource
@@ -71,7 +72,13 @@ def _audited(tmp_path: Path, *filed: dict) -> Path:
     store = root / findings.DEFAULT_ROOT
     store.mkdir(parents=True)
     for spec in filed:
+        if spec.get("verification") == "verified":
+            # `verified` is refused without an anchor the tool could fingerprint,
+            # so the cited source has to exist inside a repository.
+            (root / ".git").mkdir(exist_ok=True)
+            (root / "app.py").write_text("".join(f"line {n}\n" for n in range(1, 61)), "utf-8")
         findings.new_finding(
+            verification=spec.get("verification", "unverified"),
             root=store,
             auditor=spec.get("auditor", "security"),
             severity=spec.get("severity", "high"),
@@ -766,6 +773,9 @@ _LABELS = {
     "false_positives": 0,
     "duplicates_on_target": 0,
     "unlabelled": 0,
+    "verified_tp": 0,
+    "verified_false_positives": 0,
+    "ledger": None,
 }
 
 
@@ -804,8 +814,10 @@ def test_aggregate_averages_each_axis_separately():
         "duplicates_on_target": 0,
         "unlabelled": 0,
         "precision_labeled": 1.0,
+        "verified_precision": None,
         "critical_recall": None,
         "tokens_per_tp": None,
+        "ledger": None,
     }
 
 
@@ -868,6 +880,77 @@ def test_a_finding_on_neither_range_is_unlabelled_and_unscored(tmp_path):
     row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")
     assert (row["tp"], row["false_positives"], row["unlabelled"]) == (1, 0, 2)
     assert _mod.aggregate([row])["precision_labeled"] == 1.0
+
+
+def test_verified_precision_scores_only_the_findings_filed_verified(tmp_path):
+    """The unverified decoy hit counts against `precision_labeled` and not here."""
+    _audited(
+        tmp_path,
+        {"verification": "verified"},
+        {"verification": "verified", "location": "app.py:31-31", "title": "Bound query"},
+        {"location": "app.py:30-30", "title": "Bound query, unverified"},
+    )
+    row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")
+    assert (row["verified_tp"], row["verified_false_positives"]) == (1, 1)
+    totals = _mod.aggregate([row])
+    assert totals["precision_labeled"] == pytest.approx(1 / 3)
+    assert totals["verified_precision"] == 0.5
+
+
+def test_a_verified_finding_over_the_defect_and_a_decoy_counts_as_both(tmp_path):
+    """As its unverified labels do, or the widest finding has a verified precision of 1.0."""
+    _audited(tmp_path, {"verification": "verified", "location": "app.py:10-31"})
+    row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")
+    assert (row["tp"], row["false_positives"]) == (1, 1)
+    assert (row["verified_tp"], row["verified_false_positives"]) == (1, 1)
+
+
+def test_a_verified_finding_below_the_floor_is_not_a_verified_true_positive(tmp_path):
+    _audited(tmp_path, {"verification": "verified", "severity": "low"})
+    row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")
+    assert (row["verified_tp"], row["verified_false_positives"]) == (0, 0)
+    assert _mod.aggregate([row])["verified_precision"] is None
+
+
+def test_the_audited_copys_run_ledgers_are_counted_and_none_when_absent(tmp_path):
+    root = _audited(tmp_path, {})
+    assert _mod.grade_case(_DECOY_CASE, root)["ledger"] is None
+    (root / ".git").mkdir()
+    (root / "app.py").write_text("x\n" * 12, encoding="utf-8")
+    runs = root / _mod.ledger.DEFAULT_ROOT
+    append = _mod.ledger.append
+    candidate = {
+        "kind": "candidate",
+        "lens": "security",
+        "location": "app.py:10",
+        "class": "sql-injection",
+        "est_severity": "high",
+        "tier": "V2",
+    }
+    cid = append(runs, "run-a", candidate)["cid"]
+    append(
+        runs,
+        "run-a",
+        {"kind": "verdict", "cid": cid, "status": "verified", "evidence": ["app.py:10"]},
+    )
+    append(runs, "run-b", candidate | {"location": "app.py:11"})
+    (runs / "run-c.jsonl").write_text("{torn\n", encoding="utf-8")
+    (runs / "run-d.jsonl").write_bytes(b'"\xff"\n')
+    (runs / "run-e.jsonl").write_text("[" * 100_000, encoding="utf-8")
+    counts = _mod.grade_case(_DECOY_CASE, root)["ledger"]
+    assert counts == {
+        "verified": 1,
+        "refuted": 0,
+        "unverified": 0,
+        "open_hypotheses": 1,
+        "unreadable": 3,
+    }
+    other = _mod.grade_case(_DECOY_CASE, _audited(tmp_path / "second", {}))
+    totals = _mod.aggregate([_mod.grade_case(_DECOY_CASE, root), other])
+    assert totals["ledger"] == counts
+    out = io.StringIO()
+    _mod.render([], totals | {"verified_precision": None}, out)
+    assert "verified_precision=n/a ledger: verified=1 refuted=0" in out.getvalue()
 
 
 _SHIPPED_DECOY_CASES = [c for c in _mod.load_all_cases() if c.get("must_not_flag")]
@@ -3108,6 +3191,9 @@ def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
         _record(a={"repetition": 6}),
         _record(a={"repetition": None}),
         _record(a={"exit": 1}),
+        _record() | {"rows": [r | {"verified_tp": None} for r in _rows()]},
+        _record(a={"ledger": {"verified": 1}}),
+        _record() | {"rows": [{k: v for k, v in r.items() if k != "ledger"} for r in _rows()]},
     ],
     ids=[
         "bare",
@@ -3132,6 +3218,9 @@ def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
         "a-repetition-too-many",
         "no-repetition",
         "an-agent-that-failed",
+        "no-verified-count",
+        "part-of-a-ledger",
+        "no-ledger-stated",
     ],
 )
 def test_a_record_that_measured_nothing_or_has_ungraded_rows_is_a_usage_error(

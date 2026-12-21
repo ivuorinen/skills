@@ -100,6 +100,7 @@ from typing import TextIO
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "skills/nitpicker/scripts"))
 import findings  # noqa: E402
+import ledger  # noqa: E402
 from common import load_spec  # noqa: E402
 
 # bench-retrieval.py owns corpus loading and the goal-honesty guard that refuses
@@ -183,6 +184,8 @@ _ROW_TYPES = {
     "false_positives": int,
     "duplicates_on_target": int,
     "unlabelled": int,
+    "verified_tp": int,
+    "verified_false_positives": int,
     "exit": int,
     "repetition": int,
 }
@@ -393,11 +396,46 @@ def _stored_findings(store_root: Path) -> list[dict]:
                 "auditor": fm.get("auditor", ""),
                 "severity": fm.get("severity", ""),
                 "location": fm.get("location", ""),
+                "verification": fm.get("verification", ""),
                 "title": title,
                 "body": body,
             }
         )
     return out
+
+
+# What `_ledger_counts` counts, each in every ledger it reports.
+_LEDGER_COUNTS = (*ledger.STATUSES, "open_hypotheses", "unreadable")
+
+
+def _ledger_counts(audited_dir: Path) -> dict | None:
+    """Verdict counts over the audited copy's run ledgers; None when it kept none.
+
+    Each candidate counts once, at its latest verdict, as `ledger.summary`
+    reports it. A ledger that cannot be read is counted under `unreadable`
+    rather than raised: the agent under test writes this tree, and one bad file
+    must not abort the run, which is the failure audit-db7f7720 recorded.
+    """
+    root = audited_dir / ledger.DEFAULT_ROOT
+    run_ids = ledger.runs(root)
+    if not run_ids:
+        return None
+    counts = dict.fromkeys(_LEDGER_COUNTS, 0)
+    for run_id in run_ids:
+        try:
+            report = ledger.summary(root, run_id)
+        except (findings.FindingError, OSError, *_retrieval.NOT_JSON):
+            counts["unreadable"] += 1
+            continue
+        for status, n in report["by_status"].items():
+            counts[status] += n
+        counts["open_hypotheses"] += len(report["open_hypotheses"])
+    return counts
+
+
+def _verified_tp(matches: list[dict]) -> int:
+    """1 when a finding filed `verified` is on the planted range at the floor."""
+    return int(any(m["severity_ok"] and m["verified"] for m in matches))
 
 
 def _located(finding: dict) -> tuple[str, int, int] | None:
@@ -465,12 +503,14 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
     matches = []
     false_positives = 0
     labelled = 0
+    verified_false_positives = 0
     for finding in filed:
         located = _located(finding)
         if located is None:
             continue
         path, start, end = located
         rel = _repo_relative(path, audited_dir)
+        verified = finding["verification"] == "verified"
         # bench-retrieval's overlap rule, not a local copy free to diverge from it
         # (complexity-f842d3fd).
         on_target = rel == want_file and _retrieval._overlaps((start, end), want)
@@ -478,6 +518,7 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
         # is a false positive too, or the widest finding scores a precision of 1.0.
         on_decoy = _on_decoy(rel, (start, end), decoys)
         false_positives += on_decoy
+        verified_false_positives += on_decoy and verified
         labelled += on_target or on_decoy
         if not on_target:
             continue
@@ -487,6 +528,7 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
                 "id": finding["id"],
                 "severity_ok": _severity_meets(finding["severity"], case["severity_floor"]),
                 "class_signal": bool(class_tokens & set(haystack.split())),
+                "verified": verified,
             }
         )
 
@@ -544,6 +586,10 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
         "false_positives": false_positives,
         "duplicates_on_target": max(len(matches) - 1, 0),
         "unlabelled": len(filed) - labelled,
+        # The same labels, restricted to findings filed `verification: verified`.
+        "verified_tp": _verified_tp(matches),
+        "verified_false_positives": verified_false_positives,
+        "ledger": _ledger_counts(audited_dir),
     }
 
 
@@ -804,6 +850,8 @@ def _labelled(rows: list[dict]) -> dict:
     """
     tp = sum(r["tp"] for r in rows)
     fp = sum(r["false_positives"] for r in rows)
+    vtp = sum(r["verified_tp"] for r in rows)
+    vfp = sum(r["verified_false_positives"] for r in rows)
     critical = [r for r in rows if r["severity_floor"] == "critical"]
     tokens = _whole([r.get(f) for r in rows for f in _TOKEN_FIELDS])
     return {
@@ -812,13 +860,23 @@ def _labelled(rows: list[dict]) -> dict:
         "duplicates_on_target": sum(r["duplicates_on_target"] for r in rows),
         "unlabelled": sum(r["unlabelled"] for r in rows),
         "precision_labeled": round(tp / (tp + fp), _GATED_DIGITS) if tp + fp else None,
+        "verified_precision": round(vtp / (vtp + vfp), 4) if vtp + vfp else None,
         "critical_recall": (
             round(sum(r["tp"] for r in critical) / len(critical), _GATED_DIGITS)
             if critical
             else None
         ),
         "tokens_per_tp": round(tokens / tp, 1) if tokens is not None and tp else None,
+        "ledger": _ledger_total(rows),
     }
+
+
+def _ledger_total(rows: list[dict]) -> dict | None:
+    """The rows' ledger counts summed, or None when no audited copy kept a ledger."""
+    kept = [r["ledger"] for r in rows if r["ledger"] is not None]
+    if not kept:
+        return None
+    return {key: sum(counts[key] for counts in kept) for key in kept[0]}
 
 
 def aggregate(rows: list[dict]) -> dict:
@@ -898,6 +956,9 @@ def render(rows: list[dict], totals: dict, out: TextIO | None = None) -> None:
         f"unlabelled={totals['unlabelled']} tokens_per_tp={_cell('tokens_per_tp')}",
         file=out,
     )
+    counts = totals["ledger"]
+    kept = "none" if counts is None else " ".join(f"{k}={v}" for k, v in counts.items())
+    print(f"verified_precision={_cell('verified_precision')} ledger: {kept}", file=out)
     missing = [r["id"] for r in rows if r["store_missing"]]
     if missing:
         print(
@@ -1157,9 +1218,20 @@ def _unmeasured(record: dict) -> str:
     return ""
 
 
+def _is_ledger(value: object) -> bool:
+    """Whether `value` is one `_ledger_counts` can give."""
+    return value is None or (
+        isinstance(value, dict)
+        and set(value) == set(_LEDGER_COUNTS)
+        and all(type(n) is int and n >= 0 for n in value.values())
+    )
+
+
 def _row_problem(row: dict) -> str:
     """What `row` holds that no run writes, or ""."""
     wrong = [field for field, kind in _ROW_TYPES.items() if type(row.get(field)) is not kind]
+    if not _is_ledger(row.get("ledger", "missing")):
+        wrong.append("ledger")
     if wrong:
         return f"was not graded: {', '.join(wrong)}"
     counts = (*_ROW_TYPES, *_TOKEN_FIELDS)

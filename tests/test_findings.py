@@ -494,6 +494,58 @@ def test_recheck_reports_each_provenance_state(tmp_path):
     }
 
 
+def test_recheck_follows_every_ref_not_only_the_location(tmp_path):
+    """A claim that rests on a guard elsewhere goes stale when the guard moves."""
+    repo, store = _repo_with_store(tmp_path, SOURCE)
+    (repo / "src" / "guard.py").write_text("check()\n", encoding="utf-8")
+    (repo / "src" / "entry.py").write_text("route()\n", encoding="utf-8")
+    for area, ref in (("a", "src/guard.py:1"), ("b", "src/entry.py:1"), ("c", "src/auth.py:3")):
+        findings.new_finding(
+            store,
+            "security",
+            "high",
+            "security",
+            area,
+            f"rests on {ref}",
+            location="src/auth.py:1-2",
+            refs=[ref],
+        )
+
+    def states():
+        return {r["title"]: r["state"] for r in findings.recheck_locations(store)}
+
+    assert set(states().values()) == {"unchanged"}
+    (repo / "src" / "guard.py").write_text("skip_check()\n", encoding="utf-8")
+    (repo / "src" / "entry.py").unlink()
+    assert states() == {
+        "rests on src/guard.py:1": "changed",
+        "rests on src/entry.py:1": "missing",
+        "rests on src/auth.py:3": "unchanged",
+    }
+
+
+def test_recheck_counts_a_ref_sha_as_provenance_and_a_bad_refs_value_as_none(tmp_path):
+    repo, store = _repo_with_store(tmp_path, SOURCE)
+    findings.new_finding(
+        store, "security", "high", "security", "a", "Ref only", refs=["src/auth.py:2"]
+    )
+    findings.new_finding(
+        store, "security", "high", "security", "b", "Unhashable ref", refs=["../gone.py:1"]
+    )
+    damaged = findings.new_finding(
+        store, "security", "high", "security", "c", "Damaged", location="src/auth.py:1"
+    )
+    text = damaged.read_text(encoding="utf-8")
+    damaged.write_text(text.replace("verification: unverified", "refs: [oops"), encoding="utf-8")
+    states = {r["title"]: r["state"] for r in findings.recheck_locations(store)}
+    assert states == {
+        "Ref only": "unchanged",
+        "Unhashable ref": "unfingerprinted",
+        "Damaged": "unfingerprinted",
+    }
+    assert repo.exists()
+
+
 def test_cli_recheck_prints_rows_and_a_tally(tmp_path, capsys):
     _, store = _repo_with_store(tmp_path, SOURCE)
     findings.new_finding(
@@ -533,6 +585,192 @@ def test_cli_new_accepts_a_location(tmp_path, capsys):
     assert rc == 0
     written = Path(capsys.readouterr().out.strip())
     assert "location_sha:" in written.read_text(encoding="utf-8")
+
+
+# ── verification and refs ────────────────────────────────────────────────────
+
+
+def _filed(store, **kw):
+    return findings.new_finding(
+        store, "security", "high", "security", kw.pop("area", "src/auth.py"), "Bad", BODY, **kw
+    )
+
+
+def _fm(path):
+    return findings.parse_finding(path.read_text(encoding="utf-8"))[0]
+
+
+def test_a_new_finding_is_unverified_unless_told_otherwise(tmp_path):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    fm = _fm(_filed(store))
+    assert fm["verification"] == "unverified"
+    assert "refs" not in fm
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {},
+        {"location": "the CI pipeline"},
+        {"refs": ["../outside.py:1-2"]},
+        {"location": "src/auth.py:9-12"},
+    ],
+    ids=["no-anchor", "unfingerprintable-location", "ref-outside-the-root", "range-past-eof"],
+)
+def test_verified_without_a_fingerprinted_anchor_is_refused(tmp_path, kw):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    with pytest.raises(findings.FindingError, match="needs a fingerprinted anchor"):
+        _filed(store, verification="verified", **kw)
+    assert not list(store.glob("*/open/*.md"))
+
+
+def test_verified_rests_on_a_fingerprinted_location_or_ref(tmp_path):
+    repo, store = _repo_with_store(tmp_path, SOURCE)
+    by_location = _fm(_filed(store, verification="verified", location="src/auth.py:2-3"))
+    assert by_location["verification"] == "verified"
+    by_ref = _fm(_filed(store, area="b", verification="verified", refs=["src/auth.py:4"]))
+    sha = findings.location_fingerprint(repo, "src/auth.py:4")
+    assert findings.parse_refs(by_ref["refs"]) == [("src/auth.py:4", sha)]
+    assert findings.validate_store(store) == []
+
+
+def test_an_unknown_verification_value_is_refused(tmp_path):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    with pytest.raises(findings.FindingError, match="verification must be one of"):
+        _filed(store, verification="probably")
+
+
+def test_a_ref_with_spaces_and_commas_in_its_path_round_trips(tmp_path):
+    repo, store = _repo_with_store(tmp_path, SOURCE)
+    (repo / "src" / "a b, c.py").write_text("x\ny\n", encoding="utf-8")
+    fm = _fm(_filed(store, refs=["src/a b, c.py:1-2", "src/auth.py:1"]))
+    assert findings.parse_refs(fm["refs"]) == [
+        ("src/a b, c.py:1-2", findings.location_fingerprint(repo, "src/a b, c.py:1-2")),
+        ("src/auth.py:1", findings.location_fingerprint(repo, "src/auth.py:1")),
+    ]
+    assert findings.validate_store(store) == []
+
+
+def test_a_ref_outside_the_repository_is_stored_without_a_sha(tmp_path):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    (tmp_path.parent / "outside.py").write_text("x\n", encoding="utf-8")
+    fm = _fm(_filed(store, refs=["../outside.py:1"]))
+    assert findings.parse_refs(fm["refs"]) == [("../outside.py:1", "")]
+    assert json.loads(fm["refs"]) == ["../outside.py:1"]
+
+
+def test_a_ref_that_names_no_line_is_refused(tmp_path):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    with pytest.raises(findings.FindingError, match="ref must be path:LINE"):
+        _filed(store, refs=["src/auth.py"])
+
+
+def test_refs_are_redacted_before_they_are_written(tmp_path):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    token = "gh" + "p_" + "A" * 36
+    text = _filed(store, refs=[f"src/{token}.py:1"]).read_text(encoding="utf-8")
+    assert token not in text
+
+
+def test_verification_and_refs_survive_resolution_under_extra(tmp_path):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    path = _filed(store, verification="verified", refs=["src/auth.py:2-3"])
+    findings.resolve_finding(store, path.stem, "fixed", notes="done")
+    (record,) = findings.read_ledger(store)
+    assert record["extra"]["verification"] == "verified"
+    assert findings.parse_refs(record["extra"]["refs"])[0][0] == "src/auth.py:2-3"
+    assert findings.validate_store(store) == []
+
+
+def _hand_written(store, extra: str) -> Path:
+    path = store / "security" / "open" / "security-0000aaaa.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "---\nid: security-0000aaaa\nauditor: security\nseverity: high\n"
+        f"category: security\narea: a\nstatus: open\nfound: 2026-01-01\n{extra}---\n\n"
+        f"# Bad\n\n{BODY}",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_a_legacy_finding_without_the_keys_validates(tmp_path):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    assert findings.validate_file(_hand_written(store, "")) == []
+
+
+@pytest.mark.parametrize(
+    ("extra", "error"),
+    [
+        ("verification: probably\n", "invalid verification 'probably'"),
+        ("verification: verified\n", "no anchor is fingerprinted"),
+        ('verification: verified\nrefs: ["src/auth.py:1"]\n', "no anchor is fingerprinted"),
+        ("refs: [src/auth.py:1]\n", "malformed refs"),
+        ('refs: {"a": 1}\n', "malformed refs: refs must be a JSON array"),
+        ("refs: [1]\n", "malformed refs: 1 is not path:START-END"),
+        ('refs: ["src/auth.py"]\n', "malformed refs: 'src/auth.py' is not"),
+        ("verification: verified\nrefs: [1]\n", "no anchor is fingerprinted"),
+    ],
+)
+def test_validate_rejects_a_bad_verification_or_refs_value(tmp_path, extra, error):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    errors = findings.validate_file(_hand_written(store, extra))
+    assert any(error in e for e in errors), errors
+
+
+def test_cli_new_takes_refs_and_verification(tmp_path, capsys):
+    repo, store = _repo_with_store(tmp_path, SOURCE)
+    base = [
+        "new",
+        "--root",
+        str(store),
+        "--auditor",
+        "security",
+        "--severity",
+        "high",
+        "--category",
+        "security",
+        "--area",
+        "src/auth.py",
+        "--body",
+        BODY,
+    ]
+    rc = findings.main(
+        [
+            *base,
+            "--ref",
+            "src/auth.py:1",
+            "--ref",
+            "src/auth.py:4-5",
+            "--verification",
+            "verified",
+            "Bad",
+        ]
+    )
+    assert rc == 0
+    fm = _fm(Path(capsys.readouterr().out.strip()))
+    assert fm["verification"] == "verified"
+    assert [spec for spec, _ in findings.parse_refs(fm["refs"])] == [
+        "src/auth.py:1",
+        "src/auth.py:4-5",
+    ]
+    assert findings.main([*base, "--verification", "verified", "Other"]) == 1
+    assert "needs a fingerprinted anchor" in capsys.readouterr().err
+    assert repo.exists()
+
+
+def test_the_index_shows_each_open_findings_verification(tmp_path):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    verified = _filed(store, verification="verified", location="src/auth.py:2")
+    unverified = _filed(store, area="b")
+    legacy = _hand_written(store, "")
+    lines = {
+        fid: next(line for line in findings.build_index(store).splitlines() if f"[{fid}]" in line)
+        for fid in (verified.stem, unverified.stem, legacy.stem)
+    }
+    assert lines[verified.stem].endswith(" · verified")
+    assert lines[unverified.stem].endswith(" · unverified")
+    assert lines[legacy.stem].endswith(" · —")
 
 
 def test_cli_export_renders_the_store_without_mutating_it(tmp_path, capsys):
@@ -1470,6 +1708,58 @@ def test_the_cli_prints_the_overlap_notice_on_stderr(tmp_path, capsys):
     assert code == 0
     assert "already has" in captured.err and "dead-code" in captured.err
     assert "already has" not in captured.out
+
+
+def _at(store, auditor, area, location, title="A defect"):
+    return findings.new_finding(
+        store, auditor, "medium", "security", area, title, BODY, location=location
+    )
+
+
+@pytest.mark.parametrize(
+    ("location", "warned"),
+    [
+        ("src/auth.py:3-6", True),
+        ("src/auth.py:6", True),
+        ("src/auth.py:1", False),
+        ("src/other.py:4", False),
+        ("the CI pipeline", False),
+    ],
+    ids=["overlapping-range", "touching-end", "disjoint-range", "other-file", "no-coordinate"],
+)
+def test_a_defect_site_overlap_warns_the_same_auditor_too(tmp_path, location, warned):
+    """Unlike the area warning, the filing auditor is not exempt: one lens filing
+    the same sink from two entry points is the duplicate this exists to catch."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    _at(store, "security", "src/auth.py", "src/auth.py:4-6", "Injection via /search")
+    path = _at(store, "security", "entry two", location, "Injection via /export")
+    lines = findings.overlapping_open_findings(store, "security", "entry two", path, location)
+    assert ("Injection via /search" in "\n".join(lines)) is warned
+    if warned:
+        assert "at the same site" in lines[0]
+        assert "record the other entry point as a ref" in lines[-1]
+
+
+def test_both_overlaps_are_reported_together(tmp_path):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    _at(store, "dead-code", "src/auth.py", "src/auth.py:2", "Unused import")
+    lines = findings.overlapping_open_findings(
+        store, "security", "src/auth.py", None, "src/auth.py:2"
+    )
+    text = "\n".join(lines)
+    assert "already has 1 open finding(s) from another auditor" in text
+    assert "overlaps 1 open finding(s) at the same site" in text
+
+
+def test_the_cli_reports_a_defect_site_overlap_on_stderr(tmp_path, capsys):
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    _at(store, "security", "src/auth.py", "src/auth.py:2-3", "First entry")
+    argv = ["new", "--root", str(store), "--auditor", "security", "--severity", "high"]
+    argv += ["--category", "security", "--area", "second", "--location", "src/auth.py:3"]
+    assert findings.main([*argv, "--body", BODY, "Second entry"]) == 0
+    captured = capsys.readouterr()
+    assert "at the same site" in captured.err and "First entry" in captured.err
+    assert "at the same site" not in captured.out
 
 
 # ── ledger durability: resolve deletes the open file on the strength of the
