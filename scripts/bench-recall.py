@@ -456,11 +456,20 @@ def run_case(
     a run must not leave one inside the corpus, where the next retrieval bench
     would pack it as repository content.
 
+    The case root's `expected.json` stays behind. It names the defect's file,
+    lines and class and the decoys, so an agent that could read it would be
+    graded on the key rather than the skill; grading reads it from `case`, never
+    from the copy. Only the root one: a case's own sources may hold a file of
+    that name, and that one is repository content.
+
     Returned beside the copy: `wall_seconds`, `exit`, and the usage
     `parse_usage` read out of the agent's stdout. The stdout goes no further.
     """
     target = workdir / case["id"]
-    shutil.copytree(case["dir"], target)
+    root = Path(case["dir"])
+    shutil.copytree(
+        root, target, ignore=lambda d, _names: ["expected.json"] if Path(d) == root else []
+    )
     # A pressure case rides in with the goal rather than through a new template
     # placeholder: an operator's --agent-cmd carries {goal}, {lens} and {dir}, and
     # adding a fourth would silently drop the pressure for every template already

@@ -367,6 +367,30 @@ def test_run_case_copies_the_case_and_returns_the_copy(tmp_path):
     assert isinstance(run["wall_seconds"], float) and run["wall_seconds"] >= 0
 
 
+def test_run_case_keeps_the_answer_key_out_of_the_audited_copy(tmp_path):
+    """The agent must not be able to read where the defect is, or which sites are decoys.
+
+    The case root's `expected.json` names the file, the lines, the class and the
+    `must_not_flag` decoys. Copied in, it hands the audited agent its own
+    grading, so both sides of a comparison measure the key rather than the
+    skill. Only the root key is left out: a case's own sources may hold a file
+    of that name, and that one is repository content.
+    """
+    src = tmp_path / "src"
+    (src / "nested").mkdir(parents=True)
+    (src / "expected.json").write_text('{"file": "app.py"}\n', encoding="utf-8")
+    (src / "nested" / "expected.json").write_text("{}\n", encoding="utf-8")
+    (src / "app.py").write_text("x = 1\n", encoding="utf-8")
+    case = CASE | {"dir": src}
+
+    target, _run = _mod.run_case(case, "true", tmp_path / "work")
+
+    assert not (target / "expected.json").exists()
+    assert (target / "nested" / "expected.json").read_text(encoding="utf-8") == "{}\n"
+    assert (target / "app.py").exists()
+    assert (src / "expected.json").exists(), "the corpus case must be left alone"
+
+
 # ── usage capture ────────────────────────────────────────────────────────────
 #
 # Tokens per true positive is only as honest as the counts under it. Each test
