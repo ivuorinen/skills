@@ -24,6 +24,7 @@ may be the only record of where an interrupted run stopped.
 import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 import re
@@ -32,6 +33,7 @@ import subprocess
 import sys
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -152,12 +154,17 @@ def redacted(value: Any) -> Any:
     """`value` with every string in it, object keys too, passed through `findings.redact`.
 
     The file outlives the session, so a credential pasted into a subject or a
-    metadata note would otherwise sit on disk after the run that saw it.
+    metadata note would otherwise sit on disk after the run that saw it. Two keys
+    of one object that redact to the same text are a ValueError: kept, one of them
+    would silently replace the other.
     """
     if isinstance(value, str):
         return findings.redact(value)
     if isinstance(value, dict):
-        return {findings.redact(k): redacted(v) for k, v in value.items()}
+        kept = {findings.redact(k): redacted(v) for k, v in value.items()}
+        if len(kept) < len(value):
+            raise ValueError("two keys of one metadata object are the same once redacted")
+        return kept
     if isinstance(value, list):
         return [redacted(v) for v in value]
     return value
@@ -413,9 +420,9 @@ def edit(
 def anchors(root: Path | None, given: list[str]) -> list[str]:
     """Each of `given` as a stored anchor: inside `root`, relative to it, range in order.
 
-    A ValueError names the first one that is not. Only the path's containment is
-    checked here; a file that does not exist yet is a valid anchor, fingerprinted
-    `absent`, so creating it later reads as a change.
+    A ValueError names the first one that is not. A file that does not exist yet is
+    a valid anchor, fingerprinted `absent`, so creating it later reads as a change,
+    unless redaction would change its name.
     """
     if not given:
         return []
@@ -447,21 +454,47 @@ def _anchor(root: Path, text: str) -> str:
     # leaves the link's target, so dropping the pair would name another file.
     if not _real(root / path).is_relative_to(root):
         raise ValueError(f"anchor {text!r} is outside the project root")
+    # Redacted, the name would open nothing. A file in the tree has its name there
+    # already, and an ordinary one can look like an address: `getty@tty1.service`.
+    if (shown := findings.redact(text)) != text and not os.path.lexists(root / path):
+        raise ValueError(
+            f"anchor {shown!r} names no file, and holds what looks like a credential or an address"
+        )
     rel = path.as_posix()
     return rel if start is None else f"{rel}:{start}-{end}"
 
 
-def _nonblocking(path: str, flags: int) -> int:
-    """`open`'s opener: a pipe with no writer opens at once instead of blocking."""
-    return os.open(path, flags | _O_NONBLOCK)
+def _beneath(root: Path, path: str, flags: int) -> int:
+    """`open`'s opener for `path` under `root`: one component at a time, following no link.
+
+    The caller resolved every link in `path`, so one met here was planted since,
+    and the open fails on it. Opened in one call, the path was walked again, and
+    such a link led out of the project. A pipe with no writer opens at once
+    instead of blocking.
+    """
+    flags |= _O_NOFOLLOW | _O_NONBLOCK
+    if os.open not in os.supports_dir_fd:  # Windows, which opens no directory
+        return os.open(root / path, flags)
+    fd = os.open(root, flags)
+    for part in Path(path).parts:
+        parent = fd
+        try:
+            fd = os.open(part, flags, dir_fd=parent)
+        finally:
+            os.close(parent)
+    return fd
 
 
 def _digest(f: BinaryIO, start: int, end: int) -> str:
-    """sha256 of lines `start` to `end` of `f`, read no further, or `ABSENT` past its end."""
+    """sha256 of lines `start` to `end` of `f`, read no further, or `ABSENT` past its end.
+
+    LF, CR and CRLF each end a line, which only the text layer splits on. Latin-1
+    maps every byte to one character and back, so what is hashed is the file's bytes.
+    """
     digest = hashlib.sha256()
-    for number, line in enumerate(f, 1):
+    for number, line in enumerate(io.TextIOWrapper(f, encoding="latin-1", newline=""), 1):
         if number >= start:
-            digest.update(line)
+            digest.update(line.encode("latin-1"))
         if number == end:
             return digest.hexdigest()
     return ABSENT
@@ -482,7 +515,7 @@ def fingerprint(root: Path, anchor: str) -> str:
     if not path.is_relative_to(root):
         return ABSENT
     try:
-        with open(path, "rb", opener=_nonblocking) as f:
+        with open(path.relative_to(root), "rb", opener=partial(_beneath, root)) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return ABSENT
             if match["start"] is None:

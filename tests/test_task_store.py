@@ -1,5 +1,6 @@
 """task_store: the file-backed list behind the MCP task tools, on real files and real git."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -419,6 +420,36 @@ def test_a_file_swapped_for_a_link_out_of_the_project_reads_as_changed(tmp_path)
         task_store.anchors(root, ["app.py"])
 
 
+@pytest.mark.parametrize("swapped", ["pkg", "pkg/app.py"])
+def test_a_link_planted_after_the_containment_check_is_not_followed(tmp_path, monkeypatch, swapped):
+    """The check resolved the path and the open walked it again, so a component
+    swapped for a link in between led out of the project."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    for base in (root, outside):
+        (base / "pkg").mkdir(parents=True)
+        (base / "pkg" / "app.py").write_text("x\n", encoding="utf-8")
+    assert task_store.fingerprint(root, "pkg/app.py") != task_store.ABSENT
+    real = task_store._real
+
+    def swapped_once_resolved(path):
+        resolved = real(path)
+        (root / swapped).rename(tmp_path / "moved")
+        (root / swapped).symlink_to(outside / swapped)
+        return resolved
+
+    monkeypatch.setattr(task_store, "_real", swapped_once_resolved)
+    assert task_store.fingerprint(root, "pkg/app.py") == task_store.ABSENT
+
+
+def test_a_platform_without_directory_descriptors_still_fingerprints(tmp_path, monkeypatch):
+    """Windows opens no directory, and there every anchor would have been absent."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "app.py").write_text("x\n", encoding="utf-8")
+    walked = task_store.fingerprint(tmp_path, "pkg/app.py")
+    monkeypatch.setattr(task_store.os, "supports_dir_fd", set())
+    assert task_store.fingerprint(tmp_path, "pkg/app.py") == walked != task_store.ABSENT
+
+
 def test_a_link_pointed_at_another_file_reads_as_changed(tmp_path):
     """The anchor was stored as the link's target, so the target was what got
     fingerprinted, and moving the link changed nothing."""
@@ -467,6 +498,20 @@ def test_a_path_with_a_parent_step_is_refused(tmp_path, given):
         task_store.anchors(root, [given])
 
 
+def test_an_anchor_name_redaction_would_change_must_be_a_file_that_exists(tmp_path):
+    """A path is stored as given, to be opened again, so a name with no file behind
+    it kept whatever a subject would have had redacted."""
+    token = "gh" + "p_" + "A" * 36
+    for name in (f"keys/{token}.txt", "alice@example.com/notes.md:1-2"):
+        with pytest.raises(ValueError, match="names no file") as refused:
+            task_store.anchors(tmp_path, [name])
+        assert token not in str(refused.value) and "alice" not in str(refused.value)
+    # The tree already holds the name of a file in it, and this one is an ordinary name.
+    unit = "getty@tty1.service"
+    (tmp_path / unit).write_text("[Unit]\n", encoding="utf-8")
+    assert task_store.anchors(tmp_path, [unit, "logo@2x.png"]) == [unit, "logo@2x.png"]
+
+
 def test_what_cannot_be_read_fingerprints_as_absent(tmp_path):
     (tmp_path / "pkg").mkdir()
     assert task_store.fingerprint(tmp_path, "pkg") == task_store.ABSENT
@@ -486,6 +531,20 @@ def test_a_pipe_in_place_of_a_file_is_absent_and_is_not_waited_on(tmp_path, anch
     reader.start()
     reader.join(timeout=10)
     assert found == [task_store.ABSENT]
+
+
+@pytest.mark.parametrize("end", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"])
+def test_a_range_counts_lines_by_any_line_ending(tmp_path, end):
+    """Only LF ended a line, so a range past the first line of a CR-only file was
+    `absent` before and after an edit to it, and read as unchanged."""
+    target = tmp_path / "notes.txt"
+    target.write_bytes(end.join([b"one", b"two", b"\xff three", b"four"]))
+    ranged = hashlib.sha256(end.join([b"two", b"\xff three", b""])).hexdigest()
+    assert task_store.fingerprint(tmp_path, "notes.txt:2-3") == ranged
+    target.write_bytes(end.join([b"ONE", b"two", b"\xff three", b"FOUR"]))
+    assert task_store.fingerprint(tmp_path, "notes.txt:2-3") == ranged
+    target.write_bytes(end.join([b"one", b"TWO", b"\xff three", b"four"]))
+    assert task_store.fingerprint(tmp_path, "notes.txt:2-3") not in (ranged, task_store.ABSENT)
 
 
 def test_anchors_need_a_root():

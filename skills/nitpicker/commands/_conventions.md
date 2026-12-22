@@ -80,7 +80,7 @@ Severity reflects actual risk, never preference.
   session, so a run can begin beside tasks an earlier one left open. At the
   run's first tracker read, check every open task whose `validation` is not
   `current` against the real state before any work on it: read it whole with
-  `np_task_get`, which an update to another session's task needs anyway, then run
+  `np_task_get`, which updating or linking another session's task needs anyway, then run
   the check it records, or re-read its anchors. Work already in the tree closes the task
   `completed` with `metadata.resumed: "found done"`; work partly there continues
   from what is there. Work the tree already holds is never redone. A `stale`

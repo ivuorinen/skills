@@ -462,6 +462,14 @@ def _list_commands(args: dict) -> str:
 
 
 # ── project-root resolution (findings tools) ─────────────────────────────────
+def _named_root() -> Path | None:
+    """The project the harness named, whether or not it can be used; None when it named none."""
+    env = os.environ.get("CLAUDE_PROJECT_DIR")
+    if env and "${" not in env and Path(env).is_absolute():
+        return Path(env).resolve()
+    return None
+
+
 def _allowed_root() -> Path:
     """The one project root this server may touch, from the harness, not the caller.
 
@@ -492,11 +500,9 @@ def _allowed_root() -> Path:
     beyond what the harness asked for, letting `project_dir` narrow to anything
     under `/repo` rather than under `/repo/sub`.
     """
-    env = os.environ.get("CLAUDE_PROJECT_DIR")
-    if env and "${" not in env and Path(env).is_absolute():
-        root = Path(env).resolve()
-        if root.is_dir() and findings.find_repo_root(root) is not None:
-            return root
+    named = _named_root()
+    if named and named.is_dir() and findings.find_repo_root(named) is not None:
+        return named
     repo = findings.find_repo_root(Path.cwd())
     if repo is None:
         raise ValueError(
@@ -1407,7 +1413,11 @@ def _tasks() -> tuple[task_store.Store, Path | None]:
 
     The file in the allowed root's git dir, else memory: a server whose root
     cannot be resolved still tracks tasks, where the findings tools would refuse
-    to run at all. Never chosen again, because both lists count ids from 1. One
+    to run at all. Memory too when the root is only standing in for the project the
+    harness named: with a nested project's directory missing, its server read and
+    changed the wider project's list.
+
+    Never chosen again, because both lists count ids from 1. One
     git timeout moved a run to the other list, and the id of a task made there
     named a different task once git answered. The root is kept with the list for
     the same reason: when a nested project's directory went away, its tasks were
@@ -1416,6 +1426,8 @@ def _tasks() -> tuple[task_store.Store, Path | None]:
     try:
         root = _allowed_root()
     except ValueError:
+        root = None
+    if root is None or _named_root() not in (None, root):
         return task_store.Store(None), None
     return task_store.Store(task_store.locate(root)), root
 
@@ -1568,8 +1580,8 @@ def _task_list(args: dict) -> dict:
     "(task ids; the reverse link is recorded on the other task). `anchors` replaces the "
     "anchor list; every update re-fingerprints the anchors, so the task reads `current` "
     "afterwards. An unknown id or a self-link anywhere in the call, `deleted` sent with "
-    "any other field, or a task another session made or changed since np_task_get last "
-    "returned it here, is an error and nothing is changed.",
+    "any other field, or a task, a linked one included, that another session made or "
+    "changed since np_task_get last returned it here, is an error and nothing is changed.",
     {
         "type": "object",
         "properties": {
@@ -1607,8 +1619,9 @@ def _task_update(args: dict) -> dict:
     it by, which reopened audit-3db25f1e through update (audit-c82b6ccf).
 
     A task another session made or changed is refused until np_task_get has
-    returned it as it now is; `Store.seen` says why. The listing does not count:
-    it leaves the description and the anchors out.
+    returned it as it now is; `Store.seen` says why. So is one only linked to: the
+    link is written to its row too. The listing does not count: it leaves the
+    description and the anchors out.
     """
     tid = args["task_id"]
     store, root = _tasks()
@@ -1616,21 +1629,22 @@ def _task_update(args: dict) -> dict:
     # Every refusal raises inside the transaction, which then writes nothing.
     with store.transaction() as state:
         task = task_store.find(state, tid)
-        if not store.seen(task):
-            raise ValueError(
-                f"task {tid!r} holds a change by another session that this one has not "
-                "read; read it with np_task_get, then update it"
-            )
+        # Resolve every linked id before changing anything, so an unknown one
+        # refuses the whole call.
+        blocks = [task_store.find(state, i) for i in args.get("add_blocks", [])]
+        blocked_by = [task_store.find(state, i) for i in args.get("add_blocked_by", [])]
+        for row in (task, *blocks, *blocked_by):
+            if not store.seen(row):
+                raise ValueError(
+                    f"task {row['id']!r} holds a change by another session that this one "
+                    "has not read; read it with np_task_get, then update it"
+                )
         if tid in args.get("add_blocks", []) or tid in args.get("add_blocked_by", []):
             raise ValueError(f"task {tid!r} cannot block itself")
         if "subject" in args and not args["subject"].strip():
             raise ValueError("subject must not be blank")
         if args.get("status") == "deleted" and (extra := sorted(set(args) - {"task_id", "status"})):
             raise ValueError(f"status 'deleted' cannot be sent with: {', '.join(extra)}")
-        # Resolve every linked id before changing anything, so an unknown one
-        # refuses the whole call.
-        blocks = [task_store.find(state, i) for i in args.get("add_blocks", [])]
-        blocked_by = [task_store.find(state, i) for i in args.get("add_blocked_by", [])]
         if args.get("status") == "deleted":
             task_store.delete(state, task)
             return {"task": {**_shown(task, root, ("id", "subject")), "status": "deleted"}}
@@ -1704,11 +1718,17 @@ def _todo_write(args: dict) -> dict:
 def _scrub(exc: Exception) -> str:
     """An exception message with the server's absolute root replaced by `<project>`.
 
+    The git dir becomes `<git dir>`: the task list and its lock are in it, and a
+    linked worktree's is outside the root. Only a task call can raise an error that
+    names it, and that call has chosen the list by then, so none is chosen here.
+
     Resolving the root can itself fail (that is exactly what `_allowed_root`
     raises), so a failure here must degrade to the unmodified message rather than
     mask the original error with a second one.
     """
     msg = str(exc)
+    if _tasks.cache_info().currsize and (path := _tasks()[0].path):
+        msg = msg.replace(str(path.parent.parent), "<git dir>")
     try:
         return msg.replace(str(_allowed_root()), "<project>")
     except Exception:

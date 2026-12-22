@@ -2080,6 +2080,28 @@ def test_anchors_stay_with_the_root_the_list_was_chosen_for(tmp_path, monkeypatc
     assert task["validation"] == "stale"
 
 
+@pytest.mark.parametrize("named", ["missing", "outside-git"])
+def test_a_project_the_server_cannot_use_never_opens_the_list_around_the_cwd(
+    tmp_path, tmp_path_factory, monkeypatch, named
+):
+    """The root falls back to the repository around the working directory. With a
+    nested project's directory missing at its first task call, the server read and
+    changed the wider project's list."""
+    tasks_file = _git_repo(tmp_path)
+    _create(_load(), "the wider project's")
+    before = tasks_file.read_bytes()
+    project = tmp_path / "pkg" if named == "missing" else tmp_path_factory.mktemp("plain")
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
+    monkeypatch.chdir(tmp_path)
+    mod = _load()
+    assert mod._allowed_root() == tmp_path.resolve()
+    _create(mod, "the named project's")
+    listed = _structured(_call(mod, "np_task_list", {}))
+    assert [t["subject"] for t in listed["tasks"]] == ["the named project's"]
+    assert listed["persistent"] is False
+    assert tasks_file.read_bytes() == before
+
+
 def test_both_registered_servers_share_one_task_list(tmp_path):
     """The project-scope and plugin-scope registrations are two processes; each
     used to hold its own list, so a run tracked in one was invisible to the other."""
@@ -2131,6 +2153,7 @@ def test_a_link_another_session_made_or_removed_is_a_change(tmp_path):
         ("np_todo_write", todo),
     ]
     for tool, args in changes:
+        _structured(_call(other, "np_task_get", {"task_id": tid}))
         _structured(_call(other, tool, args))
         update = {"task_id": tid, "status": "in_progress"}
         assert _call(mine, "np_task_update", update)["isError"] is True, args
@@ -2140,15 +2163,28 @@ def test_a_link_another_session_made_or_removed_is_a_change(tmp_path):
 
 def test_a_sessions_own_links_need_no_second_read(tmp_path):
     _git_repo(tmp_path)
+    mod = _load()
+    a, b = _create(mod, "a"), _create(mod, "b")
+    _structured(_call(mod, "np_task_update", {"task_id": a, "add_blocks": [b]}))
+    _structured(_call(mod, "np_task_update", {"task_id": b, "status": "completed"}))
+
+
+@pytest.mark.parametrize("key", ["add_blocks", "add_blocked_by"])
+def test_a_task_another_session_changed_is_read_before_it_is_linked(tmp_path, key):
+    """The link is written to both rows, and only the updated one was checked, so
+    it could attach to work the caller had never seen under that id."""
+    tasks_file = _git_repo(tmp_path)
     mine, other = _load(), _load()
-    a, b = _create(mine, "a"), _create(mine, "b")
-    unread = _create(other, "unread")
-    link = {"task_id": a, "add_blocks": [b, unread]}
-    _structured(_call(mine, "np_task_update", link))
-    _structured(_call(mine, "np_task_update", {"task_id": b, "status": "completed"}))
-    # Linking to a task is not reading it.
-    refused = _call(mine, "np_task_update", {"task_id": unread, "status": "completed"})
+    tid, target = _create(mine, "mine"), _create(other, "theirs")
+    link = {"task_id": tid, "status": "in_progress", key: [target]}
+    before = tasks_file.read_bytes()
+    refused = _call(mine, "np_task_update", link)
     assert refused["isError"] is True
+    assert f"task '{target}' holds a change by another session" in refused["content"][0]["text"]
+    assert tasks_file.read_bytes() == before
+
+    _structured(_call(mine, "np_task_get", {"task_id": target}))
+    _structured(_call(mine, "np_task_update", link))
 
 
 def test_an_update_never_lands_on_a_task_that_took_over_its_id(tmp_path):
@@ -2173,10 +2209,42 @@ def test_a_malformed_task_file_is_an_error_and_is_left_alone(tmp_path):
         result = _call(mod, name, args)
         assert result["isError"] is True
         text = result["content"][0]["text"]
-        # Named relative to the project: the absolute path carries the account name.
-        assert "<project>/.git/nitpicker/tasks.json" in text
+        # Named relative to the git dir: the absolute path carries the account name.
+        assert "<git dir>/nitpicker/tasks.json" in text
         assert str(tmp_path) not in text
     assert tasks_file.read_text(encoding="utf-8") == "{not json"
+
+
+@pytest.mark.parametrize("broken", ["tasks.json", ".lock"])
+def test_a_task_file_error_does_not_echo_a_git_dir_outside_the_root(
+    tmp_path, monkeypatch, capsys, broken
+):
+    """A linked worktree's git dir is under the main checkout, and only the
+    project root was replaced in what the client sees."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    main, linked = str(tmp_path / "main"), str(tmp_path / "linked")
+    identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+    commit = ("commit", "-q", "--no-gpg-sign", "--allow-empty", "-m", "c")
+    for args in (
+        ("init", "-q", main),
+        ("-C", main, *identity, *commit),
+        ("-C", main, "worktree", "add", "-q", linked),
+    ):
+        subprocess.run(["git", *args], env=env, check=True, capture_output=True)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", linked)
+    mod = _load()
+    store = mod.task_store.locate(Path(linked)).parent
+    store.mkdir()
+    if broken == ".lock":
+        (store / broken).mkdir()
+    else:
+        (store / broken).write_text("{not json", encoding="utf-8")
+    result = _call(mod, "np_task_create", {"subject": "x"})
+    assert result["isError"] is True
+    text = result["content"][0]["text"]
+    assert f"<git dir>/nitpicker/{broken}" in text
+    assert str(tmp_path) not in text
+    assert str(store / broken) in capsys.readouterr().err
 
 
 def test_task_text_is_redacted_before_it_reaches_the_file(tmp_path):
@@ -2186,6 +2254,25 @@ def test_task_text_is_redacted_before_it_reaches_the_file(tmp_path):
     tid = _create(mod, f"rotate {token}", metadata={"closed": f"leaked {token}"})
     _structured(_call(mod, "np_task_update", {"task_id": tid, "description": f"see {token}"}))
     assert token not in tasks_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_metadata_keys_that_redact_to_one_are_refused(nested):
+    """The second overwrote the first, and the call reported success."""
+    both = {"alice@example.com": "pending", "bob@example.com": "done"}
+    metadata = {"runs": [{"by": both}]} if nested else both
+    mod = _load()
+    tid = _create(mod, "s", metadata={"closed": "clean"})
+    for tool, args in (
+        ("np_task_create", {"subject": "t", "metadata": metadata}),
+        ("np_task_update", {"task_id": tid, "status": "completed", "metadata": metadata}),
+    ):
+        refused = _call(mod, tool, args)
+        assert refused["isError"] is True
+        assert "the same once redacted" in refused["content"][0]["text"]
+        assert "example.com" not in refused["content"][0]["text"]
+    (task,) = _structured(_call(mod, "np_task_list", {}))["tasks"]
+    assert (task["status"], task["metadata"]) == ("pending", {"closed": "clean"})
 
 
 def test_the_task_tools_work_without_a_project_root(tmp_path_factory, monkeypatch):
