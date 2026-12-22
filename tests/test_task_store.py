@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -101,6 +102,16 @@ def test_each_project_root_in_a_worktree_gets_its_own_list(tmp_path):
     assert len(set(paths)) == len(roots)
     assert paths == [task_store.locate(root) for root in roots]
     assert {path.parent for path in paths if path} == {task_store.locate(repo).parent}
+
+
+def test_a_newline_in_a_path_does_not_move_the_list_out_of_the_git_dir(tmp_path):
+    repo = _repo(tmp_path / "re\npo")
+    nested = repo / "line\nbreak"
+    nested.mkdir()
+    for root in (repo, nested):
+        path = task_store.locate(root)
+        assert path is not None
+        assert path.parent.resolve() == (repo / ".git" / "nitpicker").resolve()
 
 
 def test_outside_a_repository_there_is_no_file(tmp_path):
@@ -262,10 +273,6 @@ def test_an_unknown_id_names_itself():
                 "tasks": [_record(authors=dict.fromkeys(task_store.AUTHORED, 1))],
             }
         ).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(metadata={"a": "b"})]}).encode(),
-        json.dumps(
-            {"schema": 1, "next_id": 2, "tasks": [_record(metadata={"closed": 1})]}
-        ).encode(),
     ],
     ids=[
         "not-json",
@@ -291,8 +298,6 @@ def test_an_unknown_id_names_itself():
         "anchor-without-fingerprint",
         "field-without-an-author",
         "author-not-a-string",
-        "metadata-key-unknown",
-        "metadata-value-not-text",
     ],
 )
 def test_a_malformed_file_is_an_error_and_is_never_overwritten(tmp_path, content):
@@ -360,6 +365,19 @@ def test_retention_drops_an_old_completed_task_and_keeps_an_old_open_one(tmp_pat
     assert tasks["2"]["blocked_by"] == []
 
 
+def test_a_link_dropped_with_an_expired_task_is_a_change(tmp_path):
+    path = _path(tmp_path)
+    old = (datetime.now(UTC) - task_store.RETENTION - timedelta(hours=1)).isoformat()
+    expired = _record("1", status="completed", updated=old, blocks=["2"])
+    _write(path, [expired, _record("2", blocked_by=["1"])])
+    mine, other = task_store.Store(path), task_store.Store(path)
+    mine.saw(mine.read()["tasks"]["2"])
+    assert mine.seen(mine.read()["tasks"]["2"])
+    with other.transaction():
+        pass
+    assert not mine.seen(mine.read()["tasks"]["2"])
+
+
 def test_text_is_redacted_before_it_is_stored(tmp_path):
     token = "gh" + "p_" + "A" * 36
     path = _path(tmp_path)
@@ -370,13 +388,14 @@ def test_text_is_redacted_before_it_is_stored(tmp_path):
             "s1",
             f"rotate {token}",
             description=f"found {token}",
-            metadata={"closed": f"leaked {token}"},
+            metadata={"closed": f"leaked {token}", token: [{"n": 3, token: token}]},
         )
         task_store.edit(task, "s2", {"owner": f"by {token}", "status": "in_progress"}, None)
     stored = path.read_text(encoding="utf-8")
     assert token not in stored
     task = store.read()["tasks"][task["id"]]
-    assert task["metadata"]["closed"].startswith("leaked ")
+    closed, (nested,) = task["metadata"].values()
+    assert closed.startswith("leaked ") and nested["n"] == 3
     assert (task["status"], task["session"]) == ("in_progress", "s2")
 
 
@@ -452,6 +471,21 @@ def test_what_cannot_be_read_fingerprints_as_absent(tmp_path):
     (tmp_path / "pkg").mkdir()
     assert task_store.fingerprint(tmp_path, "pkg") == task_store.ABSENT
     assert task_store.fingerprint(tmp_path, "") == task_store.ABSENT
+
+
+@pytest.mark.parametrize("anchor", ["app.py", "app.py:1-1"])
+def test_a_pipe_in_place_of_a_file_is_absent_and_is_not_waited_on(tmp_path, anchor):
+    """Opening one blocks until something writes to it. One such anchor stopped the
+    server on every listing, and held the lock when an update met it."""
+    os.mkfifo(tmp_path / "app.py")
+    found: list[str] = []
+    # In a thread, so that a reader that does wait fails here and does not hang the suite.
+    reader = threading.Thread(
+        target=lambda: found.append(task_store.fingerprint(tmp_path, anchor)), daemon=True
+    )
+    reader.start()
+    reader.join(timeout=10)
+    assert found == [task_store.ABSENT]
 
 
 def test_anchors_need_a_root():

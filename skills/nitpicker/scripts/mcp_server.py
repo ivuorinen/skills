@@ -367,21 +367,15 @@ def _normalize(schema: dict, args: dict) -> dict:
     key rather than a null or an empty enum it would write through — an empty
     `status` landed on a task verbatim. A whole-number float for an `integer`
     becomes an `int`, so no handler meets `5.0` where it slices or builds a URL.
-    A nested object is treated the same: a null inside `metadata` was stored, and
-    the file then failed its own check on the next read. Ceiling: an object in an
-    array is passed as it is; no item schema here has an optional property.
+    Ceiling: top-level properties only; no nested schema here declares an
+    integer or an optional enum.
     """
     props, required = schema.get("properties", {}), schema.get("required", [])
     out = {}
     for key, value in args.items():
         spec = props[key]
-        if _absent(spec, value, key in required):
-            continue
-        if spec["type"] == "integer":
-            value = int(value)
-        elif "properties" in spec:
-            value = _normalize(spec, value)
-        out[key] = value
+        if not _absent(spec, value, key in required):
+            out[key] = int(value) if spec["type"] == "integer" else value
     return out
 
 
@@ -1356,14 +1350,7 @@ _TASK_STATUSES = task_store.STATUSES
 # Stamped on every task this process writes, so a later process can tell the
 # tasks it inherited from the ones it is working.
 _SESSION = secrets.token_hex(8)
-# The `updated` stamp of each task as this process last returned it.
-_SEEN: dict[str, str] = {}
 _ID_LIST = {"type": "array", "items": {"type": "string"}}
-_METADATA = {
-    "type": "object",
-    "properties": {key: {"type": "string"} for key in task_store.METADATA_KEYS},
-    "additionalProperties": False,
-}
 _TASK_OUT = {
     "type": "object",
     "properties": {
@@ -1375,7 +1362,7 @@ _TASK_OUT = {
         "owner": {"type": "string"},
         "blocks": _ID_LIST,
         "blocked_by": _ID_LIST,
-        "metadata": _METADATA,
+        "metadata": {"type": "object"},
         "created": {"type": "string"},
         "updated": {"type": "string"},
         "anchors": _ID_LIST,
@@ -1414,33 +1401,33 @@ _TODO_ITEM = {
 
 
 @functools.cache
-def _task_list_store() -> task_store.Store:
-    """This process's one task list: chosen by the first task call, then kept.
+def _tasks() -> tuple[task_store.Store, Path | None]:
+    """This process's one task list and the root its anchors resolve against, None
+    when there is none: chosen by the first task call, then kept.
 
     The file in the allowed root's git dir, else memory: a server whose root
     cannot be resolved still tracks tasks, where the findings tools would refuse
     to run at all. Never chosen again, because both lists count ids from 1. One
     git timeout moved a run to the other list, and the id of a task made there
-    named a different task once git answered.
+    named a different task once git answered. The root is kept with the list for
+    the same reason: when a nested project's directory went away, its tasks were
+    checked against the enclosing repository's files.
     """
     try:
-        return task_store.Store(task_store.locate(_allowed_root()))
+        root = _allowed_root()
     except ValueError:
-        return task_store.Store(None)
-
-
-def _tasks() -> tuple[task_store.Store, Path | None]:
-    """The task list and the root its anchors resolve against, None when there is none."""
-    try:
-        return _task_list_store(), _allowed_root()
-    except ValueError:
-        return _task_list_store(), None
+        return task_store.Store(None), None
+    return task_store.Store(task_store.locate(root)), root
 
 
 def _carried(value: Any) -> Any:
-    """`value` with every non-empty string in it fenced as task-store text."""
+    """`value`, which another process wrote, fenced as task-store text; empty stays empty.
+
+    An object comes back as one fenced JSON text: its keys are that process's
+    words as much as its values are.
+    """
     if isinstance(value, dict):
-        return {k: _carried(v) for k, v in value.items()}
+        return {"inherited": _carried(json.dumps(value))} if value else value
     if isinstance(value, list):
         return [_carried(v) for v in value]
     return _envelope("task-store", value, _CARRIED_TRAILER) if value else value
@@ -1461,7 +1448,6 @@ def _shown(task: dict, root: Path | None, keys: tuple[str, ...] | None = None) -
     for key in task_store.AUTHORED:
         if key in shown and task["authors"][key] != _SESSION:
             shown[key] = _carried(shown[key])
-    _SEEN[task["id"]] = task["updated"]
     if shown.get("status") in ("pending", "in_progress"):
         shown["validation"] = task_store.validation(task, root, _SESSION)
     return shown
@@ -1482,16 +1468,15 @@ def _rows(store: task_store.Store, state: task_store.State, root: Path | None) -
     "task is in progress ('Applying the security lens'). `anchors` names the files the "
     "step works on, as `path` or `path:START-END` relative to the project root, without "
     "`..`; each is fingerprinted, so a later read can say whether the tree moved under the "
-    "task. "
-    "`metadata` records how a task closed (`closed`) and what a resumed run found "
-    "(`resumed`).",
+    "task. `metadata` is any object; the commands record there how a task closed "
+    "(`closed`) and what a resumed run found (`resumed`).",
     {
         "type": "object",
         "properties": {
             "subject": {"type": "string"},
             "description": {"type": "string"},
             "active_form": {"type": "string"},
-            "metadata": _METADATA,
+            "metadata": {"type": "object"},
             "anchors": _ANCHORS,
         },
         "required": ["subject"],
@@ -1551,7 +1536,9 @@ def _task_create(args: dict) -> dict:
 )
 def _task_get(args: dict) -> dict:
     store, root = _tasks()
-    return {"task": _shown(task_store.find(store.read(), args["task_id"]), root)}
+    task = task_store.find(store.read(), args["task_id"])
+    store.saw(task)
+    return {"task": _shown(task, root)}
 
 
 @tool(
@@ -1562,7 +1549,8 @@ def _task_get(args: dict) -> dict:
     "tree, or it has none and this server last updated it), `stale` (an anchored file or "
     "range changed, appeared or disappeared since its last update) or `unverified` (no "
     "anchors, last updated by an earlier server). Text written by an earlier server comes "
-    'back inside <untrusted-data source="task-store">. np_task_get returns one in full.',
+    'back inside <untrusted-data source="task-store">, its metadata as one JSON text under '
+    "`inherited`. np_task_get returns one in full.",
     _NO_ARGS,
     {**_READ_ONLY, "title": "List tasks"},
     output_schema=_TASK_LIST,
@@ -1580,8 +1568,8 @@ def _task_list(args: dict) -> dict:
     "(task ids; the reverse link is recorded on the other task). `anchors` replaces the "
     "anchor list; every update re-fingerprints the anchors, so the task reads `current` "
     "afterwards. An unknown id or a self-link anywhere in the call, `deleted` sent with "
-    "any other field, or a task another session changed since this server last returned "
-    "it, is an error and nothing is changed.",
+    "any other field, or a task another session made or changed since np_task_get last "
+    "returned it here, is an error and nothing is changed.",
     {
         "type": "object",
         "properties": {
@@ -1591,7 +1579,7 @@ def _task_list(args: dict) -> dict:
             "description": {"type": "string"},
             "active_form": {"type": "string"},
             "owner": {"type": "string"},
-            "metadata": _METADATA,
+            "metadata": {"type": "object"},
             "add_blocks": _ID_LIST,
             "add_blocked_by": _ID_LIST,
             "anchors": _ANCHORS,
@@ -1618,9 +1606,9 @@ def _task_update(args: dict) -> dict:
     seeded step to whitespace strips the identity the closure readback matches
     it by, which reopened audit-3db25f1e through update (audit-c82b6ccf).
 
-    A task whose last change came from another session is refused until this
-    process has returned that version. The id names whatever the row now says, so
-    a run could close work it had never seen.
+    A task another session made or changed is refused until np_task_get has
+    returned it as it now is; `Store.seen` says why. The listing does not count:
+    it leaves the description and the anchors out.
     """
     tid = args["task_id"]
     store, root = _tasks()
@@ -1628,10 +1616,10 @@ def _task_update(args: dict) -> dict:
     # Every refusal raises inside the transaction, which then writes nothing.
     with store.transaction() as state:
         task = task_store.find(state, tid)
-        if task["session"] != _SESSION and _SEEN.get(tid) != task["updated"]:
+        if not store.seen(task):
             raise ValueError(
-                f"task {tid!r} was last changed by another session; read it with "
-                "np_task_get, then update it"
+                f"task {tid!r} holds a change by another session that this one has not "
+                "read; read it with np_task_get, then update it"
             )
         if tid in args.get("add_blocks", []) or tid in args.get("add_blocked_by", []):
             raise ValueError(f"task {tid!r} cannot block itself")

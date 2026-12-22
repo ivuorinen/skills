@@ -27,12 +27,13 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import findings
@@ -48,6 +49,7 @@ GIT_TIMEOUT = 10
 # discovery at that process's repository instead of the project root.
 _DISCOVERY_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 # What every stored task carries, by type. A file whose tasks differ was not
 # written by this module, and reading it as if it were would KeyError later.
 _FIELDS: dict[str, type] = {
@@ -77,10 +79,6 @@ _ID_RE = re.compile(r"[1-9][0-9]*")
 TEXT_FIELDS = ("subject", "description", "active_form", "owner", "metadata")
 # What `authors` names a session for: every text field, and the anchor paths.
 AUTHORED = (*TEXT_FIELDS, "anchors")
-# What a run records about a task: how it closed, and what a resumed run found.
-# A key is stored and shown as it is, neither redacted nor fenced, so the caller
-# does not choose it; its text goes in the value.
-METADATA_KEYS = ("closed", "resumed")
 # The listing row: what a caller scans to pick the next step, no bodies.
 # `metadata` rides along because it is where a run records how each task closed
 # (`_audit-coverage.md`'s `metadata.closed`). Without it the readback before
@@ -99,6 +97,31 @@ class TaskStoreError(Exception):
     """The task file cannot be used as it is; the message names it."""
 
 
+def _rev_parse(root: Path, question: str) -> bytes | None:
+    """git's answer to one `rev-parse` option in `root`, or None when it gives none.
+
+    One option a call: the answers are paths, a path can hold a newline, and git
+    separates two answers with nothing else. `core.fsmonitor` and `core.hooksPath`
+    are pinned because git reads them from the repository's own config, as
+    `pr_common` does for the same reason.
+    """
+    env = {k: v for k, v in os.environ.items() if k not in _DISCOVERY_ENV}
+    pinned = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+    try:
+        # No shell, and `question` is one of `locate`'s two literals.
+        proc = subprocess.run(
+            ["git", *pinned, "rev-parse", question],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=GIT_TIMEOUT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout.removesuffix(b"\n") if proc.returncode == 0 else None
+
+
 def locate(root: Path) -> Path | None:
     """`<git dir>/nitpicker/tasks.json` for `root`, or None outside git.
 
@@ -109,58 +132,35 @@ def locate(root: Path) -> Path | None:
     None also when git is missing or does not answer in `GIT_TIMEOUT`, and on a
     platform without `fcntl` (Windows), where nothing would lock the shared file:
     the caller then keeps the list in memory and reports `persistent: false`,
-    which is the honest answer either way. `core.fsmonitor` and `core.hooksPath` are
-    pinned because git reads them from the repository's own config, as
-    `pr_common` does for the same reason.
+    which is the honest answer either way.
     """
     if findings.fcntl is None:
         return None
-    env = {k: v for k, v in os.environ.items() if k not in _DISCOVERY_ENV}
-    try:
-        # A literal argv, no shell: nothing in it comes from outside this module.
-        proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "rev-parse",
-                "--absolute-git-dir",
-                "--show-prefix",
-            ],
-            cwd=root,
-            env=env,
-            capture_output=True,
-            check=False,
-            timeout=GIT_TIMEOUT,
-        )
-    except (OSError, subprocess.SubprocessError):
+    git_dir, prefix = _rev_parse(root, "--absolute-git-dir"), _rev_parse(root, "--show-prefix")
+    if git_dir is None or prefix is None:
         return None
-    if proc.returncode != 0:
-        return None
-    # Two lines, the second empty at the top of the worktree.
-    git_dir, _, prefix = os.fsdecode(proc.stdout).removesuffix("\n").rpartition("\n")
-    name = FILE_NAME
-    if prefix:
-        name = f"tasks-{hashlib.sha256(os.fsencode(prefix)).hexdigest()[:16]}.json"
-    return Path(git_dir) / "nitpicker" / name
+    # Empty at the top of the worktree.
+    name = f"tasks-{hashlib.sha256(prefix).hexdigest()[:16]}.json" if prefix else FILE_NAME
+    return Path(os.fsdecode(git_dir)) / "nitpicker" / name
 
 
 def now() -> str:
-    # Microseconds: two updates in one second must not read as the same version.
-    return datetime.now(UTC).isoformat(timespec="microseconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def redacted(value: str | dict[str, str]) -> str | dict[str, str]:
-    """A text field, or each value of `metadata`, passed through `findings.redact`.
+def redacted(value: Any) -> Any:
+    """`value` with every string in it, object keys too, passed through `findings.redact`.
 
     The file outlives the session, so a credential pasted into a subject or a
     metadata note would otherwise sit on disk after the run that saw it.
     """
     if isinstance(value, str):
         return findings.redact(value)
-    return {k: findings.redact(v) for k, v in value.items()}
+    if isinstance(value, dict):
+        return {findings.redact(k): redacted(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redacted(v) for v in value]
+    return value
 
 
 def _empty() -> State:
@@ -169,7 +169,8 @@ def _empty() -> State:
 
 def _malformed(path: Path, why: str) -> TaskStoreError:
     return TaskStoreError(
-        f"{path}: {why}. The file is left as it is: repair it, or delete it to start an empty list."
+        f"{path}: {why}. The file is left as it is: repair it, or stop every session on "
+        "this project and delete it to start an empty list."
     )
 
 
@@ -205,8 +206,6 @@ def _is_task(raw: Any, next_id: int) -> bool:
     if not all(_is_anchor(a) for a in raw["anchors"]):
         return False
     if any(not isinstance(raw["authors"].get(field), str) for field in AUTHORED):
-        return False
-    if not all(k in METADATA_KEYS and isinstance(v, str) for k, v in raw["metadata"].items()):
         return False
     # An id at or past next_id would be handed out again.
     return int(raw["id"]) < next_id and _aware(raw["created"]) and _aware(raw["updated"])
@@ -255,12 +254,20 @@ def _dump(state: State) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
-def _pruned(state: State) -> State:
+def _version(task: dict) -> str:
+    """A digest of the whole stored row.
+
+    Not its `updated` stamp: a link made or dropped from the other end changes a
+    task without touching that.
+    """
+    return hashlib.sha256(json.dumps(task, sort_keys=True).encode()).hexdigest()
+
+
+def _prune(state: State) -> None:
     cutoff = datetime.now(UTC) - RETENTION
     for task in [*state["tasks"].values()]:
         if task["status"] == "completed" and datetime.fromisoformat(task["updated"]) < cutoff:
             delete(state, task)
-    return state
 
 
 class Store:
@@ -270,6 +277,7 @@ class Store:
         self.path = path
         self._memory = _empty()
         self._next_id = 1
+        self._seen: dict[str, str] = {}
 
     @property
     def persistent(self) -> bool:
@@ -291,23 +299,41 @@ class Store:
             return copy.deepcopy(self._memory)
         return self._stored(self.path)
 
+    def saw(self, task: dict) -> None:
+        """Record that this process's caller knows `task` as it now is."""
+        self._seen[task["id"]] = _version(task)
+
+    def seen(self, task: dict) -> bool:
+        """Whether nobody else has changed `task` since `saw`.
+
+        The id names whatever the row now says: without this a run could close
+        work it had never read.
+        """
+        return self._seen.get(task["id"]) == _version(task)
+
     @contextlib.contextmanager
     def transaction(self) -> Generator[State, None, None]:
         """Yield the state to edit; write it back whole on a clean exit only.
 
         An exception in the block propagates from the `yield`, so nothing after
         it runs and the stored list is exactly what it was.
+
+        A task this process makes here, or had `seen` before, is still `seen`
+        after: the change is its own. One it had not seen stays that way.
         """
-        if self.path is None:
-            state = copy.deepcopy(self._memory)
+        with findings.store_lock(self.path.parent) if self.path else contextlib.nullcontext():
+            state = self.read()
+            unseen = {tid for tid, task in state["tasks"].items() if not self.seen(task)}
             yield state
-            self._memory = _pruned(state)
-            return
-        with findings.store_lock(self.path.parent):
-            state = self._stored(self.path)
-            yield state
-            findings._atomic_write(self.path, _dump(_pruned(state)), mode=0o600)
-            self._next_id = state["next_id"]
+            _prune(state)
+            if self.path is None:
+                self._memory = state
+            else:
+                findings._atomic_write(self.path, _dump(state), mode=0o600)
+                self._next_id = state["next_id"]
+        for tid, task in state["tasks"].items():
+            if tid not in unseen:
+                self.saw(task)
 
 
 def find(state: State, tid: str) -> dict:
@@ -425,12 +451,29 @@ def _anchor(root: Path, text: str) -> str:
     return rel if start is None else f"{rel}:{start}-{end}"
 
 
+def _nonblocking(path: str, flags: int) -> int:
+    """`open`'s opener: a pipe with no writer opens at once instead of blocking."""
+    return os.open(path, flags | _O_NONBLOCK)
+
+
+def _digest(f: BinaryIO, start: int, end: int) -> str:
+    """sha256 of lines `start` to `end` of `f`, read no further, or `ABSENT` past its end."""
+    digest = hashlib.sha256()
+    for number, line in enumerate(f, 1):
+        if number >= start:
+            digest.update(line)
+        if number == end:
+            return digest.hexdigest()
+    return ABSENT
+
+
 def fingerprint(root: Path, anchor: str) -> str:
     """sha256 of the anchored file or line range, or `ABSENT`.
 
-    Absent covers a missing file, a link loop, a range past its end, and a path that now
-    resolves outside `root`: a link planted after the anchor was stored is never
-    followed out of the project, so a file swapped for one reads as a change.
+    Absent covers a missing file, a link loop, anything that is not a regular file,
+    a range past its end, and a path that now resolves outside `root`: a link
+    planted after the anchor was stored is never followed out of the project, so a
+    file swapped for one reads as a change.
     """
     match = _ANCHOR_RE.fullmatch(anchor)
     if match is None:
@@ -439,16 +482,14 @@ def fingerprint(root: Path, anchor: str) -> str:
     if not path.is_relative_to(root):
         return ABSENT
     try:
-        data = path.read_bytes()
+        with open(path, "rb", opener=_nonblocking) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return ABSENT
+            if match["start"] is None:
+                return hashlib.file_digest(f, "sha256").hexdigest()
+            return _digest(f, int(match["start"]), int(match["end"]))
     except OSError:
         return ABSENT
-    if match["start"] is not None:
-        lines = data.splitlines(keepends=True)
-        start, end = int(match["start"]), int(match["end"])
-        if end > len(lines):
-            return ABSENT
-        data = b"".join(lines[start - 1 : end])
-    return hashlib.sha256(data).hexdigest()
 
 
 def _fingerprinted(root: Path | None, names: list[str]) -> list[dict]:
