@@ -3,14 +3,15 @@
 Read this file before executing any command file. Every rule here applies to
 every command unless the command file explicitly overrides it.
 
-Only what binds *every* command is here. Four protocols bind some commands and
-not others; load each when its trigger fires, through `np_read_reference` where
-the session has it, else read the file. A protocol not loaded is a protocol not
-followed, so these triggers are binding:
+Only what binds *every* command is here. The protocols in the table below bind
+some commands and not others; load each when its trigger fires, through
+`np_read_reference` where the session has it, else read the file. A protocol not
+loaded is a protocol not followed, so these triggers are binding:
 
 | Load | When |
 | --- | --- |
 | `_findings-store` | before the first findings-store operation |
+| `_verification` | before the first candidate is recorded |
 | `_committing` | before creating any commit |
 | `_documentation` | before applying a fix, or filing a `docs` finding |
 | `_audit-coverage` | `audit` only, at run start |
@@ -413,7 +414,9 @@ Run protocol:
 1. At run start: load `_findings-store`, then list this command's open findings
    and re-validate each against the current code — resolve as `fixed` (issue
    gone) or `invalid` (finding was wrong, say why), leave truly open ones open.
-2. File new findings as they are confirmed, not at the end.
+2. File each finding once it has been through `_verification`, as it is
+   confirmed, not at the end; its `verification` value is the one that protocol
+   assigned.
 3. `INDEX.md` refreshes itself on every file and resolve; refresh it explicitly
    only after changing the store some other way. See `_findings-store`.
 4. Present a findings summary: counts, severities and ids. The bodies are on
@@ -423,7 +426,9 @@ Run protocol:
    and fix in severity order (Critical first). This prompt overrides
    autonomous/goal mode — never apply fixes without presenting it. With no
    interactive user, default to `(n)o` and record the un-applied fixes in the
-   run summary. Load `_documentation` before the first fix.
+   run summary. Load `_documentation` before the first fix. A fix whose text
+   starts with `Owner decision:` changes intended behaviour, so (a), (c) and (s)
+   never apply it; it is applied only when the owner names it.
 6. Ask "Commit findings to git? (y/n)" — never commit silently. On yes, load
    `_committing` first.
 

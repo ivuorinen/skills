@@ -594,6 +594,42 @@ def test_an_anchor_that_was_never_read_does_not_let_the_others_skip_the_finding(
     assert state() == ["missing"]
 
 
+def test_recheck_never_skips_a_finding_with_an_unfingerprinted_anchor(tmp_path):
+    """review-630f3746: one fingerprinted ref must not vouch for a location it cannot see.
+
+    A directory location is stored without a sha, so the cited files can change
+    under it while the ref's bytes stay put. Reading that as `unchanged` exempts
+    the finding from adjudication on the strength of its secondary evidence.
+    """
+    repo, store = _repo_with_store(tmp_path, SOURCE)
+    findings.new_finding(
+        store,
+        "security",
+        "high",
+        "security",
+        "a",
+        "Directory location",
+        location="src",
+        refs=["src/auth.py:1-2"],
+    )
+    findings.new_finding(
+        store,
+        "security",
+        "high",
+        "security",
+        "b",
+        "Unhashable ref",
+        location="src/auth.py:1-2",
+        refs=["../gone.py:1"],
+    )
+    states = {r["title"]: r["state"] for r in findings.recheck_locations(store)}
+    assert states == {
+        "Directory location": "unfingerprinted",
+        "Unhashable ref": "unfingerprinted",
+    }
+    assert repo.exists()
+
+
 def test_cli_recheck_prints_rows_and_a_tally(tmp_path, capsys):
     _, store = _repo_with_store(tmp_path, SOURCE)
     findings.new_finding(

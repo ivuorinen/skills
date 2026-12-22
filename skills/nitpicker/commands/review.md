@@ -34,10 +34,11 @@ Work through these categories in order. Skip a category only if the code under r
 ## Process
 
 1. Read ALL the code under review before writing anything. Form a mental model of the data flow.
-2. Trace the unhappy paths. What happens when things go wrong?
-3. Look for implicit assumptions. What does this code believe about its inputs that isn't enforced?
-4. Check the boundaries between components. Where does trust transfer happen?
-5. Write up findings, preceded by a `Categories applied:` line carrying every checklist category as `applied` or `n/a: <reason>`. If you found nothing, say "No bugs found" and stop — permitted only with that line present, since without it a run that swept two categories and one that swept nine emit the same verdict. Don't manufacture issues to seem thorough.
+2. **Group a diff by symbol.** `np_context_pack` `mode: "diff"` returns each hunk with its enclosing symbol: `base: "HEAD"` for uncommitted work, a range such as `"main...HEAD"` for a branch. For uncommitted work, untracked files are not in `mode: "diff"`: list them with `git status --porcelain --untracked-files=all` and group each with `mode: "symbols"` on its path. For each changed symbol, `mode: "evidence"` with the symbol name as `goal` returns its callers. A symbol and its callers form one candidate group, and each candidate in it is verified per `_verification`.
+3. Trace the unhappy paths. What happens when things go wrong?
+4. Look for implicit assumptions. What does this code believe about its inputs that isn't enforced?
+5. Check the boundaries between components. Where does trust transfer happen?
+6. Write up findings, preceded by a `Categories applied:` line carrying every checklist category as `applied` or `n/a: <reason>`. If you found nothing, say "No bugs found" and stop — permitted only with that line present, since without it a run that swept two categories and one that swept nine emit the same verdict. Don't manufacture issues to seem thorough.
 
 ## Output
 

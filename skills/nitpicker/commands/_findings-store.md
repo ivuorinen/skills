@@ -125,6 +125,12 @@ unless one of its `refs` has a fingerprint and is now `missing` or `changed`:
 that is reported first.
 Provenance is an optimization; it never blocks filing.
 
+`--verification verified|unverified` (`np_new_finding`: `verification`, default
+`unverified`) records whether the claim was verified per `_verification`;
+`verified` is refused unless the location or a ref was fingerprinted. Each
+repeatable `--ref path:START-END` (`refs`) adds an anchor, fingerprinted like
+`location`, which `recheck` also follows.
+
 ## Index refresh
 
 `INDEX.md` is refreshed for you when findings are filed or resolved through

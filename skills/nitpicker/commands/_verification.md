@@ -1,0 +1,119 @@
+# Verification Protocol — load before the first candidate is recorded
+
+Trigger: a command that files findings, or that adjudicates review comments,
+is about to record its first candidate. A run that files nothing never loads
+this.
+
+A candidate is a suspected defect; a finding is a candidate that went through
+the steps below. Every step is recorded in the run ledger
+(`docs/audit/runs/<run-id>.jsonl`): `np_ledger_append` and `np_ledger_query`
+where the session has them, else `python3 <skill-dir>/scripts/ledger.py
+append|query|summary`. The ledger fingerprints every anchor and refuses a
+malformed entry, a candidate that supplies its own `cid`, a verdict for a
+candidate the run does not hold or for another tier than the candidate has now,
+a `verified` verdict with no fingerprinted anchor, a V3 refutation without its
+anchor and step 4, and a tier downgrade. A refusal is a step that was skipped,
+not a tool fault; an accepted entry proves only its shape.
+
+**Run id.** One per run: `<command>-<yyyymmdd>-<hhmm>` in UTC, lowercase. An
+`audit` passes its id to every lens, so all of them share one ledger; a run
+handed an id uses it as given. A run that takes its own id checks first: if
+`docs/audit/runs/<run-id>.jsonl` already exists, add `-2`, then `-3`, until it
+does not. Under the
+`inline` modifier nothing is written; each verdict's status, steps and anchors
+go in the response instead.
+
+## Step 0 — project intent, once per run
+
+Before the first candidate, establish what the project means to do: the
+README's stated purpose, the docs, ADRs, `docs/audit/arch-profile.md` when
+present, and tests that assert behaviour. Record each source as an `intent`
+entry: `location` is where the intent is stated, `scope` is the area it
+governs. Every lens reuses them; query `kind: intent` before reading any of
+these again.
+
+## Steps 1–6, per candidate
+
+1. **Confirm the affected source location.** Re-read the original at the cited
+   range — never a pack or a summary — and record the `candidate`: `lens`,
+   `location`, `class`, `est_severity`, `tier`. Keep the `cid` it returns.
+2. **Establish the relevant execution path and preconditions.** Callers and
+   entry points through `np_context_pack` `mode: "evidence"`, the symbol as
+   `goal`, then a direct read of each hop that decides reachability.
+3. **Check applicable safeguards and contradictory evidence.** Every guard,
+   validator and test on the path. Check the claim against intent too:
+   documented or tested intent contradicts a claim about behaviour. It never
+   clears a security consequence — an intended feature that carries an
+   injection is still an injection, and the fix keeps the feature.
+4. **Use deterministic analysis or isolated regression tests where feasible.**
+   A scanner, the type checker, or a test run in a temporary copy — inside the
+   authorized environment, never against a live service. Record `pass` or
+   `fail`, or `infeasible: <reason>` when no such check exists.
+5. **Assign a verification status and record supporting evidence.** A
+   `verdict` with `status` (`verified`, `refuted` or `unverified`), `tier` (the
+   one the candidate was judged at), `steps` keyed `"0"`–`"6"` (`pass`, `fail`,
+   `n/a`, `infeasible: <reason>`), and `evidence`: the anchors the status rests
+   on, each re-read from source.
+6. **Deduplicate findings by underlying defect rather than textual
+   similarity.** One finding per defect site, the place where the fix lands.
+   Every other entry point becomes a `refs` anchor on that finding. When
+   filing warns that an open finding overlaps the site, act on it.
+
+## Tiers
+
+The tier comes from the worst plausible severity at discovery. It rises and
+never falls; the ledger refuses a downgrade. A verdict counts for the tier it
+was given at: after a rise, do the steps the new tier adds and append the
+verdict again, or the candidate is reported as an open hypothesis. A verdict
+refused for its tier means another lens raised the candidate meanwhile: do the
+same, and never only change the `tier` in the entry.
+
+| Tier | Assigned when | Steps | Evidence ceiling | `budget_tokens` start |
+| --- | --- | --- | --- | --- |
+| V1 | low or advisory, single site, not security | 1, 5, 6 | Level C | 1000 |
+| V2 | medium, or the path crosses a call boundary | 1–3, 5, 6 | C plus targeted D | 3000 |
+| V3 | high or critical, security at medium or above, or untrusted input crossing a trust boundary | 0–6; step 4 attempted, or infeasibility recorded with its reason | D on the sink and on every guard | 8000 per hop |
+
+A step a tier skips is recorded `n/a`. The budget is the `budget_tokens` of
+each `evidence` call; running out of it ends the candidate `unverified`, never
+`refuted`.
+
+## Rules
+
+- **Rejection.** A V3 refutation cites the specific safeguard or the proof of
+  unreachability, re-read from source and fingerprinted, with step 4 attempted.
+  The ledger refuses one without both.
+- **Agreement is not evidence.** A claim by another model, a bot or a subagent,
+  or agreement among any of them, creates or reprioritises a candidate.
+  `verified` needs source anchors the tool fingerprinted.
+- **Intent gaps.** When a finding depends on intent no source states, it stays
+  `unverified`, framed as a question for the owner. The reviewer never supplies
+  the intent.
+- **Fixes keep the intended behaviour.** A fix that would change a documented
+  business rule says so, starts with `Owner decision:`, and is never applied by
+  the bulk fix options.
+- **Reuse.** Query the ledger with `overlapping` before a Level C or D read. An
+  entry whose `anchor_state` is `unchanged` means the region is already read:
+  reuse its coordinates, and its verdict for the same class. Any other state
+  means read again. The answer is one part of the entries that match: while its
+  `next_offset` is not null, query again with that `offset`.
+
+## Filing
+
+- `verified` → the store, `verification: verified`, the verdict's evidence as
+  `location` and `refs`. File it first, then append the verdict with the
+  returned id as `finding_id`.
+- `unverified` and blocked by state outside the repository (a deployed
+  configuration, a production setting) → the store, `verification:
+  unverified`, with the exact check the owner runs in `## Fix`.
+- Any other `unverified` candidate, and every `refuted` one, stays in the
+  ledger only, unless the command file says to file it `unverified`.
+
+## Summary
+
+The run summary carries the ledger summary: counts by status, the `cid` of
+every V3 refutation, and the open hypotheses. A refusal is never a failed
+append: do the step the refusal names and append again. Only an append that
+fails for another reason (a lock, an I/O error, a ledger with a line that has to
+be repaired) makes the summary say "ledger incomplete"; filing continues,
+because each finding carries its own anchors.

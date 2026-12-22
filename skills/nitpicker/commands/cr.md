@@ -128,14 +128,14 @@ Scope is anchored structurally, not by judgement: a comment may justify edits on
 
 ### Step 3 — Evaluate each comment
 
-For every comment, before touching any code:
+Every comment is a candidate, whether a person, a bot or a model wrote it. Load `_verification` before the first one. The commenter's confidence, and agreement between commenters, create a candidate and never verify it. For every comment, before touching any code:
 
 1. Read the thread's `diff_hunk`, or its `path` + `line` where the platform reports no hunk, to understand what file and line are flagged.
 2. Open the current state of that file and verify whether the flagged code still exists.
-3. Assess technical validity: is the suggestion correct for this codebase's conventions and constraints? Does it conflict with a prior architectural or style decision? Is it a real defect or a false positive?
+3. Assess technical validity: is the suggestion correct for this codebase's conventions and constraints? Does it conflict with a prior architectural or style decision? Is it a real defect or a false positive? Verify the claimed defect from source per `_verification`, at the tier its severity sets.
 4. Assign a verdict:
-   - **Implement** — issue is valid and the flagged code still exists
-   - **Pushed Back** — suggestion is technically incorrect or conflicts with established decisions; state the concrete reason
+   - **Implement** — the defect is `verified` from source and the flagged code still exists
+   - **Pushed Back** — suggestion is technically incorrect, conflicts with established decisions, or would change intended behaviour; state the concrete reason. A change to intended behaviour the owner may still want is raised as an `Owner decision:` instead
    - **Skipped** — flagged code no longer exists in its original form
 
 Do not implement without evaluating first. Do not assign Pushed Back without technical reasoning. Do not assign Skipped without confirming the code is actually gone.
