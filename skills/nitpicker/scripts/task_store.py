@@ -28,6 +28,7 @@ import io
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -79,6 +80,9 @@ _FIELDS: dict[str, type] = {
 # Which tool made a task: `np_todo_write` replaces only the entries it made.
 ORIGINS = ("task", "todo")
 _ID_RE = re.compile(r"[1-9][0-9]*")
+# A list's own name. Every answer carries it unfenced, so a file whose name is
+# anything but this is not read.
+_LIST_ID_RE = re.compile(r"[0-9a-f]{8}")
 # The fields a caller writes free text into: each is redacted before it is
 # stored, and fenced when a process other than its author reads it back. `authors`
 # holds the session that wrote each one, apart from `session`, which any update
@@ -177,8 +181,8 @@ def redacted(value: Any) -> Any:
     return value
 
 
-def _empty() -> State:
-    return {"next_id": 1, "tasks": {}}
+def _empty(list_id: str) -> State:
+    return {"list_id": list_id, "next_id": 1, "tasks": {}}
 
 
 def _malformed(path: Path, why: str) -> TaskStoreError:
@@ -228,10 +232,12 @@ def _is_task(raw: Any, next_id: int) -> bool:
 def _parse(path: Path, raw: Any) -> State:
     if not isinstance(raw, dict) or raw.get("schema") != SCHEMA:
         raise _malformed(path, f"not a schema-{SCHEMA} task list")
-    next_id, tasks = raw.get("next_id"), raw.get("tasks")
+    list_id, next_id, tasks = raw.get("list_id"), raw.get("next_id"), raw.get("tasks")
+    if not isinstance(list_id, str) or not _LIST_ID_RE.fullmatch(list_id):
+        raise _malformed(path, "list_id must be eight hexadecimal digits")
     if type(next_id) is not int or next_id < 1 or not isinstance(tasks, list):
         raise _malformed(path, "next_id must be a positive integer and tasks a list")
-    state: State = {"next_id": next_id, "tasks": {}}
+    state: State = {"list_id": list_id, "next_id": next_id, "tasks": {}}
     for i, task in enumerate(tasks):
         if not _is_task(task, next_id) or task["id"] in state["tasks"]:
             raise _malformed(path, f"tasks[{i}] is not a task this store wrote")
@@ -239,21 +245,29 @@ def _parse(path: Path, raw: Any) -> State:
     return state
 
 
-def _load(path: Path) -> State:
-    """The state in `path`; empty when the file does not exist yet.
+def _unlinked(path: str, flags: int) -> int:
+    """`open`'s opener for a path that must be no link. A pipe there opens at once."""
+    return os.open(path, flags | _O_NOFOLLOW | _O_NONBLOCK)
+
+
+def _load(path: Path) -> State | None:
+    """The state in `path`; None when the file does not exist yet.
 
     A symlink at the file or its directory is refused rather than followed:
-    git never creates one there, so one is a planted redirect.
+    git never creates one there, so one is a planted redirect. So is anything else
+    that is not a file: a pipe would be read until something wrote to it, under the
+    lock every other session waits for.
     """
     for p in (path.parent, path):
         if p.is_symlink():
             raise TaskStoreError(f"{p}: is a symlink; the task list is never read through one")
     try:
-        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as f:
+        with open(path, "rb", opener=_unlinked) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise TaskStoreError(f"{path}: is not a regular file, so it holds no task list")
             data = f.read()
     except FileNotFoundError:
-        return _empty()
+        return None
     except OSError as exc:
         raise TaskStoreError(f"{path}: cannot read the task list ({exc.strerror})") from None
     try:
@@ -264,7 +278,7 @@ def _load(path: Path) -> State:
 
 
 def _dump(state: State) -> str:
-    payload = {"schema": SCHEMA, "next_id": state["next_id"], "tasks": [*state["tasks"].values()]}
+    payload = {"schema": SCHEMA, **state, "tasks": [*state["tasks"].values()]}
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -289,7 +303,10 @@ class Store:
 
     def __init__(self, path: Path | None) -> None:
         self.path = path
-        self._memory = _empty()
+        # The name of a list this process starts. Every list counts ids from 1, so
+        # an id alone does not say which task it is once there has been a second one.
+        self._list_id = secrets.token_hex(4)
+        self._memory = _empty(self._list_id)
         self._next_id = 1
         self._seen: dict[str, str] = {}
 
@@ -297,13 +314,18 @@ class Store:
     def persistent(self) -> bool:
         return self.path is not None
 
+    @property
+    def unused(self) -> bool:
+        """Whether this is a list in memory that has issued no id."""
+        return self.path is None and self._memory["next_id"] == 1
+
     def _stored(self, path: Path) -> State:
         """The file's state, its ids counting on from the highest this process has seen.
 
         Deleting the file is the repair `_malformed` offers. Counting from 1 again
         gave an id the caller still held to a different task.
         """
-        state = _load(path)
+        state = _load(path) or _empty(self._list_id)
         self._next_id = state["next_id"] = max(self._next_id, state["next_id"])
         return state
 

@@ -65,7 +65,12 @@ def _record(tid: str = "1", **over) -> dict:
 def _write(path: Path, tasks: list, next_id: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     ids = [int(t["id"]) for t in tasks]
-    payload = {"schema": 1, "next_id": next_id or max(ids, default=0) + 1, "tasks": tasks}
+    payload = {
+        "schema": 1,
+        "list_id": "0a1b2c3d",
+        "next_id": next_id or max(ids, default=0) + 1,
+        "tasks": tasks,
+    }
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -227,7 +232,7 @@ def test_a_memory_read_is_a_copy():
     store = task_store.Store(None)
     assert store.persistent is False
     store.read()["tasks"]["1"] = _record()
-    assert store.read() == {"next_id": 1, "tasks": {}}
+    assert store.read()["tasks"] == {}
 
 
 def test_an_unknown_id_names_itself():
@@ -244,32 +249,84 @@ def test_an_unknown_id_names_itself():
         b"{not json",
         b"\xff\xfe\x00",
         b"[]",
-        json.dumps({"schema": 2, "next_id": 1, "tasks": []}).encode(),
-        json.dumps({"schema": 1, "next_id": 0, "tasks": []}).encode(),
-        json.dumps({"schema": 1, "next_id": True, "tasks": []}).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": {}}).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": ["1"]}).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record() | {"owner": None}]}).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(status="done")]}).encode(),
-        json.dumps({"schema": 1, "next_id": 9, "tasks": [_record("01")]}).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record("2")]}).encode(),
-        json.dumps({"schema": 1, "next_id": 3, "tasks": [_record(), _record()]}).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(updated="yesterday")]}).encode(),
-        json.dumps(
-            {"schema": 1, "next_id": 2, "tasks": [_record(updated="2026-01-01T00:00:00")]}
-        ).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(created="today")]}).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(blocks=[None])]}).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(blocked_by=["01"])]}).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(origin="import")]}).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(anchors=["a.py"])]}).encode(),
-        json.dumps(
-            {"schema": 1, "next_id": 2, "tasks": [_record(anchors=[{"anchor": "a.py"}])]}
-        ).encode(),
-        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(authors={})]}).encode(),
+        json.dumps({"schema": 2, "list_id": "0a1b2c3d", "next_id": 1, "tasks": []}).encode(),
+        json.dumps({"schema": 1, "next_id": 1, "tasks": []}).encode(),
+        json.dumps({"schema": 1, "list_id": "do this", "next_id": 1, "tasks": []}).encode(),
+        json.dumps({"schema": 1, "list_id": "0a1b2c3d", "next_id": 0, "tasks": []}).encode(),
+        json.dumps({"schema": 1, "list_id": "0a1b2c3d", "next_id": True, "tasks": []}).encode(),
+        json.dumps({"schema": 1, "list_id": "0a1b2c3d", "next_id": 2, "tasks": {}}).encode(),
+        json.dumps({"schema": 1, "list_id": "0a1b2c3d", "next_id": 2, "tasks": ["1"]}).encode(),
         json.dumps(
             {
                 "schema": 1,
+                "list_id": "0a1b2c3d",
+                "next_id": 2,
+                "tasks": [_record() | {"owner": None}],
+            }
+        ).encode(),
+        json.dumps(
+            {"schema": 1, "list_id": "0a1b2c3d", "next_id": 2, "tasks": [_record(status="done")]}
+        ).encode(),
+        json.dumps(
+            {"schema": 1, "list_id": "0a1b2c3d", "next_id": 9, "tasks": [_record("01")]}
+        ).encode(),
+        json.dumps(
+            {"schema": 1, "list_id": "0a1b2c3d", "next_id": 2, "tasks": [_record("2")]}
+        ).encode(),
+        json.dumps(
+            {"schema": 1, "list_id": "0a1b2c3d", "next_id": 3, "tasks": [_record(), _record()]}
+        ).encode(),
+        json.dumps(
+            {
+                "schema": 1,
+                "list_id": "0a1b2c3d",
+                "next_id": 2,
+                "tasks": [_record(updated="yesterday")],
+            }
+        ).encode(),
+        json.dumps(
+            {
+                "schema": 1,
+                "list_id": "0a1b2c3d",
+                "next_id": 2,
+                "tasks": [_record(updated="2026-01-01T00:00:00")],
+            }
+        ).encode(),
+        json.dumps(
+            {"schema": 1, "list_id": "0a1b2c3d", "next_id": 2, "tasks": [_record(created="today")]}
+        ).encode(),
+        json.dumps(
+            {"schema": 1, "list_id": "0a1b2c3d", "next_id": 2, "tasks": [_record(blocks=[None])]}
+        ).encode(),
+        json.dumps(
+            {
+                "schema": 1,
+                "list_id": "0a1b2c3d",
+                "next_id": 2,
+                "tasks": [_record(blocked_by=["01"])],
+            }
+        ).encode(),
+        json.dumps(
+            {"schema": 1, "list_id": "0a1b2c3d", "next_id": 2, "tasks": [_record(origin="import")]}
+        ).encode(),
+        json.dumps(
+            {"schema": 1, "list_id": "0a1b2c3d", "next_id": 2, "tasks": [_record(anchors=["a.py"])]}
+        ).encode(),
+        json.dumps(
+            {
+                "schema": 1,
+                "list_id": "0a1b2c3d",
+                "next_id": 2,
+                "tasks": [_record(anchors=[{"anchor": "a.py"}])],
+            }
+        ).encode(),
+        json.dumps(
+            {"schema": 1, "list_id": "0a1b2c3d", "next_id": 2, "tasks": [_record(authors={})]}
+        ).encode(),
+        json.dumps(
+            {
+                "schema": 1,
+                "list_id": "0a1b2c3d",
                 "next_id": 2,
                 "tasks": [_record(authors=dict.fromkeys(task_store.AUTHORED, 1))],
             }
@@ -280,6 +337,8 @@ def test_an_unknown_id_names_itself():
         "not-utf8",
         "not-an-object",
         "other-schema",
+        "no-list-id",
+        "list-id-that-is-text",
         "zero-next-id",
         "bool-next-id",
         "tasks-not-a-list",
@@ -340,6 +399,29 @@ def test_a_symlinked_list_is_refused(tmp_path, linked):
     with pytest.raises(Exception, match="symlink"), store.transaction() as state:
         task_store.add(state, "s", "written through the link")
     assert (elsewhere / "tasks.json").read_bytes() == original
+
+
+@pytest.mark.parametrize("piped", ["tasks.json", ".lock"])
+def test_a_pipe_in_place_of_the_list_or_its_lock_is_refused(tmp_path, piped):
+    """Opening one waits for its other end, and the list is read under the lock: one
+    pipe stopped every session on the project, with no error to say why."""
+    path = _path(tmp_path)
+    path.parent.mkdir()
+    os.mkfifo(path.parent / piped)
+    raised: list[str] = []
+
+    def write() -> None:
+        try:
+            _add_then_fail(task_store.Store(path))
+        except Exception as exc:
+            raised.append(str(exc))
+
+    # In a thread, so that one that does wait fails here and does not hang the suite.
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    writer.join(timeout=10)
+    assert raised, "it waited for the pipe"
+    assert str(path.parent / piped) in raised[0]
 
 
 # ── retention and redaction ───────────────────────────────────────────────────

@@ -631,7 +631,11 @@ def store_lock(root: Path):
     root.mkdir(parents=True, exist_ok=True)
     # 0o600, not 0o644: the lock holds no data, but nothing outside the owner
     # needs to open it, and CodeQL's py/overly-permissive-file flags the wider mode.
-    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | _O_NOFOLLOW, 0o600)
+    # O_NONBLOCK: a pipe there would otherwise be waited on, past any deadline.
+    try:
+        fd = os.open(lock, os.O_WRONLY | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK, 0o600)
+    except OSError as exc:
+        raise FindingError(f"{lock}: cannot open the store lock ({exc.strerror})") from None
     with os.fdopen(fd, "w") as f:
         _acquire_with_deadline(f, lock)
         try:
@@ -641,6 +645,7 @@ def store_lock(root: Path):
 
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)  # absent on Windows, where links are rare
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 # Seconds a writer waits for the store lock before giving up, and the poll step.
 _LOCK_TIMEOUT = 30.0

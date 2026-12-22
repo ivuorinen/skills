@@ -1985,6 +1985,7 @@ def test_task_create_get_update_list_round_trip():
     assert updated["metadata"] == {"closed": "clean"}
 
     listed = _structured(_call(mod, "np_task_list", {}))
+    assert listed.pop("list_id") == created["list_id"]
     # audit-cf5f40bd: metadata is in the row, so one readback shows how every
     # task closed instead of one np_task_get per task.
     assert listed == {
@@ -2062,6 +2063,25 @@ def test_a_failed_discovery_never_switches_the_task_list(tmp_path, monkeypatch, 
     assert listed["persistent"] is (outage == "later")
 
 
+def test_a_list_that_has_issued_no_id_is_chosen_again(tmp_path, monkeypatch):
+    """The choice was kept from the first call on. A project directory missing at that
+    moment left the run without a root for good: every task with anchors was refused,
+    after the directory was back too."""
+    project = tmp_path / "pkg"
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
+    monkeypatch.chdir(tmp_path)
+    mod = _load()
+    assert _structured(_call(mod, "np_task_list", {}))["persistent"] is False
+    anchored = {"subject": "s", "anchors": ["app.py"]}
+    assert _call(mod, "np_task_create", anchored)["isError"] is True
+
+    tasks_file = _git_repo(project)
+    _structured(_call(mod, "np_task_create", anchored))
+    assert tasks_file.is_file()
+    project.rename(tmp_path / "moved")
+    assert _structured(_call(mod, "np_task_list", {}))["persistent"] is True
+
+
 def test_anchors_stay_with_the_root_the_list_was_chosen_for(tmp_path, monkeypatch):
     """The list was chosen once and the root on every call. With the nested project
     gone, its tasks were checked against the enclosing repository's files."""
@@ -2100,6 +2120,45 @@ def test_a_project_the_server_cannot_use_never_opens_the_list_around_the_cwd(
     assert [t["subject"] for t in listed["tasks"]] == ["the named project's"]
     assert listed["persistent"] is False
     assert tasks_file.read_bytes() == before
+
+
+def test_every_task_answer_names_the_list_its_ids_are_from(tmp_path):
+    """Two processes on one file answer with the same `list_id`, a restarted one too."""
+    _git_repo(tmp_path)
+    mod = _load()
+    tid = _structured(_call(mod, "np_task_create", {"subject": "s"}))["task"]["id"]
+    calls = [
+        ("np_task_create", {"subject": "s"}),
+        ("np_task_get", {"task_id": tid}),
+        ("np_task_update", {"task_id": tid, "status": "completed"}),
+        ("np_task_list", {}),
+        ("np_todo_write", _todos("step")),
+        ("np_task_update", {"task_id": tid, "status": "deleted"}),
+    ]
+    named = {_structured(_call(mod, tool, args))["list_id"] for tool, args in calls}
+    named.add(_structured(_call(_load(), "np_task_list", {}))["list_id"])
+    assert len(named) == 1
+
+
+@pytest.mark.parametrize("change", ["memory-restarted", "memory-to-file", "file-deleted"])
+def test_an_id_two_lists_have_issued_comes_with_another_list_id(tmp_path, monkeypatch, change):
+    """Each list counts from 1. After a restart the same id named another task, and a
+    readback of the ids alone took that task's status for the run's own step."""
+    tasks_file = _git_repo(tmp_path)
+    # One module for every server a test loads, so what it finds is set per create.
+    store = _load().task_store
+    found = store.locate(tmp_path)
+
+    def first_task(where: Path | None) -> dict:
+        monkeypatch.setattr(store, "locate", lambda root: where)
+        return _structured(_call(_load(), "np_task_create", {"subject": "s"}))
+
+    ours = first_task(found if change == "file-deleted" else None)
+    if change == "file-deleted":
+        tasks_file.unlink()
+    theirs = first_task(None if change == "memory-restarted" else found)
+    assert ours["task"]["id"] == theirs["task"]["id"] == "1"
+    assert ours["list_id"] != theirs["list_id"]
 
 
 def test_both_registered_servers_share_one_task_list(tmp_path):
@@ -2283,7 +2342,9 @@ def test_the_task_tools_work_without_a_project_root(tmp_path_factory, monkeypatc
     mod = _load()
     tid = _create(mod, "step 1")
     _structured(_call(mod, "np_task_update", {"task_id": tid, "owner": "run"}))
-    assert _structured(_call(mod, "np_task_list", {})) == {
+    listed = _structured(_call(mod, "np_task_list", {}))
+    del listed["list_id"]
+    assert listed == {
         "tasks": [
             {
                 "id": tid,
@@ -2489,7 +2550,7 @@ def test_task_update_links_both_directions_and_delete_strips_them():
     assert again["task"]["blocks"] == [b]
 
     deleted = _structured(_call(mod, "np_task_update", {"task_id": a, "status": "deleted"}))
-    assert deleted == {"task": {"id": a, "subject": "a", "status": "deleted"}}
+    assert deleted["task"] == {"id": a, "subject": "a", "status": "deleted"}
     assert _structured(_call(mod, "np_task_get", {"task_id": b}))["task"]["blocked_by"] == []
     gone = _call(mod, "np_task_get", {"task_id": a})
     assert gone["isError"] is True
@@ -2601,7 +2662,7 @@ def test_todo_write_validates_each_item():
         in (short["content"][0]["text"])
     )
     # Neither call touched the list.
-    assert _structured(_call(mod, "np_task_list", {})) == {"tasks": [], "persistent": False}
+    assert _structured(_call(mod, "np_task_list", {}))["tasks"] == []
 
 
 def test_todo_write_refuses_an_empty_list_and_keeps_every_task():
@@ -2629,7 +2690,7 @@ def test_task_tools_refuse_a_blank_subject(tool, args):
     result = _call(mod, tool, args)
     assert result["isError"] is True
     assert "must not be blank" in result["content"][0]["text"]
-    assert _structured(_call(mod, "np_task_list", {})) == {"tasks": [], "persistent": False}
+    assert _structured(_call(mod, "np_task_list", {}))["tasks"] == []
 
 
 def test_task_tools_publish_output_schemas_and_honest_annotations():

@@ -49,8 +49,10 @@ Severity reflects actual risk, never preference.
   `TodoWrite` must resend every entry on each call. Before
   reporting, read the list back (`np_task_list`, else the tracker's own list),
   confirm no entry **this run created** is `pending` or `in_progress`, and cite
-  that count in the run summary. Record the ids returned when seeding and read
-  back exactly those: the nitpicker list belongs to the project's git dir, not
+  that count in the run summary. Record the ids returned when seeding, with
+  their `list_id`, and read back exactly those: in an answer with another
+  `list_id` they name other tasks, so count this run's steps as open and seed
+  them again. The nitpicker list belongs to the project's git dir, not
   to the run, so a concurrent run's entries and an earlier session's open tasks
   sit beside yours — an unscoped readback either blocks on work that is not
   this run's or passes on it.
