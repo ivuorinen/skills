@@ -41,8 +41,8 @@ from _hooklib import load_event, report_skip, stop_feedback
 
 # Tool names carry the server qualifier: `mcp__nitpicker__np_…` for the
 # project-scope server, `mcp__plugin_<plugin>_nitpicker__np_…` for the plugin
-# one. The two hold separate task lists whose ids collide, so state is keyed
-# by server as well as id.
+# one. Outside git the two hold separate task lists whose ids collide, so state
+# is keyed by server as well as id.
 _TOOL = re.compile(r"^mcp__(?P<server>[A-Za-z0-9_-]*nitpicker)__(?P<tool>np_[a-z_]+)$")
 # `wiped`: an np_todo_write cleared the step, or an np_task_update deleted it,
 # before it closed. Not a server
@@ -159,8 +159,21 @@ class _Session:
         wiped, as a replacement's clear does. Popping it read the missing status
         as not open, so one call skipped the step and erased the evidence that
         it was skipped (agent-loopholes-ddcb0d52).
+
+        A task no run holds joins the latest run, by the rule `task_create`
+        follows. The list outlives a session, so a resumed command works entries
+        an earlier session seeded and creates none of its own, and it was reported
+        as never seeded. Ceiling: updating a leftover task that is not one of the
+        command's steps counts as seeding one.
         """
         key = self._key(server, args.get("task_id", ""))
+        run = self._latest(server)
+        if (
+            run is not None
+            and not self._closed(run)
+            and not any(key in r["tasks"] for r in self.runs)
+        ):
+            run["tasks"].append(key)
         new = args.get("status")
         if new == "deleted":
             if self.status.get(key) in _OPEN:
@@ -194,13 +207,16 @@ class _Session:
             elif self.status[key] != _WIPED:
                 del self.status[key]
 
-    def todo_write(self, server: str, _args: dict, result: Any) -> None:
-        """A replacement clears the server's list and answers with fresh ids.
+    def todo_write(self, server: str, args: dict, result: Any) -> None:
+        """A replacement clears the todo entries and answers with the whole list.
 
-        Those ids are the latest run's steps now, not an unknown list to reconcile
-        against the old one: read as a list readback, the cleared ids vanish, the
-        run reads as closed, and the pending replacements belong to nothing. A run
-        that had already closed takes none of them, as with `task_create`.
+        The entries it just wrote are the last rows, one per todo sent, and the
+        rows before them were kept: np_task_create's tasks, of this run or of any
+        other. Read as fresh, a kept row left its run marked wiped with nothing
+        wrong, and joined the latest run without being one of its steps.
+
+        The new ids are the latest run's steps, beside those of its own that were
+        kept. A run that had already closed takes none, as with `task_create`.
 
         The clear reaches every run on the server, not only the one taking the new
         ids. Deleting an earlier run's open steps outright read them as closed, so
@@ -208,25 +224,28 @@ class _Session:
         the check with its own steps never closed (audit-8bb7d98f). Those steps are
         marked wiped instead, and stay open.
         """
-        tasks = _field(result, "tasks")
-        if not isinstance(tasks, list):
+        tasks, todos = _field(result, "tasks"), args.get("todos")
+        if not isinstance(tasks, list) or not isinstance(todos, list):
             return
+        rows = [t for t in tasks if isinstance(t, dict) and "id" in t]
+        split = max(len(rows) - len(todos), 0)
+        kept = {self._key(server, t["id"]): str(t.get("status", "")) for t in rows[:split]}
         run = self._latest(server)
         if run is not None and self._closed(run):
             run = None  # judged before the clear below, which would close any run
         others = {
             t for r in self.runs if r is not run and r["server"] == server for t in r["tasks"]
         }
-        for key in [k for k in self.status if k[0] == server]:
+        for key in [k for k in self.status if k[0] == server and k not in kept]:
             if key in others and self.status[key] in _OPEN:
                 self.status[key] = _WIPED
             else:
                 del self.status[key]
-        keys = []
-        for t in tasks:
-            if isinstance(t, dict) and "id" in t:
-                keys.append(self._fresh_key(server, t["id"]))
-                self.status[keys[-1]] = str(t.get("status", ""))
+        self.status |= kept
+        keys = [k for k in run["tasks"] if k in kept] if run is not None else []
+        for t in rows[split:]:
+            keys.append(self._fresh_key(server, t["id"]))
+            self.status[keys[-1]] = str(t.get("status", ""))
         if run is not None:
             run["tasks"] = keys
 

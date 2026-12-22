@@ -5744,12 +5744,65 @@ def test_closure_todo_write_skips_entries_that_are_not_tasks(tmp_path, monkeypat
     t = _Transcript().read("cr")
     t.call(
         f"{_NP}np_todo_write",
-        {"todos": []},
+        {"todos": [{"content": "s", "active_form": "s", "status": "pending"}]},
         {"tasks": ["x", {"status": "pending"}, {"id": "2", "status": "pending"}]},
     )
     code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
     assert code == "remind"
     assert "cr: 1 of 1 steps still open (task ids 2)" in text
+
+
+def _todos_beside(t, kept, new):
+    """np_todo_write whose answer also lists the tasks it kept, before its own."""
+    todos = [{"content": "s", "active_form": "s", "status": s} for s in new.values()]
+    tasks = [{"id": i, "status": s} for i, s in (kept | new).items()]
+    return t.call(f"{_NP}np_todo_write", {"todos": todos}, {"tasks": tasks})
+
+
+def test_closure_todo_write_keeps_the_runs_own_created_steps(tmp_path, monkeypatch, capsys):
+    """np_todo_write replaces only the entries it made, so a step seeded with
+    np_task_create is still the run's, and still open."""
+    t = _todos_beside(_Transcript().read("cr").create("1"), {"1": "pending"}, {"2": "completed"})
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "cr: 1 of 2 steps still open (task ids 1)" in text
+
+
+def test_closure_a_kept_task_stays_with_the_run_that_seeded_it(tmp_path, monkeypatch, capsys):
+    """A kept row was read as freshly issued: the audit's step was marked wiped, so
+    closing it later closed nothing, and the deep run was given it as a step."""
+    t = _todos_beside(_audit_then_deep_run(), {"1": "pending", "3": "pending"}, {"4": "completed"})
+    t.update("3", "completed")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "audit: 1 of 2 steps still open (task ids 1)" in text
+    assert "security" not in text
+    t.update("1", "completed")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_kept_task_of_no_run_joins_none(tmp_path, monkeypatch, capsys):
+    """An earlier session's open task is in the answer and is not this run's step."""
+    t = _todos_beside(_Transcript().read("cr"), {"5": "pending"}, {"6": "completed"})
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_resumed_task_is_the_runs_step(tmp_path, monkeypatch, capsys):
+    """A resumed command works the entries an earlier session seeded and creates
+    none, which read as a command loaded and never seeded."""
+    t = _Transcript().read("execute-plan").listing({"5": "pending", "6": "pending"})
+    t.update("5", "in_progress")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "execute-plan: 1 of 1 steps still open (task ids 5)" in text
+    t.update("5", "completed")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_task_updated_after_a_run_closed_joins_none(tmp_path, monkeypatch, capsys):
+    """The rule np_task_create follows: what comes after a closed run is not its step."""
+    t = _Transcript().read("cr").create("1").update("1", "completed").update("9", "in_progress")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
 
 
 def _audit_then_deep_run():
