@@ -144,7 +144,9 @@ def _check_range(case_id: str, case_dir: Path, label: str, file: str, lines: lis
     target = case_dir / file
     if not target.is_file():
         raise BenchError(f"{case_id}: {label} file {file} does not exist")
-    total = len(target.read_text(encoding="utf-8").splitlines())
+    # The retriever's own numbering: `splitlines()` also breaks on a form feed or
+    # U+2028, so a range past the last line passed and then matched nothing.
+    total = len(context_pack._lines(target.read_text(encoding="utf-8")))
     start, end = lines
     if not 1 <= start <= end <= total:
         raise BenchError(f"{case_id}: {label} lines {start}-{end} outside {file} (1-{total})")
@@ -341,7 +343,7 @@ def _check_goal_is_honest(meta: dict, target: Path, start: int, end: int) -> Non
     through any term. Rewriting such a goal until it hits lexically is the
     doctoring this guard exists to refuse.
     """
-    lines = target.read_text(encoding="utf-8").splitlines()
+    lines = context_pack._lines(target.read_text(encoding="utf-8"))
     body = target.read_text(encoding="utf-8").lower()
     outside = "\n".join(lines[: start - 1] + lines[end:]).lower()
     terms = {t for t in meta["goal"].lower().split() if len(t) > 2}

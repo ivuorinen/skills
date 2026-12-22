@@ -504,6 +504,35 @@ def test_a_decoy_that_cannot_score_honestly_is_refused(tmp_path, monkeypatch, de
         _mod.load_cases()
 
 
+# What `str.splitlines()` breaks on and an editor, git and context_pack do not.
+_NOT_NEWLINES = pytest.mark.parametrize("char", ["\f", "\v", "\x85", "\u2028"], ids=ascii)
+
+
+@_NOT_NEWLINES
+def test_a_range_past_the_last_numbered_line_is_refused(tmp_path, monkeypatch, char):
+    """The retriever numbers lines on LF alone, so the range check must too.
+
+    Counted with `splitlines()`, one form feed made a two-line file three lines
+    long, and a decoy on the line that is not there passed and matched nothing.
+    """
+    source = f"alpha = 1{char}# page\nbeta = 2\n"
+    corpus = _one_case(tmp_path, monkeypatch, source, "alpha beta", [1, 1])
+    _with_decoys(corpus, [{"file": "a.py", "lines": [3, 3]}])
+    with pytest.raises(_mod.BenchError, match=r"lines 3-3 outside a\.py \(1-2\)"):
+        _mod.load_cases()
+
+
+@_NOT_NEWLINES
+def test_a_cribbed_goal_is_refused_after_a_character_that_is_no_newline(
+    tmp_path, monkeypatch, char
+):
+    """A shifted range put the answer outside itself, so the cribbed goal passed."""
+    source = f"alpha{char}beta\nuniqueword\ngamma\n"
+    _one_case(tmp_path, monkeypatch, source, "uniqueword", [2, 2])
+    with pytest.raises(_mod.BenchError, match="written from the answer"):
+        _mod.load_cases()
+
+
 def test_a_goal_cribbed_from_the_answer_is_refused(tmp_path, monkeypatch):
     """A goal whose only matching terms sit inside the answer scores a perfect
     rank while measuring nothing at all."""

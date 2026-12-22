@@ -223,7 +223,9 @@ def parse_usage(stdout: str, usage_format: str) -> dict:
         return usage
     events: list[dict] = []
     errors = 0
-    for line in stdout.splitlines():
+    # LF only: JSON leaves U+2028 and U+0085 raw inside a string, and
+    # `splitlines()` cut the event there, losing the whole result's counts.
+    for line in stdout.split("\n"):
         if not line.strip():
             continue
         try:

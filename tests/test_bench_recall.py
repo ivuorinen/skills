@@ -468,6 +468,19 @@ def test_a_non_json_line_is_counted_not_hidden():
     assert usage["tool_calls"] == 0
 
 
+@pytest.mark.parametrize("char", ["\x85", "\u2028", "\u2029"], ids=ascii)
+def test_a_line_separator_inside_the_result_text_does_not_split_the_event(char):
+    """JSON leaves these characters raw in a string, and only LF ends an event.
+
+    Split on them, one `result` event became two unparseable halves, and a run
+    that had been paid for recorded no cost.
+    """
+    event = _result(**_FULL) | {"result": f"first{char}second"}
+    stdout = json.dumps(event, ensure_ascii=False) + "\n"
+    usage = _mod.parse_usage(stdout, "claude-stream-json")
+    assert (usage["input_tokens"], usage["usage_parse_errors"]) == (100, 0)
+
+
 def test_usage_format_none_reads_nothing():
     usage = _mod.parse_usage(_stream(_result(**_FULL)), "none")
     assert all(usage[f] is None for f in _mod.USAGE_FIELDS)
