@@ -535,17 +535,17 @@ def test_stream_json_usage_without_a_stream_json_template_is_a_usage_error(monke
 
 # A credential in no vendor's format: redaction matches known shapes, so it let
 # this one through everywhere the command text was printed or stored.
-_PLAIN_SECRET = "hunter2-internal"
+_UNLISTED_CREDENTIAL = "hunter2-internal"
 
 
 def test_the_stream_json_diagnostic_does_not_print_the_template(monkeypatch, capsys):
     """A scheduled job keeps stderr, so a credential in the template would
     outlive the run in its log."""
     monkeypatch.setattr(_mod, "load_all_cases", lambda case="": pytest.fail("ran"))
-    cmd = f"agent -p x --token {_PLAIN_SECRET}"
+    cmd = f"agent -p x --token {_UNLISTED_CREDENTIAL}"
     assert _mod.main(["--run", "--usage-format", "claude-stream-json", "--agent-cmd", cmd]) == 2
     err = capsys.readouterr().err
-    assert "stream-json" in err and _PLAIN_SECRET not in err
+    assert "stream-json" in err and _UNLISTED_CREDENTIAL not in err
 
 
 def test_run_case_reports_a_failed_agent_command(tmp_path):
@@ -674,8 +674,8 @@ def test_a_command_that_is_not_found_is_not_quoted(tmp_path):
     case = CASE | {"dir": tmp_path / "src"}
     (tmp_path / "src").mkdir()
     with pytest.raises(_mod.RecallError, match="No such file or directory") as raised:
-        _mod.run_case(case, f"KEY={_PLAIN_SECRET} agent", tmp_path / "work")
-    assert _PLAIN_SECRET not in str(raised.value)
+        _mod.run_case(case, f"KEY={_UNLISTED_CREDENTIAL} agent", tmp_path / "work")
+    assert _UNLISTED_CREDENTIAL not in str(raised.value)
 
 
 def test_a_timed_out_agent_does_not_print_its_command(tmp_path, monkeypatch):
@@ -689,8 +689,8 @@ def test_a_timed_out_agent_does_not_print_its_command(tmp_path, monkeypatch):
 
     monkeypatch.setattr(_mod.subprocess, "run", slow)
     with pytest.raises(_mod.RecallError, match="timed out after 5s") as raised:
-        _mod.run_case(case, f"agent --token {_PLAIN_SECRET}", tmp_path / "work", timeout=5)
-    assert _PLAIN_SECRET not in str(raised.value)
+        _mod.run_case(case, f"agent --token {_UNLISTED_CREDENTIAL}", tmp_path / "work", timeout=5)
+    assert _UNLISTED_CREDENTIAL not in str(raised.value)
 
 
 # ── aggregation and CLI ──────────────────────────────────────────────────────
@@ -1298,7 +1298,8 @@ def test_the_written_record_holds_counts_and_no_transcript(tmp_path, monkeypatch
     monkeypatch.setattr(_mod, "load_all_cases", lambda case_id="": [case])
     out = tmp_path / "record.json"
     template = (
-        f"agent --plugin-dir {{skill_dir}} --token {_PLAIN_SECRET} --output-format stream-json"
+        f"agent --plugin-dir {{skill_dir}} --token {_UNLISTED_CREDENTIAL} "
+        "--output-format stream-json"
     )
     code = _mod.main(
         [
@@ -1318,7 +1319,7 @@ def test_the_written_record_holds_counts_and_no_transcript(tmp_path, monkeypatch
     assert tuple(record) == _mod.RECORD_KEYS
     text = out.read_text(encoding="utf-8")
     assert "sess-1234" not in text and "final prose" not in text
-    assert _PLAIN_SECRET not in text
+    assert _UNLISTED_CREDENTIAL not in text
     assert record["agent_cmd_digest"] == hashlib.sha256(template.encode()).hexdigest()
     assert record["rows"][0]["input_tokens"] == 100
     assert record["repeat"] == 1 and record["timeout"] == _mod.DEFAULT_TIMEOUT
