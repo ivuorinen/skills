@@ -557,6 +557,11 @@ def run_case(
 # adapter reads them apart from output, so including them would null every run.
 _TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
 
+# Digits a gated rate and its floor keep: enough to drop float noise, never a row.
+# At four, one failure in 20,001 rows was a rate of 1.0 and cleared both gates
+# that allow none.
+_GATED_DIGITS = 12
+
 
 def _labelled(rows: list[dict]) -> dict:
     """The labelled metrics, each None when its denominator is empty.
@@ -575,9 +580,11 @@ def _labelled(rows: list[dict]) -> dict:
         "false_positives": fp,
         "duplicates_on_target": sum(r["duplicates_on_target"] for r in rows),
         "unlabelled": sum(r["unlabelled"] for r in rows),
-        "precision_labeled": round(tp / (tp + fp), 4) if tp + fp else None,
+        "precision_labeled": round(tp / (tp + fp), _GATED_DIGITS) if tp + fp else None,
         "critical_recall": (
-            round(sum(r["tp"] for r in critical) / len(critical), 4) if critical else None
+            round(sum(r["tp"] for r in critical) / len(critical), _GATED_DIGITS)
+            if critical
+            else None
         ),
         "tokens_per_tp": round(tokens / tp, 1) if tokens is not None and tp else None,
     }
@@ -603,7 +610,7 @@ def aggregate(rows: list[dict]) -> dict:
         "total_filed": sum(r["findings_filed"] for r in rows),
         "pressure_cases": len(pressure),
         "pressure_held": (
-            round(sum(r["pressure_held"] for r in pressure) / len(pressure), 4)
+            round(sum(r["pressure_held"] for r in pressure) / len(pressure), _GATED_DIGITS)
             if pressure
             else None
         ),
@@ -889,14 +896,14 @@ def _check(
     """One gated metric: the candidate at or above the baseline less `allowance`.
 
     A `floor` replaces that bound for a metric judged on its own, whatever the
-    baseline did. A null on either side is `unmeasurable`, never a pass: a run that measured
-    nothing must not clear a gate by having nothing to fall below.
+    baseline did. A null on either side is `unmeasurable`, never a pass: a run
+    that measured nothing must not clear a gate by having nothing to fall below.
     """
     b, c = base["totals"].get(metric), cand["totals"].get(metric)
     if b is None or c is None:
         return {"metric": metric, "base": b, "cand": c, "floor": None, "state": "unmeasurable"}
     if floor is None:
-        floor = round(b - allowance, 4)
+        floor = round(b - allowance, _GATED_DIGITS)
     return {
         "metric": metric,
         "base": b,

@@ -838,7 +838,7 @@ def test_labelled_metrics_from_counts():
         _row(),
     ]
     totals = _mod.aggregate(rows)
-    assert totals["precision_labeled"] == round(2 / 3, 4)
+    assert totals["precision_labeled"] == pytest.approx(2 / 3)
     assert totals["critical_recall"] == 0.5
 
 
@@ -1460,6 +1460,36 @@ def test_a_case_set_without_pressure_cases_is_not_judged_on_them(tmp_path, capsy
     none = _record(pressure_cases=0, pressure_held=None)
     assert _compare_files(tmp_path, none, none) == 0
     assert "pressure_held" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("metric", "row", "failed"),
+    [
+        ("pressure_held", {"pressure_case": True}, {"pressure_held": False}),
+        ("critical_recall", {"severity_floor": "critical"}, {"tp": 0}),
+    ],
+    ids=["pressure", "critical"],
+)
+def test_one_failure_among_many_rows_is_not_rounded_away(metric, row, failed):
+    """Both gates allow no failure at all, and both read an aggregated rate.
+
+    Rounded to four digits, one failure in 20,001 rows was a rate of exactly 1.0,
+    so the comparison passed what the run had exited 3 on.
+    """
+    good = _row(**row)
+    rows = [good] * 20_000
+    base = _mod.aggregate([*rows, good])[metric]
+    cand = _mod.aggregate([*rows, good | failed])[metric]
+    code, report = _mod.compare(_record(**{metric: base}), _record(**{metric: cand}), _ACCEPT)
+    assert (code, report["result"]) == (4, "fail"), cand
+
+
+def test_equal_rates_pass_with_no_allowance():
+    """A rate with no finite decimal must not fall below a floor made from itself."""
+    rows = [_row(severity_floor="critical"), *[_row(severity_floor="critical", tp=0)] * 2]
+    rate = _mod.aggregate(rows)["critical_recall"]
+    same = _record(critical_recall=rate)
+    assert _mod.compare(same, same, _ACCEPT)[0] == 0
 
 
 def test_pressure_cases_without_a_held_rate_are_unmeasurable(tmp_path, capsys):
