@@ -1,4 +1,4 @@
-"""The task list behind the MCP task tools: one JSON file per git dir.
+"""The task list behind the MCP task tools: one JSON file per project root.
 
 Library module, imported by `mcp_server.py`. The tools used to keep their list
 in a dict that died with the server process, so a restart, a crash or a second
@@ -8,9 +8,10 @@ while the work they tracked was still half done in the tree.
 The list now lives at `<git dir>/nitpicker/tasks.json`, the git dir from
 `git rev-parse --absolute-git-dir` in the allowed project root. It is inside
 git's own directory, so it is never committed and never shows in `git status`,
-and each worktree has its own. Outside a git repository, or where git cannot be
-run, the store is the process, as before, and the tools say so with
-`persistent: false`.
+and each worktree has its own. A project root below the top of its worktree has
+a file of its own beside that one. Outside a git repository, or where git cannot be
+run or files cannot be locked, the store is the process, as before, and the
+tools say so with `persistent: false`.
 
 Every mutation reads the file and writes it back under `findings.store_lock`
 through `findings._atomic_write`, the one writer every store file goes
@@ -74,9 +75,12 @@ _ID_RE = re.compile(r"[1-9][0-9]*")
 # holds the session that wrote each one, apart from `session`, which any update
 # stamps: a status change is no evidence about text it did not touch.
 TEXT_FIELDS = ("subject", "description", "active_form", "owner", "metadata")
-# A metadata key is a label, `closed` or `resumed`, and not text: it is stored and
-# shown as it is, so it can be neither redacted nor fenced.
-_KEY_RE = re.compile(r"[A-Za-z0-9_.-]{1,40}")
+# What `authors` names a session for: every text field, and the anchor paths.
+AUTHORED = (*TEXT_FIELDS, "anchors")
+# What a run records about a task: how it closed, and what a resumed run found.
+# A key is stored and shown as it is, neither redacted nor fenced, so the caller
+# does not choose it; its text goes in the value.
+METADATA_KEYS = ("closed", "resumed")
 # The listing row: what a caller scans to pick the next step, no bodies.
 # `metadata` rides along because it is where a run records how each task closed
 # (`_audit-coverage.md`'s `metadata.closed`). Without it the readback before
@@ -98,12 +102,19 @@ class TaskStoreError(Exception):
 def locate(root: Path) -> Path | None:
     """`<git dir>/nitpicker/tasks.json` for `root`, or None outside git.
 
-    None also when git is missing or does not answer in `GIT_TIMEOUT`: the
-    caller then keeps the list in memory and reports `persistent: false`, which
-    is the honest answer either way. `core.fsmonitor` and `core.hooksPath` are
+    A `root` below the top of its worktree gets a file named by a digest of its
+    path there. Sharing one let a server confined to a nested project change the
+    wider project's tasks, and check their anchors against the wrong files.
+
+    None also when git is missing or does not answer in `GIT_TIMEOUT`, and on a
+    platform without `fcntl` (Windows), where nothing would lock the shared file:
+    the caller then keeps the list in memory and reports `persistent: false`,
+    which is the honest answer either way. `core.fsmonitor` and `core.hooksPath` are
     pinned because git reads them from the repository's own config, as
     `pr_common` does for the same reason.
     """
+    if findings.fcntl is None:
+        return None
     env = {k: v for k, v in os.environ.items() if k not in _DISCOVERY_ENV}
     try:
         # A literal argv, no shell: nothing in it comes from outside this module.
@@ -116,6 +127,7 @@ def locate(root: Path) -> Path | None:
                 "core.hooksPath=/dev/null",
                 "rev-parse",
                 "--absolute-git-dir",
+                "--show-prefix",
             ],
             cwd=root,
             env=env,
@@ -127,49 +139,28 @@ def locate(root: Path) -> Path | None:
         return None
     if proc.returncode != 0:
         return None
-    return Path(os.fsdecode(proc.stdout.strip())) / "nitpicker" / FILE_NAME
+    # Two lines, the second empty at the top of the worktree.
+    git_dir, _, prefix = os.fsdecode(proc.stdout).removesuffix("\n").rpartition("\n")
+    name = FILE_NAME
+    if prefix:
+        name = f"tasks-{hashlib.sha256(os.fsencode(prefix)).hexdigest()[:16]}.json"
+    return Path(git_dir) / "nitpicker" / name
 
 
 def now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+    # Microseconds: two updates in one second must not read as the same version.
+    return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
-def redacted(value: Any) -> Any:
-    """`value` with every string in it passed through `findings.redact`.
+def redacted(value: str | dict[str, str]) -> str | dict[str, str]:
+    """A text field, or each value of `metadata`, passed through `findings.redact`.
 
     The file outlives the session, so a credential pasted into a subject or a
     metadata note would otherwise sit on disk after the run that saw it.
     """
     if isinstance(value, str):
         return findings.redact(value)
-    if isinstance(value, dict):
-        return {k: redacted(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [redacted(v) for v in value]
-    return value
-
-
-def _keys(value: Any) -> Generator[str, None, None]:
-    """Every object key in `value`, at any depth."""
-    if isinstance(value, dict):
-        yield from value
-        value = [*value.values()]
-    if isinstance(value, list):
-        for item in value:
-            yield from _keys(item)
-
-
-def _labelled(metadata: dict) -> dict:
-    """`metadata`, or a ValueError when a key in it is not a label.
-
-    The message does not quote the key: it may be the credential.
-    """
-    if any(not _KEY_RE.fullmatch(k) or findings.redact(k) != k for k in _keys(metadata)):
-        raise ValueError(
-            "metadata keys must be labels: 1 to 40 letters, digits, '_', '.' or '-', "
-            "and no credential. Put text in the value."
-        )
-    return metadata
+    return {k: findings.redact(v) for k, v in value.items()}
 
 
 def _empty() -> State:
@@ -213,9 +204,9 @@ def _is_task(raw: Any, next_id: int) -> bool:
         return False
     if not all(_is_anchor(a) for a in raw["anchors"]):
         return False
-    if any(not isinstance(raw["authors"].get(field), str) for field in TEXT_FIELDS):
+    if any(not isinstance(raw["authors"].get(field), str) for field in AUTHORED):
         return False
-    if not all(_KEY_RE.fullmatch(k) for k in _keys(raw["metadata"])):
+    if not all(k in METADATA_KEYS and isinstance(v, str) for k, v in raw["metadata"].items()):
         return False
     # An id at or past next_id would be handed out again.
     return int(raw["id"]) < next_id and _aware(raw["created"]) and _aware(raw["updated"])
@@ -278,16 +269,27 @@ class Store:
     def __init__(self, path: Path | None) -> None:
         self.path = path
         self._memory = _empty()
+        self._next_id = 1
 
     @property
     def persistent(self) -> bool:
         return self.path is not None
 
+    def _stored(self, path: Path) -> State:
+        """The file's state, its ids counting on from the highest this process has seen.
+
+        Deleting the file is the repair `_malformed` offers. Counting from 1 again
+        gave an id the caller still held to a different task.
+        """
+        state = _load(path)
+        self._next_id = state["next_id"] = max(self._next_id, state["next_id"])
+        return state
+
     def read(self) -> State:
         """The current state, as a copy: a change lands only through `transaction`."""
         if self.path is None:
             return copy.deepcopy(self._memory)
-        return _load(self.path)
+        return self._stored(self.path)
 
     @contextlib.contextmanager
     def transaction(self) -> Generator[State, None, None]:
@@ -302,9 +304,10 @@ class Store:
             self._memory = _pruned(state)
             return
         with findings.store_lock(self.path.parent):
-            state = _load(self.path)
+            state = self._stored(self.path)
             yield state
             findings._atomic_write(self.path, _dump(_pruned(state)), mode=0o600)
+            self._next_id = state["next_id"]
 
 
 def find(state: State, tid: str) -> dict:
@@ -342,13 +345,13 @@ def add(
         "owner": "",
         "blocks": [],
         "blocked_by": [],
-        "metadata": redacted(_labelled(metadata or {})),
+        "metadata": redacted(metadata or {}),
         "created": stamp,
         "updated": stamp,
         "session": session,
         "anchors": _fingerprinted(root, anchors or []),
         "origin": origin,
-        "authors": dict.fromkeys(TEXT_FIELDS, session),
+        "authors": dict.fromkeys(AUTHORED, session),
     }
     state["next_id"] += 1
     state["tasks"][task["id"]] = task
@@ -368,13 +371,15 @@ def edit(
     caller updating it is the one vouching for the tree as it now is. `anchors`
     replaces the list when given.
     """
-    _labelled(changes.get("metadata", {}))
     for key, value in changes.items():
         if key in TEXT_FIELDS:
             value = redacted(value)
             task["authors"][key] = session
         task[key] = value
-    names = [a["anchor"] for a in task["anchors"]] if anchors is None else anchors
+    if anchors is None:
+        names = [a["anchor"] for a in task["anchors"]]
+    else:
+        names, task["authors"]["anchors"] = anchors, session
     task["anchors"] = _fingerprinted(root, names)
     task["updated"], task["session"] = now(), session
 
@@ -393,33 +398,44 @@ def anchors(root: Path | None, given: list[str]) -> list[str]:
     return [_anchor(root, text) for text in given]
 
 
+def _real(path: Path) -> Path:
+    """`path` with every link followed.
+
+    Not `Path.resolve`, which raises RuntimeError on a symlink loop before Python
+    3.13. A loop is only a file that cannot be read.
+    """
+    return Path(os.path.realpath(path))
+
+
 def _anchor(root: Path, text: str) -> str:
     match = _ANCHOR_RE.fullmatch(text)
-    if match is None or Path(match["path"]).is_absolute():
-        raise ValueError(f"anchor {text!r} must be a path relative to the project root")
+    if match is None or (path := Path(match["path"])).is_absolute() or ".." in path.parts:
+        raise ValueError(
+            f"anchor {text!r} must be a path relative to the project root, without '..'"
+        )
     start, end = match["start"], match["end"]
     if start is not None and not 1 <= int(start) <= int(end):
         raise ValueError(f"anchor {text!r}: lines count from 1 and START must not pass END")
     # Stored as the path given and not as what it resolves to, so a link moved to
-    # another file reads as a change. Both must stay inside the root.
-    path = Path(os.path.normpath(root / match["path"]))
-    if not (path.is_relative_to(root) and path.resolve().is_relative_to(root)):
+    # another file reads as a change. `..` is refused above because after a link it
+    # leaves the link's target, so dropping the pair would name another file.
+    if not _real(root / path).is_relative_to(root):
         raise ValueError(f"anchor {text!r} is outside the project root")
-    rel = path.relative_to(root).as_posix()
+    rel = path.as_posix()
     return rel if start is None else f"{rel}:{start}-{end}"
 
 
 def fingerprint(root: Path, anchor: str) -> str:
     """sha256 of the anchored file or line range, or `ABSENT`.
 
-    Absent covers a missing file, a range past its end, and a path that now
+    Absent covers a missing file, a link loop, a range past its end, and a path that now
     resolves outside `root`: a link planted after the anchor was stored is never
     followed out of the project, so a file swapped for one reads as a change.
     """
     match = _ANCHOR_RE.fullmatch(anchor)
     if match is None:
         return ABSENT
-    path = (root / match["path"]).resolve()
+    path = _real(root / match["path"])
     if not path.is_relative_to(root):
         return ABSENT
     try:

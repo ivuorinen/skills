@@ -367,15 +367,21 @@ def _normalize(schema: dict, args: dict) -> dict:
     key rather than a null or an empty enum it would write through — an empty
     `status` landed on a task verbatim. A whole-number float for an `integer`
     becomes an `int`, so no handler meets `5.0` where it slices or builds a URL.
-    Ceiling: top-level properties only; no nested schema here declares an
-    integer or an optional enum.
+    A nested object is treated the same: a null inside `metadata` was stored, and
+    the file then failed its own check on the next read. Ceiling: an object in an
+    array is passed as it is; no item schema here has an optional property.
     """
     props, required = schema.get("properties", {}), schema.get("required", [])
     out = {}
     for key, value in args.items():
         spec = props[key]
-        if not _absent(spec, value, key in required):
-            out[key] = int(value) if spec["type"] == "integer" else value
+        if _absent(spec, value, key in required):
+            continue
+        if spec["type"] == "integer":
+            value = int(value)
+        elif "properties" in spec:
+            value = _normalize(spec, value)
+        out[key] = value
     return out
 
 
@@ -1350,7 +1356,14 @@ _TASK_STATUSES = task_store.STATUSES
 # Stamped on every task this process writes, so a later process can tell the
 # tasks it inherited from the ones it is working.
 _SESSION = secrets.token_hex(8)
+# The `updated` stamp of each task as this process last returned it.
+_SEEN: dict[str, str] = {}
 _ID_LIST = {"type": "array", "items": {"type": "string"}}
+_METADATA = {
+    "type": "object",
+    "properties": {key: {"type": "string"} for key in task_store.METADATA_KEYS},
+    "additionalProperties": False,
+}
 _TASK_OUT = {
     "type": "object",
     "properties": {
@@ -1362,17 +1375,10 @@ _TASK_OUT = {
         "owner": {"type": "string"},
         "blocks": _ID_LIST,
         "blocked_by": _ID_LIST,
-        "metadata": {"type": "object"},
+        "metadata": _METADATA,
         "created": {"type": "string"},
         "updated": {"type": "string"},
-        "session": {"type": "string"},
-        "anchors": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {"anchor": {"type": "string"}, "fingerprint": {"type": "string"}},
-            },
-        },
+        "anchors": _ID_LIST,
         # Present on a pending or in_progress task only; see `task_store.validation`.
         "validation": {"type": "string", "enum": ["current", "stale", "unverified"]},
         "origin": {"type": "string", "enum": list(task_store.ORIGINS)},
@@ -1433,28 +1439,29 @@ def _tasks() -> tuple[task_store.Store, Path | None]:
 
 def _carried(value: Any) -> Any:
     """`value` with every non-empty string in it fenced as task-store text."""
-    if isinstance(value, str):
-        return _envelope("task-store", value, _CARRIED_TRAILER) if value else value
     if isinstance(value, dict):
         return {k: _carried(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_carried(v) for v in value]
-    return value
+    return _envelope("task-store", value, _CARRIED_TRAILER) if value else value
 
 
 def _shown(task: dict, root: Path | None, keys: tuple[str, ...] | None = None) -> dict:
     """`task` as a result returns it: `keys` of it, or all of it.
 
-    A text field another process wrote is fenced, whoever updated the task since:
-    that session could have been steered into writing a directive into it, and
-    neither a restart nor a status change must turn the directive into an
-    instruction. An open task carries `validation`, so a resumed run knows which
-    steps to re-check first.
+    Text another process wrote, an anchor path included, is fenced, whoever
+    updated the task since: that session could have been steered into writing a
+    directive into it, and neither a restart nor a status change must turn the
+    directive into an instruction. An open task carries `validation`, so a resumed
+    run knows which steps to re-check first.
     """
-    shown = {k: task[k] for k in keys or task if k != "authors"}
-    for key in task_store.TEXT_FIELDS:
+    shown = {k: task[k] for k in keys or task if k not in ("authors", "session")}
+    if "anchors" in shown:
+        shown["anchors"] = [a["anchor"] for a in task["anchors"]]
+    for key in task_store.AUTHORED:
         if key in shown and task["authors"][key] != _SESSION:
             shown[key] = _carried(shown[key])
+    _SEEN[task["id"]] = task["updated"]
     if shown.get("status") in ("pending", "in_progress"):
         shown["validation"] = task_store.validation(task, root, _SESSION)
     return shown
@@ -1473,16 +1480,18 @@ def _rows(store: task_store.Store, state: task_store.State, root: Path | None) -
     "rule in _conventions. Returns the assigned id with the subject, as Claude Code's "
     "TaskCreate does. `active_form` is the present-continuous label to show while the "
     "task is in progress ('Applying the security lens'). `anchors` names the files the "
-    "step works on, as `path` or `path:START-END` relative to the project root; each is "
-    "fingerprinted, so a later read can say whether the tree moved under the task. "
-    "`metadata` keys are labels (letters, digits, `_`, `.`, `-`); text goes in the values.",
+    "step works on, as `path` or `path:START-END` relative to the project root, without "
+    "`..`; each is fingerprinted, so a later read can say whether the tree moved under the "
+    "task. "
+    "`metadata` records how a task closed (`closed`) and what a resumed run found "
+    "(`resumed`).",
     {
         "type": "object",
         "properties": {
             "subject": {"type": "string"},
             "description": {"type": "string"},
             "active_form": {"type": "string"},
-            "metadata": {"type": "object"},
+            "metadata": _METADATA,
             "anchors": _ANCHORS,
         },
         "required": ["subject"],
@@ -1570,8 +1579,9 @@ def _task_list(args: dict) -> dict:
     "or `metadata` (replaced whole), and link it with `add_blocks` / `add_blocked_by` "
     "(task ids; the reverse link is recorded on the other task). `anchors` replaces the "
     "anchor list; every update re-fingerprints the anchors, so the task reads `current` "
-    "afterwards. An unknown id or a self-link anywhere in the call, or `deleted` sent "
-    "with any other field, is an error and nothing is changed.",
+    "afterwards. An unknown id or a self-link anywhere in the call, `deleted` sent with "
+    "any other field, or a task another session changed since this server last returned "
+    "it, is an error and nothing is changed.",
     {
         "type": "object",
         "properties": {
@@ -1581,7 +1591,7 @@ def _task_list(args: dict) -> dict:
             "description": {"type": "string"},
             "active_form": {"type": "string"},
             "owner": {"type": "string"},
-            "metadata": {"type": "object"},
+            "metadata": _METADATA,
             "add_blocks": _ID_LIST,
             "add_blocked_by": _ID_LIST,
             "anchors": _ANCHORS,
@@ -1607,6 +1617,10 @@ def _task_update(args: dict) -> dict:
     A blank `subject` is refused as `_task_create` refuses it: renaming a
     seeded step to whitespace strips the identity the closure readback matches
     it by, which reopened audit-3db25f1e through update (audit-c82b6ccf).
+
+    A task whose last change came from another session is refused until this
+    process has returned that version. The id names whatever the row now says, so
+    a run could close work it had never seen.
     """
     tid = args["task_id"]
     store, root = _tasks()
@@ -1614,6 +1628,11 @@ def _task_update(args: dict) -> dict:
     # Every refusal raises inside the transaction, which then writes nothing.
     with store.transaction() as state:
         task = task_store.find(state, tid)
+        if task["session"] != _SESSION and _SEEN.get(tid) != task["updated"]:
+            raise ValueError(
+                f"task {tid!r} was last changed by another session; read it with "
+                "np_task_get, then update it"
+            )
         if tid in args.get("add_blocks", []) or tid in args.get("add_blocked_by", []):
             raise ValueError(f"task {tid!r} cannot block itself")
         if "subject" in args and not args["subject"].strip():
@@ -1670,7 +1689,7 @@ def _todo_write(args: dict) -> dict:
     session and both servers share it, so clearing everything erased the steps a
     run tracked with np_task_create — including the open tasks of an earlier
     session that the resume protocol exists to pick up. Ceiling: the todo
-    entries are one list per git dir, as TodoWrite's is one per session, so a
+    entries are one list per project, as TodoWrite's is one per session, so a
     second run calling np_todo_write replaces the first run's entries.
     """
     for i, todo in enumerate(args["todos"]):

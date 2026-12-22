@@ -252,16 +252,17 @@ Every tool name carries the `np_` prefix, recognizable without its server qualif
 | Repository context — read | `np_context_pack` |
 | Scanners and rules — read | `np_process_sarif`, `np_check_rules_anatomy`, `np_check_agent_instructions` |
 | Pull requests — read (network) | `np_pr_comments`, `np_pr_status` |
-| Task tracking — per git dir | `np_task_create`, `np_task_get`, `np_task_update`, `np_task_list`, `np_todo_write` |
+| Task tracking — per project root | `np_task_create`, `np_task_get`, `np_task_update`, `np_task_list`, `np_todo_write` |
 
 Arguments and edge cases arrive with `tools/list`; below is what it cannot carry.
 
 The task tools are the tracker `_conventions.md`'s task-list rule names first:
 Claude Code's `TaskCreate`/`TaskGet`/`TaskUpdate`/`TaskList`/`TodoWrite`, on
 every harness that runs this server — Claude Code provides its own only on some
-models, and other Agent Skills hosts provide none. The list is
-`<git dir>/nitpicker/tasks.json`: one per worktree, shared by both registered
-servers, kept across restarts. Outside git it is in-memory (`persistent: false`).
+models, and other Agent Skills hosts provide none. The list is a file in
+`<git dir>/nitpicker/`: one per project root and worktree, shared by both
+registered servers, kept across restarts. Outside git, and on Windows, it is
+in-memory (`persistent: false`).
 Ids are never reused. An open task is `stale` when its `anchors` changed since
 its last update. They answer with `structuredContent` against a published
 `outputSchema`, with the same JSON in the text block for clients that predate it.

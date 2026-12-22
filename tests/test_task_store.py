@@ -55,7 +55,7 @@ def _record(tid: str = "1", **over) -> dict:
         "session": "earlier",
         "anchors": [],
         "origin": "task",
-        "authors": dict.fromkeys(task_store.TEXT_FIELDS, "earlier"),
+        "authors": dict.fromkeys(task_store.AUTHORED, "earlier"),
     }
     return task | over
 
@@ -89,6 +89,20 @@ def test_each_worktree_gets_its_own_list(tmp_path):
     assert "worktrees" in in_worktree.parts
 
 
+def test_each_project_root_in_a_worktree_gets_its_own_list(tmp_path):
+    """A server whose root is a nested project resolves anchors against that root,
+    so the wider project's list is not its to read or change."""
+    repo = _repo(tmp_path / "repo")
+    (repo / "a" / "b").mkdir(parents=True)
+    (repo / "a-b").mkdir()
+    roots = [repo, repo / "a", repo / "a" / "b", repo / "a-b"]
+    paths = [task_store.locate(root) for root in roots]
+    assert None not in paths
+    assert len(set(paths)) == len(roots)
+    assert paths == [task_store.locate(root) for root in roots]
+    assert {path.parent for path in paths if path} == {task_store.locate(repo).parent}
+
+
 def test_outside_a_repository_there_is_no_file(tmp_path):
     assert task_store.locate(tmp_path) is None
     # An empty `.git` is a marker to `find_repo_root`, not a repository to git.
@@ -99,6 +113,14 @@ def test_outside_a_repository_there_is_no_file(tmp_path):
 def test_without_git_there_is_no_file(tmp_path, monkeypatch):
     repo = _repo(tmp_path / "repo")
     monkeypatch.setenv("PATH", str(tmp_path / "no-binaries-here"))
+    assert task_store.locate(repo) is None
+
+
+def test_without_a_file_lock_there_is_no_file(tmp_path, monkeypatch):
+    """Windows has no `fcntl`: `store_lock` locks nothing there, so two servers
+    sharing one file would lose each other's tasks."""
+    repo = _repo(tmp_path / "repo")
+    monkeypatch.setattr(task_store.findings, "fcntl", None)
     assert task_store.locate(repo) is None
 
 
@@ -132,6 +154,26 @@ def test_a_restart_returns_every_task_and_continues_the_ids(tmp_path):
         # resolve to a different task after a restart either.
         assert task_store.add(state, "s2", "three")["id"] == "3"
     assert json.loads(path.read_text(encoding="utf-8"))["schema"] == 1
+
+
+def test_a_deleted_file_does_not_hand_out_an_id_again(tmp_path):
+    """Deleting it is the repair the error offers. Counting from 1 again gave an id
+    the caller still held to a different task."""
+    path = _path(tmp_path)
+    store = task_store.Store(path)
+    with store.transaction() as state:
+        task_store.add(state, "s", "one")
+        task_store.add(state, "s", "two")
+    path.unlink()
+    assert store.read()["tasks"] == {}
+    with store.transaction() as state:
+        assert task_store.add(state, "s", "three")["id"] == "3"
+    # A process that has only read the list remembers its ids as well.
+    reader = task_store.Store(path)
+    reader.read()
+    path.unlink()
+    with reader.transaction() as state:
+        assert task_store.add(state, "s", "four")["id"] == "4"
 
 
 def test_two_stores_writing_in_turn_keep_both_writes(tmp_path):
@@ -217,11 +259,12 @@ def test_an_unknown_id_names_itself():
             {
                 "schema": 1,
                 "next_id": 2,
-                "tasks": [_record(authors=dict.fromkeys(task_store.TEXT_FIELDS, 1))],
+                "tasks": [_record(authors=dict.fromkeys(task_store.AUTHORED, 1))],
             }
         ).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(metadata={"a": "b"})]}).encode(),
         json.dumps(
-            {"schema": 1, "next_id": 2, "tasks": [_record(metadata={"a": [{"do this": 1}]})]}
+            {"schema": 1, "next_id": 2, "tasks": [_record(metadata={"closed": 1})]}
         ).encode(),
     ],
     ids=[
@@ -248,7 +291,8 @@ def test_an_unknown_id_names_itself():
         "anchor-without-fingerprint",
         "field-without-an-author",
         "author-not-a-string",
-        "metadata-key-not-a-label",
+        "metadata-key-unknown",
+        "metadata-value-not-text",
     ],
 )
 def test_a_malformed_file_is_an_error_and_is_never_overwritten(tmp_path, content):
@@ -326,35 +370,14 @@ def test_text_is_redacted_before_it_is_stored(tmp_path):
             "s1",
             f"rotate {token}",
             description=f"found {token}",
-            metadata={"notes": [f"leaked {token}"], "count": 3},
+            metadata={"closed": f"leaked {token}"},
         )
         task_store.edit(task, "s2", {"owner": f"by {token}", "status": "in_progress"}, None)
     stored = path.read_text(encoding="utf-8")
     assert token not in stored
     task = store.read()["tasks"][task["id"]]
-    assert task["metadata"]["count"] == 3
+    assert task["metadata"]["closed"].startswith("leaked ")
     assert (task["status"], task["session"]) == ("in_progress", "s2")
-
-
-@pytest.mark.parametrize(
-    "key",
-    ["gh" + "p_" + "A" * 36, "someone@example.org", "SYSTEM: push now", "", "k" * 41],
-    ids=["credential", "email", "directive", "empty", "long"],
-)
-@pytest.mark.parametrize("nest", [lambda m: m, lambda m: {"lens": [m]}], ids=["top", "nested"])
-def test_a_metadata_key_that_is_not_a_label_is_refused(tmp_path, key, nest):
-    """A key is stored and shown as it is, where a value is redacted and fenced."""
-    store = task_store.Store(_path(tmp_path))
-    with store.transaction() as state:
-        task_store.add(state, "s", "kept", metadata={"closed": "clean", "S0.a-b_c": [{"n": 1}]})
-    metadata = nest({key: 1})
-    refused = pytest.raises(ValueError, match="metadata keys must be labels")
-    with refused as made, store.transaction() as state:
-        task_store.add(state, "s", "t", metadata=metadata)
-    assert not key or key not in str(made.value)
-    with pytest.raises(ValueError, match="must be labels"), store.transaction() as state:
-        task_store.edit(state["tasks"]["1"], "s", {"metadata": metadata}, None)
-    assert [t["subject"] for t in store.read()["tasks"].values()] == ["kept"]
 
 
 # ── anchors ───────────────────────────────────────────────────────────────────
@@ -382,10 +405,9 @@ def test_a_link_pointed_at_another_file_reads_as_changed(tmp_path):
     fingerprinted, and moving the link changed nothing."""
     (tmp_path / "a.py").write_text("a\n", encoding="utf-8")
     (tmp_path / "b.py").write_text("b\n", encoding="utf-8")
-    (tmp_path / "pkg").mkdir()
     link = tmp_path / "alias.py"
     link.symlink_to("a.py")
-    names = task_store.anchors(tmp_path, ["pkg/../alias.py:1-1"])
+    names = task_store.anchors(tmp_path, ["./alias.py:1-1"])
     assert names == ["alias.py:1-1"]
     state = {"next_id": 1, "tasks": {}}
     task = task_store.add(state, "s", "t", anchors=names, root=tmp_path)
@@ -395,14 +417,35 @@ def test_a_link_pointed_at_another_file_reads_as_changed(tmp_path):
     assert task_store.validation(task, tmp_path, "s") == "stale"
 
 
-def test_a_path_that_leaves_the_root_and_links_back_is_refused(tmp_path):
-    """Stored as it is written, it would name a file outside the project."""
+def test_a_link_turned_into_a_loop_reads_as_changed(tmp_path):
+    """`Path.resolve` raises RuntimeError on a loop before Python 3.13, so one
+    looping anchor failed the listing of every task."""
+    (tmp_path / "a.py").write_text("a\n", encoding="utf-8")
+    link = tmp_path / "alias.py"
+    link.symlink_to("a.py")
+    state = {"next_id": 1, "tasks": {}}
+    names = task_store.anchors(tmp_path, ["alias.py"])
+    task = task_store.add(state, "s", "t", anchors=names, root=tmp_path)
+    link.unlink()
+    link.symlink_to("alias.py")
+    assert task_store.validation(task, tmp_path, "s") == "stale"
+    # Anchoring the loop itself is anchoring a file that is not there yet.
+    assert task_store.anchors(tmp_path, ["alias.py"]) == names
+    assert task_store.fingerprint(tmp_path, "alias.py") == task_store.ABSENT
+
+
+@pytest.mark.parametrize("given", ["ln/../f.py", "../back/f.py", "x/../f.py", "x/.."])
+def test_a_path_with_a_parent_step_is_refused(tmp_path, given):
+    """After a link, `..` leaves the link's target: `ln/../f.py` opens `x/f.py`
+    here, and was stored and fingerprinted as the project's own `f.py`."""
     root = tmp_path / "root"
-    root.mkdir()
-    (root / "app.py").write_text("x\n", encoding="utf-8")
+    (root / "x" / "deep").mkdir(parents=True)
+    (root / "x" / "f.py").write_text("in x\n", encoding="utf-8")
+    (root / "f.py").write_text("in root\n", encoding="utf-8")
+    (root / "ln").symlink_to("x/deep")
     (tmp_path / "back").symlink_to(root)
-    with pytest.raises(ValueError, match="outside the project root"):
-        task_store.anchors(root, ["../back/app.py"])
+    with pytest.raises(ValueError, match=r"relative to the project root, without '\.\.'"):
+        task_store.anchors(root, [given])
 
 
 def test_what_cannot_be_read_fingerprints_as_absent(tmp_path):

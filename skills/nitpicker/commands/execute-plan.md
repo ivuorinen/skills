@@ -29,7 +29,7 @@ This command writes no findings file: it changes code, not the findings store, a
 
 ## Process
 
-Work these steps in order. Copy every plan task into the task list before Step 2 begins: read the list first, reuse the open entry whose subject matches a plan task, and create one for each task that has none (with the task's `files:` as its `anchors` where the tracker takes them). No task is silently dropped, and none is listed twice.
+Work these steps in order. Copy every plan task into the task list before Step 2 begins. Read the list first and match its entries to the plan by subject: reuse an open entry, leave a `completed` entry closed when the tree holds its work, and create an entry for every other task (with the task's `files:` as its `anchors` where the tracker takes them). No task is silently dropped, none is listed twice, and finished work is not queued again.
 
 ### Step 1 — Setup
 
