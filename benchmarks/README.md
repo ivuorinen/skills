@@ -184,6 +184,13 @@ edit during a run changes nothing it measures. Links are followed, so a copy
 holds the files they named. `{skill_dir}` is a further copy made for each agent:
 what one writes there, the next does not read.
 
+No copy an agent is given holds an answer. A case's `expected.json` stays behind,
+and of a plugin's checkout only `.claude-plugin/` and `skills/` are copied and
+digested: its `benchmarks/`, `docs/` and `tests/` say where the defects are. Two
+things are outside that. An installed plugin is a whole checkout, so use
+`--skill-dir` for a run that will be compared. And nothing confines an agent to its
+copies: one that searches the machine can find this repository.
+
 `--grade` reads the case files and the audited directories where they are, so
 leave both alone while it runs. It takes no `--out`: it cannot tell which corpus
 or settings made the audits it reads, and a record would state its own.
@@ -201,10 +208,16 @@ after it leaves the whole record, so a rerun needs a new path.
 
 `--keep` leaves the audited copies in a `bench-recall-*` directory under the
 system's temporary directory, where `--grade` can grade them again: one `r<N>`
-directory at a time if the run was repeated, and with `--case` if it stopped
-before the last case. The copies hold no `expected.json`, so `--grade` uses the
-case files as they are now. Grade them from the revision the run used, or the
-grades can differ from the run's.
+directory at a time if the run was repeated, and one `--case` at a time if it
+stopped before the last case had finished. A case whose agent failed, timed out or
+was stopped has an `<id>.unfinished` file beside its copy, and `--grade` refuses
+it: what the copy holds is no audit.
+
+The copies hold no `expected.json`, so `--grade` uses the case files as they are
+now. Grade them by the ones the run used, or the grades can differ from the run's:
+check out its revision, and put back any change to a case file that was not
+committed when it ran. If the case files are committed before a run, its revision
+is enough.
 
 The agent's output and its session id are parsed and dropped, and the command is
 recorded as a digest. Keep credentials out of the template all the same, and

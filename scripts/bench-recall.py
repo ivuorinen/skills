@@ -191,6 +191,12 @@ _CLAUDE_USAGE_KEYS = {
 }
 
 
+# All an agent gets of a plugin's checkout, and all the plugin needs. The rest of
+# this repository tells where the planted defects are: the corpus does, and so do
+# the plans, the tests and the configuration.
+_PLUGIN_PARTS = (".claude-plugin", "skills")
+
+
 class RecallError(Exception):
     """A case could not be run or graded."""
 
@@ -208,16 +214,30 @@ def _whole(values: list) -> int | None:
 
 
 def _tool_calls(assistants: list[dict]) -> int | None:
-    """`tool_use` blocks across every assistant event; None when there were none."""
+    """`tool_use` blocks across every assistant event; None when there were no events, or
+    one holds content that cannot be read and so may have been a call."""
     if not assistants:
         return None
     count = 0
     for event in assistants:
         message = event.get("message")
         content = message.get("content") if isinstance(message, dict) else None
-        if isinstance(content, list):
-            count += sum(1 for b in content if isinstance(b, dict) and b.get("type") == "tool_use")
+        if not isinstance(content, list) or not all(isinstance(b, dict) for b in content):
+            return None
+        count += sum(1 for b in content if b.get("type") == "tool_use")
     return count
+
+
+def _models(results: list[dict]) -> list[str] | None:
+    """The model ids every result event names; None when one names none, since the
+    others' would read as all of them."""
+    models: set[str] = set()
+    for event in results:
+        used = event.get("modelUsage")
+        if not isinstance(used, dict):
+            return None
+        models.update(used)
+    return sorted(models) or None
 
 
 def parse_usage(stdout: str, usage_format: str) -> dict:
@@ -265,8 +285,7 @@ def parse_usage(stdout: str, usage_format: str) -> dict:
         ]
         usage[field] = _whole(counts)
     usage["turns"] = _whole([e.get("num_turns") for e in results])
-    models = {m for e in results if isinstance(e.get("modelUsage"), dict) for m in e["modelUsage"]}
-    usage["models"] = sorted(models) or None
+    usage["models"] = _models(results)
     usage["tool_calls"] = _tool_calls([e for e in events if e.get("type") == "assistant"])
     return usage
 
@@ -532,6 +551,15 @@ def _argv(case: dict, agent_cmd: str, target: Path, skill_dir: str) -> list[str]
     return argv
 
 
+def _unfinished(workdir: Path, case_id: str) -> Path:
+    """The file beside a case's copy for as long as its agent has not finished.
+
+    Written first and removed last, so it is there after a kill as well. The copy
+    is not renamed instead: a finding can name its file by an absolute path.
+    """
+    return workdir / f"{case_id}.unfinished"
+
+
 def run_case(
     case: dict,
     agent_cmd: str,
@@ -557,6 +585,9 @@ def run_case(
     """
     target = workdir / case["id"]
     root = Path(case["dir"])
+    unfinished = _unfinished(workdir, case["id"])
+    workdir.mkdir(parents=True, exist_ok=True)
+    unfinished.touch()
     shutil.copytree(
         root, target, ignore=lambda d, _names: ["expected.json"] if Path(d) == root else []
     )
@@ -586,6 +617,7 @@ def run_case(
         raise RecallError(
             f"{case['id']}: agent command exited {result.returncode}\n{result.stderr.strip()[:500]}"
         )
+    unfinished.unlink(missing_ok=True)
     run = {"wall_seconds": wall_seconds, "exit": result.returncode}
     return target, run | parse_usage(result.stdout or "", usage_format)
 
@@ -1080,11 +1112,17 @@ def _compare_main(args: argparse.Namespace) -> int:
 
 
 def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
+    """Grade the copy of every case under `root`, which may be one `--keep` left there."""
     rows = []
     for case in cases:
         audited = root / case["id"]
         if not audited.is_dir():
             raise RecallError(f"{case['id']}: no audited copy at {audited}")
+        if _unfinished(root, case["id"]).exists():
+            raise RecallError(
+                f"{case['id']}: its agent did not finish, so {audited} is no audit; "
+                "name a finished case with --case"
+            )
         rows.append(grade_case(case, audited))
     return rows
 
@@ -1152,10 +1190,15 @@ def _frozen(case_id: str, skill_dir: str, into: Path) -> tuple[list[dict], str]:
     place, an edit between any two of those gave the rows and the record different
     inputs. Links are followed: kept, one out of a tree led nowhere from the copy,
     or back to a live file.
+
+    Of a plugin's checkout only `_PLUGIN_PARTS` is copied: an agent given all of it
+    had the answer key of every case. Any other tree is copied whole.
     """
     trees = {"corpus": _retrieval.CORPUS, "pressure": PRESSURE}
     if skill_dir:
-        trees["skill"] = Path(skill_dir).resolve()
+        skill = Path(skill_dir).resolve()
+        parts = _PLUGIN_PARTS if (skill / ".claude-plugin").is_dir() else ("",)
+        trees |= {f"skill/{part}": skill / part for part in parts}
     try:
         for name, tree in trees.items():
             # The pressure cases alone are optional. Without the corpus, those

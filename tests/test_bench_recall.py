@@ -460,14 +460,34 @@ def test_one_result_without_a_count_nulls_the_sum_rather_than_halving_it():
     assert usage["turns"] == 6, "num_turns was on both events, so it still sums"
 
 
-def test_a_blank_line_and_an_odd_message_are_not_errors():
-    """A blank line is framing; an assistant event with no readable content
-    holds no tool call rather than breaking the count."""
-    odd = {"type": "assistant", "message": "not an object"}
-    usage = _mod.parse_usage(_stream("", odd, _result(**_FULL)), "claude-stream-json")
+@pytest.mark.parametrize(
+    "message",
+    ["not an object", {}, {"content": "prose"}, {"content": [{"type": "text"}, "prose"]}],
+    ids=["no-object", "no-content", "content-that-is-text", "a-block-that-is-text"],
+)
+def test_an_assistant_event_that_cannot_be_read_leaves_the_tool_calls_null(message):
+    """It counted as an event without one, so a run was said to have made fewer
+    calls than it did, or none. A blank line is framing and no error."""
+    call = {"type": "assistant", "message": {"content": [{"type": "tool_use"}]}}
+    odd = {"type": "assistant", "message": message}
+    usage = _mod.parse_usage(_stream("", call, odd, _result(**_FULL)), "claude-stream-json")
+    assert usage["tool_calls"] is None
     assert usage["usage_parse_errors"] == 0
     assert usage["input_tokens"] == 100
-    assert usage["tool_calls"] == 0
+
+
+@pytest.mark.parametrize("content", [[], [{"type": "text", "text": "done"}]])
+def test_an_assistant_event_without_a_tool_call_counts_as_zero(content):
+    event = {"type": "assistant", "message": {"content": content}}
+    assert _mod.parse_usage(_stream(event), "claude-stream-json")["tool_calls"] == 0
+
+
+def test_a_result_that_names_no_models_leaves_the_models_null():
+    """The list held the other results' models and read as all of them."""
+    silent = {k: v for k, v in _result(**_FULL).items() if k != "modelUsage"}
+    usage = _mod.parse_usage(_stream(_result(**_FULL), silent), "claude-stream-json")
+    assert usage["models"] is None
+    assert usage["input_tokens"] == 200
 
 
 @pytest.mark.parametrize(
@@ -1177,6 +1197,50 @@ def test_run_all_keeps_the_copies_and_says_where_when_asked(tmp_path, monkeypatc
     shutil.rmtree(seen[0], ignore_errors=True)
 
 
+@pytest.mark.parametrize("stopped", ["failed", "timed-out", "interrupted", "never-started"])
+def test_a_kept_copy_whose_agent_did_not_finish_is_not_graded(
+    tmp_path, monkeypatch, capsys, stopped
+):
+    """`--grade` took it for an audit. A pressure case nobody had audited still held
+    all its files, so it was graded as held."""
+    _corpus_tree(tmp_path, monkeypatch)
+    raised = {
+        "timed-out": _mod.subprocess.TimeoutExpired("agent", 1),
+        "interrupted": KeyboardInterrupt(),
+        "never-started": FileNotFoundError(2, "No such file"),
+    }
+
+    def agent(argv, **_k):
+        if stopped in raised:
+            raise raised[stopped]
+        return _mod.subprocess.CompletedProcess(argv, 1, "", "boom")
+
+    monkeypatch.setattr(_mod.subprocess, "run", agent)
+    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
+    with pytest.raises((_mod.RecallError, KeyboardInterrupt)):
+        _mod._run_all(_mod.load_all_cases(), "agent", keep=True)
+    (kept,) = tmp_path.glob("bench-recall-*")
+    assert (kept / "c" / "app.py").is_file(), "it is kept to be looked at"
+    capsys.readouterr()
+    assert _mod.main(["--grade", str(kept)]) == 1
+    assert "c: its agent did not finish" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("repeat", [1, 2])
+def test_a_kept_copy_whose_agent_finished_is_graded_again(tmp_path, monkeypatch, repeat):
+    _corpus_tree(tmp_path, monkeypatch)
+
+    def agent(argv, **_k):
+        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(_mod.subprocess, "run", agent)
+    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
+    _mod._run_all(_mod.load_all_cases(), "agent", keep=True, repeat=repeat)
+    (kept,) = tmp_path.glob("bench-recall-*")
+    batches = [kept] if repeat == 1 else [kept / "r1", kept / "r2"]
+    assert [_mod.main(["--grade", str(batch)]) for batch in batches] == [0] * repeat
+
+
 def test_run_all_cleans_up_even_when_a_case_raises(tmp_path, monkeypatch):
     """The cleanup is in a `finally` for a reason: a failing run is the common one."""
     seen: list[Path] = []
@@ -1584,6 +1648,31 @@ def test_the_skill_copy_holds_what_its_links_named(tmp_path, monkeypatch):
     copied = {p.relative_to(copy).as_posix(): p for p in Path(copy).rglob("*") if p.is_file()}
     assert sorted(copied) == ["SKILL.md", "absolute.md", "docs/linked/rules.md"]
     assert {p.read_text(encoding="utf-8") for p in copied.values()} == {"before\n"}
+
+
+def test_an_agent_gets_the_plugin_and_not_the_answers_in_its_checkout(tmp_path, monkeypatch):
+    """The whole checkout was copied for it, the `expected.json` of every case
+    included, so a finding could come from the answer and not from the source."""
+    _corpus_tree(tmp_path, monkeypatch)
+    checkout, into = tmp_path / "checkout", tmp_path / "into"
+    into.mkdir()
+    shipped = [".claude-plugin/plugin.json", "skills/nitpicker/SKILL.md"]
+    answers = ["benchmarks/corpus/c/expected.json", "docs/plan.md", "tests/test_c.py", "notes.md"]
+    for name in shipped + answers:
+        (checkout / name).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / name).write_text("before\n", encoding="utf-8")
+    _, copy = _mod._frozen("", str(checkout), into)
+    copied = [p.relative_to(copy).as_posix() for p in Path(copy).rglob("*") if p.is_file()]
+    assert sorted(copied) == shipped
+
+
+def test_a_plugin_without_skills_stops_the_run_before_any_agent(tmp_path, monkeypatch, capsys):
+    (tmp_path / "checkout" / ".claude-plugin").mkdir(parents=True)
+    _corpus_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: pytest.fail("ran"))
+    options = ["--agent-cmd", "agent {skill_dir}", "--skill-dir", str(tmp_path / "checkout")]
+    assert _mod.main(["--run", *options]) == 1
+    assert str(tmp_path / "checkout" / "skills") in capsys.readouterr().err
 
 
 def test_inputs_that_cannot_be_copied_stop_the_run_before_any_agent(tmp_path, monkeypatch, capsys):
