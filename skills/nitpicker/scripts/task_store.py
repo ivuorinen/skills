@@ -473,8 +473,6 @@ def _beneath(root: Path, path: str, flags: int) -> int:
     instead of blocking.
     """
     flags |= _O_NOFOLLOW | _O_NONBLOCK
-    if os.open not in os.supports_dir_fd:  # Windows, which opens no directory
-        return os.open(root / path, flags)
     fd = os.open(root, flags)
     for part in Path(path).parts:
         parent = fd
@@ -506,10 +504,11 @@ def fingerprint(root: Path, anchor: str) -> str:
     Absent covers a missing file, a link loop, anything that is not a regular file,
     a range past its end, and a path that now resolves outside `root`: a link
     planted after the anchor was stored is never followed out of the project, so a
-    file swapped for one reads as a change.
+    file swapped for one reads as a change. Absent too for every file where
+    `_beneath` cannot walk (Windows); `validation` vouches for none there.
     """
     match = _ANCHOR_RE.fullmatch(anchor)
-    if match is None:
+    if match is None or os.open not in os.supports_dir_fd:
         return ABSENT
     path = _real(root / match["path"])
     if not path.is_relative_to(root):
@@ -541,14 +540,15 @@ def validation(task: dict, root: Path | None, session: str) -> str:
     - `current`: every anchor matches; or there are none and `session` — this
       server process — made the last update, so nothing has had a chance to
       change behind it.
-    - `unverified`: no anchors, and the last update came from an earlier process.
+    - `unverified`: no anchors, and the last update came from an earlier process;
+      or anchors that cannot be checked, with no root or no safe way to open them.
       Nothing here can say whether its work happened since.
 
     The server only fingerprints. A check recorded in a task is never run.
     """
     if not task["anchors"]:
         return "current" if task["session"] == session else "unverified"
-    if root is None:
+    if root is None or os.open not in os.supports_dir_fd:
         return "unverified"
     changed = any(fingerprint(root, a["anchor"]) != a["fingerprint"] for a in task["anchors"])
     return "stale" if changed else "current"

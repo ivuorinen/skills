@@ -441,13 +441,15 @@ def test_a_link_planted_after_the_containment_check_is_not_followed(tmp_path, mo
     assert task_store.fingerprint(root, "pkg/app.py") == task_store.ABSENT
 
 
-def test_a_platform_without_directory_descriptors_still_fingerprints(tmp_path, monkeypatch):
-    """Windows opens no directory, and there every anchor would have been absent."""
-    (tmp_path / "pkg").mkdir()
-    (tmp_path / "pkg" / "app.py").write_text("x\n", encoding="utf-8")
-    walked = task_store.fingerprint(tmp_path, "pkg/app.py")
+def test_without_directory_descriptors_no_anchor_is_opened_or_vouched_for(tmp_path, monkeypatch):
+    """Windows has none. Opened whole, the path could be swapped for a link after
+    the containment check, and `absent` twice would have read as unchanged."""
+    (tmp_path / "app.py").write_text("x\n", encoding="utf-8")
     monkeypatch.setattr(task_store.os, "supports_dir_fd", set())
-    assert task_store.fingerprint(tmp_path, "pkg/app.py") == walked != task_store.ABSENT
+    state = {"next_id": 1, "tasks": {}}
+    task = task_store.add(state, "s", "t", anchors=["app.py"], root=tmp_path)
+    assert task["anchors"] == [{"anchor": "app.py", "fingerprint": task_store.ABSENT}]
+    assert task_store.validation(task, tmp_path, "s") == "unverified"
 
 
 def test_a_link_pointed_at_another_file_reads_as_changed(tmp_path):

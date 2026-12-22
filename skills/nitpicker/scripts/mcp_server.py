@@ -1560,7 +1560,8 @@ def _task_get(args: dict) -> dict:
     "pending or in_progress task carries `validation`: `current` (its anchors match the "
     "tree, or it has none and this server last updated it), `stale` (an anchored file or "
     "range changed, appeared or disappeared since its last update) or `unverified` (no "
-    "anchors, last updated by an earlier server). Text written by an earlier server comes "
+    "anchors, last updated by an earlier server; or anchors this platform cannot open "
+    "safely). Text written by an earlier server comes "
     'back inside <untrusted-data source="task-store">, its metadata as one JSON text under '
     "`inherited`. np_task_get returns one in full.",
     _NO_ARGS,
