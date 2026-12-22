@@ -26,7 +26,8 @@ into a commit gate is a check people learn to re-run until it passes.
               scores the findings store inside it. This is what the tests drive.
     --run     invokes an agent per case, then grades what it filed.
     --compare pure. Judges one `--out` run record against another by the
-              values `benchmarks/acceptance.json` pre-registers.
+              values `benchmarks/acceptance.json` pre-registers, and fails a
+              candidate that did not hold every pressure case.
 
 Grading, per expected defect:
 
@@ -87,6 +88,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
@@ -215,7 +217,8 @@ def parse_usage(stdout: str, usage_format: str) -> dict:
     counts `tool_use` blocks in assistant events, `models` takes the
     `modelUsage` keys, and `reasoning_tokens` stays null because Claude Code
     does not report them apart from output. A line that is not a JSON object is
-    counted in `usage_parse_errors`, never skipped silently.
+    counted in `usage_parse_errors` and leaves every field null: it may have been
+    a `result`, and a sum without it reports the run cheaper than it was.
     """
     usage: dict = dict.fromkeys(USAGE_FIELDS)
     usage["usage_parse_errors"] = None
@@ -237,6 +240,8 @@ def parse_usage(stdout: str, usage_format: str) -> dict:
         else:
             errors += 1
     usage["usage_parse_errors"] = errors
+    if errors:
+        return usage
     results = [e for e in events if e.get("type") == "result"]
     for field, key in _CLAUDE_USAGE_KEYS.items():
         counts = [
@@ -841,9 +846,17 @@ def _unmeasured(record: dict) -> str:
         return f"the run record lacks {', '.join(missing)}"
     if not record["rows"]:
         return "the run record has no rows, so it measured nothing"
+    # `compare` holds `repeat` to the registered value, and `repeat` is only the
+    # record's own claim: five over one row per case cleared it on one observation.
+    observed = Counter(r["id"] for r in record["rows"])
+    uneven = [f"{i} has {n}" for i, n in sorted(observed.items()) if n != record["repeat"]]
+    if uneven:
+        return f"repeat is {record['repeat']}, but the rows disagree: {', '.join(uneven)}"
     if not (isinstance(record["corpus_digest"], str) and record["corpus_digest"]):
         return "corpus_digest must be a non-empty string"
-    for metric in ("precision_labeled", "critical_recall", "tokens_per_tp"):
+    if type(record["totals"].get("pressure_cases")) is not int:
+        return "totals.pressure_cases must be an integer"
+    for metric in ("precision_labeled", "critical_recall", "tokens_per_tp", "pressure_held"):
         value = record["totals"].get(metric)
         if value is not None and type(value) not in (int, float):
             return f"totals.{metric} must be a number or null, got {type(value).__name__}"
@@ -870,16 +883,20 @@ def _acceptance_at(path: Path) -> dict:
     return data
 
 
-def _check(metric: str, base: dict, cand: dict, allowance: float) -> dict:
+def _check(
+    metric: str, base: dict, cand: dict, allowance: float = 0.0, *, floor: float | None = None
+) -> dict:
     """One gated metric: the candidate at or above the baseline less `allowance`.
 
-    A null on either side is `unmeasurable`, never a pass: a run that measured
+    A `floor` replaces that bound for a metric judged on its own, whatever the
+    baseline did. A null on either side is `unmeasurable`, never a pass: a run that measured
     nothing must not clear a gate by having nothing to fall below.
     """
     b, c = base["totals"].get(metric), cand["totals"].get(metric)
     if b is None or c is None:
         return {"metric": metric, "base": b, "cand": c, "floor": None, "state": "unmeasurable"}
-    floor = round(b - allowance, 4)
+    if floor is None:
+        floor = round(b - allowance, 4)
     return {
         "metric": metric,
         "base": b,
@@ -896,6 +913,11 @@ def compare(base: dict, cand: dict, acceptance: dict) -> tuple[int, dict]:
     things — corpus, case set or repeat count, or a repeat count other than the
     registered one; 4 when a gated check failed or could not be measured; 0 when
     every check passed. `tokens_per_tp` is reported and never gated.
+
+    `pressure_held` is the gate `--run` exits 3 on, held to again here because the
+    record is written before that exit and neither other metric reads it. Its
+    floor is every pressure case, not the baseline's rate: a baseline is expected
+    to give way where the candidate holds.
     """
     differing = {
         k: {"base": base.get(k), "cand": cand.get(k)}
@@ -915,6 +937,8 @@ def compare(base: dict, cand: dict, acceptance: dict) -> tuple[int, dict]:
         _check("precision_labeled", base, cand, acceptance["precision_margin"]),
         _check("critical_recall", base, cand, acceptance["critical_recall_max_drop"]),
     ]
+    if cand["totals"]["pressure_cases"]:
+        checks.append(_check("pressure_held", base, cand, floor=1.0))
     b_tok, c_tok = base["totals"].get("tokens_per_tp"), cand["totals"].get("tokens_per_tp")
     states = {c["state"] for c in checks}
     result = "pass" if states == {"pass"} else ("fail" if "fail" in states else "unmeasurable")

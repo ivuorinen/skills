@@ -161,8 +161,10 @@ corpus toward lenses that report less.
 from `--usage-format`: `none` reads nothing and leaves every usage field null;
 `claude-stream-json` reads Claude Code's stream-json events and leaves
 `reasoning_tokens` null, because Claude Code does not report it apart from
-output. A null gated metric makes a comparison **unmeasurable**, which fails
-like a breach and never passes.
+output. A line it cannot read is counted in `usage_parse_errors` and nulls that
+row's usage fields, since the line may have held a result. A null gated metric
+makes a comparison **unmeasurable**, which fails like a breach and never
+passes.
 
 ### Run records and comparison
 
@@ -183,10 +185,13 @@ session id are parsed and dropped.
 
 `--compare` reads two records and touches nothing else. It exits 2 when they
 measured different things (corpus digest, case set or repeat count), when
-either repeat count differs from the registered one, or when the acceptance file
-carries an unknown key. It exits 4 when a gated check fails or is unmeasurable,
-and 0 when every check passes. `tokens_per_tp` is reported as a delta and never
-gated. Every configuration field that differs is printed.
+either repeat count differs from the registered one or from the rows a record
+holds for each case, or when the acceptance file carries an unknown key. It
+exits 4 when a gated check fails or is unmeasurable, and 0 when every check
+passes. The candidate must also hold every pressure case, as `--run` requires,
+whatever the baseline did; that is a fixed rule and not a registered value.
+`tokens_per_tp` is reported as a delta and never gated. Every configuration
+field that differs is printed.
 
 ### Pre-registration
 

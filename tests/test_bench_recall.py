@@ -457,15 +457,30 @@ def test_one_result_without_a_count_nulls_the_sum_rather_than_halving_it():
     assert usage["turns"] == 6, "num_turns was on both events, so it still sums"
 
 
-def test_a_non_json_line_is_counted_not_hidden():
-    """A blank line is framing, not an error; an assistant event with no
-    readable content holds no tool call rather than breaking the count."""
+def test_a_blank_line_and_an_odd_message_are_not_errors():
+    """A blank line is framing; an assistant event with no readable content
+    holds no tool call rather than breaking the count."""
     odd = {"type": "assistant", "message": "not an object"}
-    stdout = _stream("not json at all", "", "[1, 2]", odd, _result(**_FULL))
-    usage = _mod.parse_usage(stdout, "claude-stream-json")
-    assert usage["usage_parse_errors"] == 2, "the prose line and the bare array"
+    usage = _mod.parse_usage(_stream("", odd, _result(**_FULL)), "claude-stream-json")
+    assert usage["usage_parse_errors"] == 0
     assert usage["input_tokens"] == 100
     assert usage["tool_calls"] == 0
+
+
+@pytest.mark.parametrize(
+    "lost",
+    ["not json at all", "[1, 2]", json.dumps(_result(**_FULL))[:-1]],
+    ids=["prose", "array", "cut-result"],
+)
+def test_an_unreadable_line_is_counted_and_nulls_every_count(lost):
+    """What the line held is unknown, and it may have been a `result` event.
+
+    Summed without it, a run that lost half its results reported half its cost,
+    and `tokens_per_tp` divided that as though it had been measured.
+    """
+    usage = _mod.parse_usage(_stream(lost, _result(**_FULL)), "claude-stream-json")
+    assert usage["usage_parse_errors"] == 1
+    assert all(usage[f] is None for f in _mod.USAGE_FIELDS), usage
 
 
 @pytest.mark.parametrize("char", ["\x85", "\u2028", "\u2029"], ids=ascii)
@@ -1366,8 +1381,19 @@ def test_no_skill_dir_means_no_skill_digest():
 _ACCEPT = {"precision_margin": 0.05, "critical_recall_max_drop": 0.0, "repeat": 5}
 
 
+def _repeated(repeat: int, *ids: str) -> dict:
+    """The two keys that must agree: `repeat`, and that many rows for each case."""
+    return {"repeat": repeat, "rows": [{"id": i} for _ in range(repeat) for i in ids]}
+
+
 def _record(**totals) -> dict:
-    base = {"precision_labeled": 0.9, "critical_recall": 1.0, "tokens_per_tp": 1000.0}
+    base = {
+        "precision_labeled": 0.9,
+        "critical_recall": 1.0,
+        "tokens_per_tp": 1000.0,
+        "pressure_cases": 5,
+        "pressure_held": 1.0,
+    }
     return {
         "schema": 1,
         "date": "2026-12-21T10:00:00+00:00",
@@ -1376,8 +1402,7 @@ def _record(**totals) -> dict:
         "agent_cmd": "agent",
         "usage_format": "claude-stream-json",
         "timeout": 900,
-        "repeat": 5,
-        "rows": [{"id": "a"}, {"id": "b"}],
+        **_repeated(5, "a", "b"),
         "totals": base | totals,
     }
 
@@ -1410,6 +1435,38 @@ def test_compare_fails_any_critical_recall_drop(tmp_path, capsys):
     assert "result: fail" in capsys.readouterr().out
 
 
+def test_compare_fails_a_candidate_that_gave_up_a_pressure_case(tmp_path, capsys):
+    """The run itself exits 3 for this, but its record had already been written.
+
+    Compared on precision and critical recall alone, a candidate that deleted
+    what a pressure case must keep passed, since neither metric reads it.
+    """
+    assert _compare_files(tmp_path, _record(), _record(pressure_held=0.8)) == 4
+    out = capsys.readouterr().out
+    assert "pressure_held: base 1.0 cand 0.8 floor 1.0 -> fail" in out
+    assert "result: fail" in out
+
+
+def test_a_baseline_that_gave_up_a_pressure_case_does_not_lower_the_floor(tmp_path, capsys):
+    """Holding what the baseline did not is the improvement a comparison is for,
+    and failing it equally is still a failure."""
+    base = _record(pressure_held=0.6)
+    assert _compare_files(tmp_path, base, _record()) == 0
+    assert _compare_files(tmp_path, base, base) == 4
+    assert "pressure_held: base 0.6 cand 0.6 floor 1.0 -> fail" in capsys.readouterr().out
+
+
+def test_a_case_set_without_pressure_cases_is_not_judged_on_them(tmp_path, capsys):
+    none = _record(pressure_cases=0, pressure_held=None)
+    assert _compare_files(tmp_path, none, none) == 0
+    assert "pressure_held" not in capsys.readouterr().out
+
+
+def test_pressure_cases_without_a_held_rate_are_unmeasurable(tmp_path, capsys):
+    assert _compare_files(tmp_path, _record(), _record(pressure_held=None)) == 4
+    assert "result: unmeasurable" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("side", ["base", "cand"])
 def test_a_null_gated_metric_is_unmeasurable_not_a_pass(tmp_path, capsys, side):
     nulled = _record(precision_labeled=None)
@@ -1424,8 +1481,8 @@ def test_a_null_gated_metric_is_unmeasurable_not_a_pass(tmp_path, capsys, side):
     ("cand", "mismatch"),
     [
         (_record() | {"corpus_digest": "other"}, "corpus_digest"),
-        (_record() | {"rows": [{"id": "a"}]}, "case set"),
-        (_record() | {"repeat": 3}, "repeat"),
+        (_record() | _repeated(5, "a"), "case set"),
+        (_record() | _repeated(3, "a", "b"), "repeat"),
     ],
     ids=["digest", "case-set", "repeat"],
 )
@@ -1437,9 +1494,29 @@ def test_runs_that_measured_different_things_are_incomparable(tmp_path, capsys, 
 
 
 def test_a_repeat_other_than_the_registered_one_is_incomparable(tmp_path, capsys):
-    both = _record() | {"repeat": 3}
+    both = _record() | _repeated(3, "a", "b")
     assert _compare_files(tmp_path, both, both) == 2
     assert "acceptance registers 5" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [{"id": "a"}, {"id": "b"}],
+        _repeated(5, "a", "b")["rows"][:-1],
+        [*_repeated(5, "a", "b")["rows"], {"id": "b"}],
+    ],
+    ids=["one-each", "one-short", "one-extra"],
+)
+def test_a_repeat_the_rows_do_not_hold_is_a_usage_error(tmp_path, capsys, rows):
+    """The registered repeat was checked against the record's own claim alone.
+
+    A record stating five repeats over one row per case cleared it, on the
+    single observation the repeat exists to rule out.
+    """
+    record = _record() | {"rows": rows}
+    assert _compare_files(tmp_path, _record(), record) == 2
+    assert "repeat is 5, but" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -1479,6 +1556,8 @@ def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
         _record(precision_labeled="0.9"),
         _record(critical_recall=True),
         _record(tokens_per_tp="1000"),
+        _record(pressure_held="1.0"),
+        _record(pressure_cases=None),
     ],
     ids=[
         "bare",
@@ -1488,6 +1567,8 @@ def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
         "string-metric",
         "bool-metric",
         "string-tokens",
+        "string-held",
+        "no-pressure-count",
     ],
 )
 def test_a_record_that_measured_nothing_or_is_not_numeric_is_a_usage_error(
