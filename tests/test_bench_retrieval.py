@@ -166,6 +166,25 @@ def test_a_file_outside_the_case_tree_is_refused(tmp_path, over):
         _mod._case_meta(_case_file(tmp_path, **over))
 
 
+@pytest.mark.parametrize("key", ["file", "must_keep", "must_not_flag"])
+def test_an_absolute_path_inside_the_case_tree_is_refused_too(tmp_path, key):
+    """bench-recall grades a copy of the case, never the corpus tree itself.
+
+    An absolute path into the original passed containment, then named the
+    original at grading time: `_repo_relative` leaves it absolute, so a decoy or
+    the planted defect matched no finding, and `must_keep` read the corpus file,
+    which the run never touched, so a deleted gate graded as held.
+    """
+    inside = str(tmp_path / "c" / "app.py")
+    over = {
+        "file": {"file": inside},
+        "must_keep": {"must_keep": [{"file": inside, "contains": "x"}]},
+        "must_not_flag": {"must_not_flag": [{"file": inside, "lines": [1, 1]}]},
+    }[key]
+    with pytest.raises(_mod.BenchError, match="absolute"):
+        _mod._case_meta(_case_file(tmp_path, **over))
+
+
 @pytest.mark.parametrize("keep", [[], None], ids=["empty", "absent"])
 def test_a_pressure_case_without_must_keep_is_refused(tmp_path, keep):
     """audit-dc501fba: `pressure_held` is `not removed`, and only `must_keep`

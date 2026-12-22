@@ -348,6 +348,7 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
 
     matches = []
     false_positives = 0
+    labelled = 0
     for finding in filed:
         located = _located(finding)
         if located is None:
@@ -356,8 +357,13 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
         rel = _repo_relative(path, audited_dir)
         # bench-retrieval's overlap rule, not a local copy free to diverge from it
         # (complexity-f842d3fd).
-        if rel != want_file or not _retrieval._overlaps((start, end), want):
-            false_positives += _on_decoy(rel, (start, end), decoys)
+        on_target = rel == want_file and _retrieval._overlaps((start, end), want)
+        # Scored before the target check: one range over the defect and a decoy
+        # is a false positive too, or the widest finding scores a precision of 1.0.
+        on_decoy = _on_decoy(rel, (start, end), decoys)
+        false_positives += on_decoy
+        labelled += on_target or on_decoy
+        if not on_target:
             continue
         haystack = f"{finding['title']}\n{finding['body']}".lower()
         matches.append(
@@ -422,7 +428,7 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
         "tp": int(bool(best and best["severity_ok"])),
         "false_positives": false_positives,
         "duplicates_on_target": max(len(matches) - 1, 0),
-        "unlabelled": len(filed) - len(matches) - false_positives,
+        "unlabelled": len(filed) - labelled,
     }
 
 
@@ -527,7 +533,10 @@ def run_case(
             timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise RecallError(f"{case['id']}: agent command failed to run ({exc})") from exc
+        # Redacted: `TimeoutExpired` quotes the whole argv, token and all.
+        raise RecallError(
+            f"{case['id']}: agent command failed to run ({findings.redact(str(exc))})"
+        ) from exc
     wall_seconds = round(time.monotonic() - started, 3)
     if result.returncode != 0:
         raise RecallError(
@@ -811,7 +820,32 @@ def _run_record_at(path: Path) -> dict:
         and isinstance(record.get("totals"), dict)
     ):
         raise UsageError(f"{path} is not a schema-{RECORD_SCHEMA} run record")
+    if problem := _unmeasured(record):
+        raise UsageError(f"{path}: {problem}")
     return record
+
+
+def _unmeasured(record: dict) -> str:
+    """Why a well-shaped record cannot be compared, or "" when it can.
+
+    Shape alone let two records that scored no case pass: a missing digest
+    matched a missing digest, an empty case set matched an empty one, and
+    `compare` returned 0. A total that is not a number reached `_check`'s
+    arithmetic as a TypeError instead of a usage error. `bool` is refused with
+    the strings, being an `int` that no aggregate produces.
+    """
+    missing = [key for key in RECORD_KEYS if key not in record]
+    if missing:
+        return f"the run record lacks {', '.join(missing)}"
+    if not record["rows"]:
+        return "the run record has no rows, so it measured nothing"
+    if not (isinstance(record["corpus_digest"], str) and record["corpus_digest"]):
+        return "corpus_digest must be a non-empty string"
+    for metric in ("precision_labeled", "critical_recall", "tokens_per_tp"):
+        value = record["totals"].get(metric)
+        if value is not None and type(value) not in (int, float):
+            return f"totals.{metric} must be a number or null, got {type(value).__name__}"
+    return ""
 
 
 def _acceptance_at(path: Path) -> dict:
@@ -1028,11 +1062,12 @@ def _run_usage_problem(args: argparse.Namespace) -> str:
     """Why this `--run` must not start, or "" when it may. Checked before any agent runs."""
     # Without stream-json the agent prints prose, the adapter reads no event, and
     # every usage field comes back null — a run that cost the full budget and
-    # recorded nothing about it.
+    # recorded nothing about it. Redacted as the run record is: stderr outlives the
+    # run in a scheduled job's log, and the template can carry a token.
     if args.usage_format == "claude-stream-json" and "stream-json" not in args.agent_cmd:
         return (
             "--usage-format claude-stream-json reads stream-json events, and --agent-cmd "
-            f"does not ask for them: {args.agent_cmd!r}. "
+            f"does not ask for them: {findings.redact(args.agent_cmd)!r}. "
             "Add `--output-format stream-json --verbose` to the template."
         )
     if args.skill_dir and not Path(args.skill_dir).is_dir():
@@ -1040,8 +1075,42 @@ def _run_usage_problem(args: argparse.Namespace) -> str:
     return ""
 
 
+def _grade_usage_problem(args: argparse.Namespace) -> str:
+    """The `--run`-only settings this `--grade` was given, or "" when there are none.
+
+    Grading reads one existing audit per case and runs no agent, but `run_record`
+    records these as the run's configuration. `--grade --repeat 5 --out` therefore
+    wrote a five-repeat record from one observation per case, and `compare`,
+    which checks only the recorded count, let it clear the registered repeat.
+    """
+    given = [
+        flag
+        for flag, value, default in (
+            ("--repeat", args.repeat, 1),
+            ("--usage-format", args.usage_format, "none"),
+            ("--skill-dir", args.skill_dir, ""),
+            ("--agent-cmd", args.agent_cmd, DEFAULT_AGENT_CMD),
+        )
+        if value != default
+    ]
+    if not given:
+        return ""
+    return (
+        f"{', '.join(given)} apply to --run only; --grade runs no agent, and the "
+        "run record would state them as though one had"
+    )
+
+
 def _write_record(path: Path, record: dict) -> None:
+    """Write the run record to `path`, creating its directory first.
+
+    The write happens after every agent run, so a missing directory, such as
+    the README's `benchmarks/baselines/`, failed the run after its budget was
+    spent and lost its rows: the audited copies were already removed. A parent
+    that cannot be made is still a `RecallError`, so `main` exits 1.
+    """
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     except OSError as exc:
         raise RecallError(f"cannot write the run record to {path}: {exc}") from exc
@@ -1057,7 +1126,8 @@ def main(argv: list[str] | None = None) -> int:
     timeout = _agent_timeout() if args.run else DEFAULT_TIMEOUT
     if timeout is None:
         return 2
-    if args.run and (problem := _run_usage_problem(args)):
+    problem = _run_usage_problem(args) if args.run else _grade_usage_problem(args)
+    if problem:
         print(f"Error: {problem}", file=sys.stderr)
         return 2
     # Absolute, because the agent runs with the audited copy as its cwd.

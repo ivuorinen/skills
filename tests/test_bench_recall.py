@@ -504,6 +504,20 @@ def test_stream_json_usage_without_a_stream_json_template_is_a_usage_error(monke
     assert "stream-json" in capsys.readouterr().err
 
 
+def test_the_stream_json_diagnostic_redacts_the_template(monkeypatch, capsys):
+    """The run record redacts `--agent-cmd`; this early refusal printed it verbatim.
+
+    A scheduled job keeps stderr, so a token in the template outlived the run in
+    a log, the one output that skipped the redaction the record applies.
+    """
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": pytest.fail("ran"))
+    token = "gh" + "p_" + "A" * 36
+    cmd = f"agent -p x --token {token}"
+    assert _mod.main(["--run", "--usage-format", "claude-stream-json", "--agent-cmd", cmd]) == 2
+    err = capsys.readouterr().err
+    assert "stream-json" in err and token not in err
+
+
 def test_run_case_reports_a_failed_agent_command(tmp_path):
     """A non-zero agent exit must not be graded as "filed nothing"."""
     case = CASE | {"dir": tmp_path / "src"}
@@ -624,6 +638,22 @@ def test_run_case_reports_a_command_that_cannot_start(tmp_path, monkeypatch):
         _mod.run_case(case, "true", tmp_path / "work")
 
 
+def test_a_timed_out_agent_does_not_print_its_token(tmp_path, monkeypatch):
+    """`TimeoutExpired` quotes the whole argv, so the template's token reached stderr."""
+    case = CASE | {"dir": tmp_path / "src"}
+    (tmp_path / "src").mkdir()
+    token = "gh" + "p_" + "A" * 36
+
+    def slow(argv, **_k):
+        """The agent that never finishes: what `subprocess.run` raises at the timeout."""
+        raise _mod.subprocess.TimeoutExpired(argv, 5)
+
+    monkeypatch.setattr(_mod.subprocess, "run", slow)
+    with pytest.raises(_mod.RecallError, match="failed to run") as raised:
+        _mod.run_case(case, f"agent --token {token}", tmp_path / "work")
+    assert token not in str(raised.value)
+
+
 # ── aggregation and CLI ──────────────────────────────────────────────────────
 
 
@@ -700,6 +730,21 @@ def test_a_finding_on_a_decoy_is_one_false_positive(tmp_path):
     _audited(tmp_path, {"location": "app.py:31-31", "title": "Injection in the bound query"})
     row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")
     assert (row["tp"], row["false_positives"], row["unlabelled"]) == (0, 1, 0)
+
+
+def test_a_finding_over_both_the_target_and_a_decoy_is_also_a_false_positive(tmp_path):
+    """The README counts every finding over a decoy against precision.
+
+    One range wide enough to cover the planted defect and the near-miss beside it
+    found the defect and flagged the decoy, so it is the true positive and a false
+    positive at once. Scored as the true positive alone, the widest possible
+    finding earned a precision of 1.0. It is still one finding, so it is not
+    unlabelled as well.
+    """
+    _audited(tmp_path, {"location": "app.py:10-31"})
+    row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")
+    assert (row["tp"], row["false_positives"], row["unlabelled"]) == (1, 1, 0)
+    assert _mod.aggregate([row])["precision_labeled"] == 0.5
 
 
 def test_a_second_on_target_finding_is_one_duplicate(tmp_path):
@@ -1243,12 +1288,52 @@ def test_the_written_record_holds_counts_and_no_transcript(tmp_path, monkeypatch
     assert _mod.skill_digest(str(skill)) == record["skill_digest"], "bytecode is not the skill"
 
 
+@pytest.mark.parametrize(
+    "flag",
+    [
+        ["--repeat", "5"],
+        ["--usage-format", "claude-stream-json"],
+        ["--skill-dir", "."],
+        ["--agent-cmd", "other {lens} {goal}"],
+    ],
+    ids=lambda f: f[0],
+)
+def test_grade_refuses_a_run_only_setting_it_would_record(tmp_path, monkeypatch, capsys, flag):
+    """Grading measures one existing audit per case; a `--run` setting never happened.
+
+    Recorded anyway, `--grade --repeat 5 --out` wrote a five-repeat record from one
+    observation per case, and `compare` checks only that count, so it cleared the
+    registered repeat check. Refused before anything is graded or written.
+    """
+    _audited(tmp_path, {})
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE | {"dir": tmp_path / "c"}])
+    out = tmp_path / "x.json"
+    assert _mod.main(["--grade", str(tmp_path), *flag, "--out", str(out)]) == 2
+    assert flag[0] in capsys.readouterr().err
+    assert not out.exists()
+
+
 def test_a_record_write_failure_is_a_runtime_error(tmp_path, monkeypatch, capsys):
     _audited(tmp_path, {})
     monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE | {"dir": tmp_path / "c"}])
-    code = _mod.main(["--grade", str(tmp_path), "--out", str(tmp_path / "no" / "such" / "x.json")])
+    (tmp_path / "a-file").write_text("", encoding="utf-8")
+    code = _mod.main(["--grade", str(tmp_path), "--out", str(tmp_path / "a-file" / "x.json")])
     assert code == 1
     assert "cannot write the run record" in capsys.readouterr().err
+
+
+def test_a_record_is_written_into_a_directory_that_does_not_exist_yet(tmp_path, monkeypatch):
+    """The README's `--out benchmarks/baselines/...` names a directory no checkout has.
+
+    The write comes after every agent run, so failing it there threw away the
+    paid run's rows: the audited copies were already removed and `main` exits
+    before rendering them.
+    """
+    _audited(tmp_path, {})
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE | {"dir": tmp_path / "c"}])
+    out = tmp_path / "baselines" / "x.json"
+    assert _mod.main(["--grade", str(tmp_path), "--out", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["schema"] == _mod.RECORD_SCHEMA
 
 
 def test_the_corpus_digest_follows_the_bytes_not_the_location(tmp_path):
@@ -1364,6 +1449,46 @@ def test_a_malformed_acceptance_file_is_a_usage_error(tmp_path, capsys, accept):
 def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
     assert _compare_files(tmp_path, {"schema": 2}, _record()) == 2
     assert "not a schema-1 run record" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {
+            "schema": 1,
+            "repeat": 5,
+            "rows": [],
+            "totals": {"precision_labeled": 1, "critical_recall": 1},
+        },
+        _record() | {"rows": []},
+        {k: v for k, v in _record().items() if k != "corpus_digest"},
+        _record() | {"corpus_digest": ""},
+        _record(precision_labeled="0.9"),
+        _record(critical_recall=True),
+        _record(tokens_per_tp="1000"),
+    ],
+    ids=[
+        "bare",
+        "no-rows",
+        "no-digest",
+        "empty-digest",
+        "string-metric",
+        "bool-metric",
+        "string-tokens",
+    ],
+)
+def test_a_record_that_measured_nothing_or_is_not_numeric_is_a_usage_error(
+    tmp_path, capsys, record
+):
+    """Shape alone let a record that scored no case pass the gate.
+
+    Two records with no rows and no digests compared as equal: a missing digest
+    matched a missing digest and an empty case set matched an empty one, so
+    `compare` returned 0. A metric that is not a number reached `_check`'s
+    arithmetic and raised TypeError instead of the usage error.
+    """
+    assert _compare_files(tmp_path, record, record) == 2
+    assert "Error:" in capsys.readouterr().err
 
 
 def test_an_unreadable_record_is_a_runtime_error(tmp_path, capsys):

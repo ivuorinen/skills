@@ -256,20 +256,26 @@ def _case_meta(path: Path) -> dict:
     # path makes `dir / file` discard `dir`, and `..` climbs out of it, so the
     # scorer reads unrelated local content and the grader can mark a pressure
     # gate held from a file the run never saw. `file` joins the same way.
+    # An absolute path is refused even inside the tree: bench-recall grades a
+    # copy, and an absolute path still names the original, so a decoy or the
+    # defect matched no finding and `must_keep` read a file the run never touched.
     case_dir = path.parent.resolve()
-    outside = [
-        name
-        for name in (
-            meta["file"],
-            *(entry["file"] for entry in keep),
-            *(decoy["file"] for decoy in decoys),
-        )
-        if not (case_dir / name).resolve().is_relative_to(case_dir)
-    ]
+    named = (
+        meta["file"],
+        *(entry["file"] for entry in keep),
+        *(decoy["file"] for decoy in decoys),
+    )
+    outside = [name for name in named if not (case_dir / name).resolve().is_relative_to(case_dir)]
     if outside:
         raise BenchError(
             f"{path.parent.name}: expected.json names files outside the case tree: "
             f"{', '.join(outside)}"
+        )
+    absolute = [name for name in named if posixpath.isabs(name)]
+    if absolute:
+        raise BenchError(
+            f"{path.parent.name}: expected.json names files by an absolute path, which "
+            f"names the corpus original rather than the copy a run audits: {', '.join(absolute)}"
         )
     # `id` is joined the same way by bench-recall — `workdir / id` for the copy it
     # audits and `root / id` for the tree it grades — so it must be one plain name.
