@@ -52,6 +52,11 @@ GIT_TIMEOUT = 10
 _DISCOVERY_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+# Going through a directory takes the right to search it, not to list it. O_SEARCH
+# asks for that much, and so does Linux's O_PATH. Where Python has neither, what is
+# under a directory that cannot be listed is `UNREADABLE`.
+_O_SEARCH = getattr(os, "O_SEARCH", getattr(os, "O_PATH", 0))
 # What every stored task carries, by type. A file whose tasks differ was not
 # written by this module, and reading it as if it were would KeyError later.
 _FIELDS: dict[str, type] = {
@@ -89,8 +94,10 @@ AUTHORED = (*TEXT_FIELDS, "anchors")
 SUMMARY_KEYS = ("id", "subject", "status", "owner", "blocked_by", "metadata")
 # An anchor is `path` or `path:START-END`, relative to the project root.
 _ANCHOR_RE = re.compile(r"(?P<path>.+?)(?::(?P<start>[0-9]+)-(?P<end>[0-9]+))?")
-# The fingerprint of a file or line range that does not exist.
+# The fingerprint of a file or line range that does not exist, and of whatever is
+# there but is not a file this process can read.
 ABSENT = "absent"
+UNREADABLE = "unreadable"
 
 State = dict[str, Any]
 
@@ -400,9 +407,9 @@ def edit(
 ) -> None:
     """Apply `changes` to `task`, re-fingerprint its anchors, stamp it as `session`'s.
 
-    Every update re-fingerprints, so the task reads `current` afterwards: the
-    caller updating it is the one vouching for the tree as it now is. `anchors`
-    replaces the list when given.
+    Every update re-fingerprints, so the task reads `current` afterwards, unless
+    an anchor cannot be read: the caller updating it is the one vouching for the
+    tree as it now is. `anchors` replaces the list when given.
     """
     for key, value in changes.items():
         if key in TEXT_FIELDS:
@@ -469,15 +476,18 @@ def _beneath(root: Path, path: str, flags: int) -> int:
 
     The caller resolved every link in `path`, so one met here was planted since,
     and the open fails on it. Opened in one call, the path was walked again, and
-    such a link led out of the project. A pipe with no writer opens at once
-    instead of blocking.
+    such a link led out of the project. A directory on the way is only searched,
+    so one that cannot be listed is no obstacle. A pipe with no writer opens at
+    once instead of blocking.
     """
-    flags |= _O_NOFOLLOW | _O_NONBLOCK
-    fd = os.open(root, flags)
-    for part in Path(path).parts:
+    through = _O_SEARCH | _O_DIRECTORY | _O_NOFOLLOW
+    *folders, name = Path(path).parts or (".",)
+    steps = [(folder, through) for folder in folders]
+    fd = os.open(root, through)
+    for part, how in [*steps, (name, flags | _O_NOFOLLOW | _O_NONBLOCK)]:
         parent = fd
         try:
-            fd = os.open(part, flags, dir_fd=parent)
+            fd = os.open(part, how, dir_fd=parent)
         finally:
             os.close(parent)
     return fd
@@ -499,29 +509,32 @@ def _digest(f: BinaryIO, start: int, end: int) -> str:
 
 
 def fingerprint(root: Path, anchor: str) -> str:
-    """sha256 of the anchored file or line range, or `ABSENT`.
+    """sha256 of the anchored file or line range, or `ABSENT`, or `UNREADABLE`.
 
-    Absent covers a missing file, a link loop, anything that is not a regular file,
-    a range past its end, and a path that now resolves outside `root`: a link
-    planted after the anchor was stored is never followed out of the project, so a
-    file swapped for one reads as a change. Absent too for every file where
-    `_beneath` cannot walk (Windows); `validation` vouches for none there.
+    Absent is a file that is not there, or a range past its end. Unreadable is
+    what is there and was not read: a file this process may not open, anything that
+    is not a regular file, a link loop, and a path that now resolves outside `root`.
+    A link planted after the anchor was stored is never followed out of the
+    project, so a file swapped for one reads as a change. Unreadable too is every
+    file where `_beneath` cannot walk (Windows).
     """
     match = _ANCHOR_RE.fullmatch(anchor)
     if match is None or os.open not in os.supports_dir_fd:
-        return ABSENT
+        return UNREADABLE
     path = _real(root / match["path"])
     if not path.is_relative_to(root):
-        return ABSENT
+        return UNREADABLE
     try:
         with open(path.relative_to(root), "rb", opener=partial(_beneath, root)) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                return ABSENT
+                return UNREADABLE
             if match["start"] is None:
                 return hashlib.file_digest(f, "sha256").hexdigest()
             return _digest(f, int(match["start"]), int(match["end"]))
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):
         return ABSENT
+    except OSError:
+        return UNREADABLE
 
 
 def _fingerprinted(root: Path | None, names: list[str]) -> list[dict]:
@@ -535,23 +548,25 @@ def _fingerprinted(root: Path | None, names: list[str]) -> list[dict]:
 def validation(task: dict, root: Path | None, session: str) -> str:
     """Whether an open task still describes the tree: current, stale or unverified.
 
-    - `stale`: an anchor's file or range changed, appeared or disappeared since
-      the task was last updated.
+    - `stale`: an anchor's file or range changed, appeared, disappeared, or
+      stopped or started being readable since the task was last updated.
     - `current`: every anchor matches; or there are none and `session` — this
       server process — made the last update, so nothing has had a chance to
       change behind it.
     - `unverified`: no anchors, and the last update came from an earlier process;
-      or anchors that cannot be checked, with no root or no safe way to open them.
-      Nothing here can say whether its work happened since.
+      or an anchor that could not be read then and cannot be now; or no root to
+      check anchors in. Nothing here can say whether its work happened since.
 
     The server only fingerprints. A check recorded in a task is never run.
     """
     if not task["anchors"]:
         return "current" if task["session"] == session else "unverified"
-    if root is None or os.open not in os.supports_dir_fd:
+    if root is None:
         return "unverified"
-    changed = any(fingerprint(root, a["anchor"]) != a["fingerprint"] for a in task["anchors"])
-    return "stale" if changed else "current"
+    seen = {(a["fingerprint"], fingerprint(root, a["anchor"])) for a in task["anchors"]}
+    if any(before != after for before, after in seen):
+        return "stale"
+    return "unverified" if (UNREADABLE, UNREADABLE) in seen else "current"
 
 
 def link(blocker: dict, blocked: dict) -> None:

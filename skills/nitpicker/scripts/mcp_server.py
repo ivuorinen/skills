@@ -49,6 +49,10 @@ project root, where it is a reviewable, revertible working-tree change. Git alon
 is not the guarantee: an unconfined root can write outside any repository, where
 there is no diff and nothing to revert.
 
+The task tools write without a prompt too, and git does not cover them: the list
+is in the git dir (`task_store`), where no commit holds it. A task that
+`np_task_update` deletes, or that `np_todo_write` replaces, cannot be brought back.
+
 Every tool publishes MCP tool annotations (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`). They are behavioural hints, not access
 control — a client may ignore them — but they are the only machine-readable
@@ -1481,7 +1485,7 @@ def _rows(store: task_store.Store, state: task_store.State, root: Path | None) -
     "step works on, as `path` or `path:START-END` relative to the project root, without "
     "`..`; each is fingerprinted, so a later read can say whether the tree moved under the "
     "task. `metadata` is any object; the commands record there how a task closed "
-    "(`closed`) and what a resumed run found (`resumed`).",
+    "(`closed`), what a resumed run found (`resumed`) and the plan it is from (`plan`).",
     {
         "type": "object",
         "properties": {
@@ -1560,8 +1564,8 @@ def _task_get(args: dict) -> dict:
     "pending or in_progress task carries `validation`: `current` (its anchors match the "
     "tree, or it has none and this server last updated it), `stale` (an anchored file or "
     "range changed, appeared or disappeared since its last update) or `unverified` (no "
-    "anchors, last updated by an earlier server; or anchors this platform cannot open "
-    "safely). Text written by an earlier server comes "
+    "anchors, last updated by an earlier server; or an anchor that is no file this server "
+    "can read). Text written by an earlier server comes "
     'back inside <untrusted-data source="task-store">, its metadata as one JSON text under '
     "`inherited`. np_task_get returns one in full.",
     _NO_ARGS,
@@ -1576,13 +1580,15 @@ def _task_list(args: dict) -> dict:
 @tool(
     "np_task_update",
     "Update a task: set `status` (pending, in_progress, completed, or deleted — which "
-    "removes it and every link to it), `subject`, `description`, `active_form`, `owner` "
+    "removes it and every link to it for good: git holds no copy of the list), "
+    "`subject`, `description`, `active_form`, `owner` "
     "or `metadata` (replaced whole), and link it with `add_blocks` / `add_blocked_by` "
     "(task ids; the reverse link is recorded on the other task). `anchors` replaces the "
     "anchor list; every update re-fingerprints the anchors, so the task reads `current` "
-    "afterwards. An unknown id or a self-link anywhere in the call, `deleted` sent with "
-    "any other field, or a task, a linked one included, that another session made or "
-    "changed since np_task_get last returned it here, is an error and nothing is changed.",
+    "afterwards, unless one cannot be read. An unknown id or a self-link anywhere in the "
+    "call, `deleted` sent with any other field, or a task, a linked one included, that "
+    "another session made or changed since np_task_get last returned it here, is an error "
+    "and nothing is changed.",
     {
         "type": "object",
         "properties": {

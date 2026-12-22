@@ -403,6 +403,11 @@ def test_text_is_redacted_before_it_is_stored(tmp_path):
 # ── anchors ───────────────────────────────────────────────────────────────────
 
 
+needs_permissions = pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root opens a file of any mode"
+)
+
+
 def test_a_file_swapped_for_a_link_out_of_the_project_reads_as_changed(tmp_path):
     """The link is never followed: what it points at is not the project's file."""
     root, outside = tmp_path / "root", tmp_path / "outside.py"
@@ -413,8 +418,8 @@ def test_a_file_swapped_for_a_link_out_of_the_project_reads_as_changed(tmp_path)
     before = task_store.fingerprint(root, name)
     (root / "app.py").unlink()
     (root / "app.py").symlink_to(outside)
-    assert before != task_store.ABSENT
-    assert task_store.fingerprint(root, name) == task_store.ABSENT
+    assert before not in (task_store.ABSENT, task_store.UNREADABLE)
+    assert task_store.fingerprint(root, name) == task_store.UNREADABLE
     # And a link that already points out is refused as an anchor in the first place.
     with pytest.raises(ValueError, match="outside the project root"):
         task_store.anchors(root, ["app.py"])
@@ -428,7 +433,8 @@ def test_a_link_planted_after_the_containment_check_is_not_followed(tmp_path, mo
     for base in (root, outside):
         (base / "pkg").mkdir(parents=True)
         (base / "pkg" / "app.py").write_text("x\n", encoding="utf-8")
-    assert task_store.fingerprint(root, "pkg/app.py") != task_store.ABSENT
+    before = task_store.fingerprint(root, "pkg/app.py")
+    assert before not in (task_store.ABSENT, task_store.UNREADABLE)
     real = task_store._real
 
     def swapped_once_resolved(path):
@@ -438,7 +444,8 @@ def test_a_link_planted_after_the_containment_check_is_not_followed(tmp_path, mo
         return resolved
 
     monkeypatch.setattr(task_store, "_real", swapped_once_resolved)
-    assert task_store.fingerprint(root, "pkg/app.py") == task_store.ABSENT
+    # The file outside holds the same bytes, so reading it would give the same digest.
+    assert task_store.fingerprint(root, "pkg/app.py") != before
 
 
 def test_without_directory_descriptors_no_anchor_is_opened_or_vouched_for(tmp_path, monkeypatch):
@@ -448,7 +455,7 @@ def test_without_directory_descriptors_no_anchor_is_opened_or_vouched_for(tmp_pa
     monkeypatch.setattr(task_store.os, "supports_dir_fd", set())
     state = {"next_id": 1, "tasks": {}}
     task = task_store.add(state, "s", "t", anchors=["app.py"], root=tmp_path)
-    assert task["anchors"] == [{"anchor": "app.py", "fingerprint": task_store.ABSENT}]
+    assert task["anchors"] == [{"anchor": "app.py", "fingerprint": task_store.UNREADABLE}]
     assert task_store.validation(task, tmp_path, "s") == "unverified"
 
 
@@ -481,9 +488,9 @@ def test_a_link_turned_into_a_loop_reads_as_changed(tmp_path):
     link.unlink()
     link.symlink_to("alias.py")
     assert task_store.validation(task, tmp_path, "s") == "stale"
-    # Anchoring the loop itself is anchoring a file that is not there yet.
+    # The loop itself can be anchored, and is then vouched for by nothing.
     assert task_store.anchors(tmp_path, ["alias.py"]) == names
-    assert task_store.fingerprint(tmp_path, "alias.py") == task_store.ABSENT
+    assert task_store.fingerprint(tmp_path, "alias.py") == task_store.UNREADABLE
 
 
 @pytest.mark.parametrize("given", ["ln/../f.py", "../back/f.py", "x/../f.py", "x/.."])
@@ -514,14 +521,55 @@ def test_an_anchor_name_redaction_would_change_must_be_a_file_that_exists(tmp_pa
     assert task_store.anchors(tmp_path, [unit, "logo@2x.png"]) == [unit, "logo@2x.png"]
 
 
-def test_what_cannot_be_read_fingerprints_as_absent(tmp_path):
+def test_a_directory_is_no_file_and_is_never_vouched_for(tmp_path):
+    """It was `absent` at every read, so a task anchored to one stayed `current`
+    whatever changed in it."""
     (tmp_path / "pkg").mkdir()
-    assert task_store.fingerprint(tmp_path, "pkg") == task_store.ABSENT
-    assert task_store.fingerprint(tmp_path, "") == task_store.ABSENT
+    state = {"next_id": 1, "tasks": {}}
+    task = task_store.add(state, "s", "t", anchors=["pkg"], root=tmp_path)
+    assert task_store.validation(task, tmp_path, "s") == "unverified"
+    for name in ("pkg", ".", ""):
+        assert task_store.fingerprint(tmp_path, name) == task_store.UNREADABLE
+
+
+@needs_permissions
+def test_a_file_that_cannot_be_read_is_told_from_one_that_is_not_there(tmp_path):
+    """Both were `absent`, so a planned file that was written since, and could not
+    be opened, left its task `current`."""
+    state = {"next_id": 1, "tasks": {}}
+    task = task_store.add(state, "s", "t", anchors=["app.py"], root=tmp_path)
+    assert task_store.validation(task, tmp_path, "s") == "current"
+    target = tmp_path / "app.py"
+    target.write_text("x\n", encoding="utf-8")
+    target.chmod(0)
+    assert task_store.validation(task, tmp_path, "s") == "stale"
+    task_store.edit(task, "s", {}, tmp_path)
+    assert task["anchors"] == [{"anchor": "app.py", "fingerprint": task_store.UNREADABLE}]
+    assert task_store.validation(task, tmp_path, "s") == "unverified"
+    target.chmod(0o644)
+    assert task_store.validation(task, tmp_path, "s") == "stale"
+
+
+@needs_permissions
+@pytest.mark.skipif(
+    not (hasattr(os, "O_PATH") or hasattr(os, "O_SEARCH")), reason="needs a search-only open"
+)
+def test_a_file_under_a_directory_that_cannot_be_listed_is_read(tmp_path):
+    """Mode 0111 lets a known name through. Each directory was opened to be read,
+    which that mode refuses, so the file was `absent` before and after an edit."""
+    folder = tmp_path / "pkg"
+    folder.mkdir()
+    (folder / "app.py").write_text("x\n", encoding="utf-8")
+    folder.chmod(0o111)
+    try:
+        found = task_store.fingerprint(tmp_path, "pkg/app.py")
+    finally:
+        folder.chmod(0o755)
+    assert found == hashlib.sha256(b"x\n").hexdigest()
 
 
 @pytest.mark.parametrize("anchor", ["app.py", "app.py:1-1"])
-def test_a_pipe_in_place_of_a_file_is_absent_and_is_not_waited_on(tmp_path, anchor):
+def test_a_pipe_in_place_of_a_file_is_unreadable_and_is_not_waited_on(tmp_path, anchor):
     """Opening one blocks until something writes to it. One such anchor stopped the
     server on every listing, and held the lock when an update met it."""
     os.mkfifo(tmp_path / "app.py")
@@ -532,7 +580,7 @@ def test_a_pipe_in_place_of_a_file_is_absent_and_is_not_waited_on(tmp_path, anch
     )
     reader.start()
     reader.join(timeout=10)
-    assert found == [task_store.ABSENT]
+    assert found == [task_store.UNREADABLE]
 
 
 @pytest.mark.parametrize("end", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"])

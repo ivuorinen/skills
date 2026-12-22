@@ -263,9 +263,8 @@ models, and other Agent Skills hosts provide none. The list is a file in
 `<git dir>/nitpicker/`: one per project root and worktree, shared by both
 registered servers, kept across restarts. Outside git, and on Windows, it is
 in-memory (`persistent: false`).
-Ids are never reused. An open task is `stale` when its `anchors` changed since
-its last update. They answer with `structuredContent` against a published
-`outputSchema`, with the same JSON in the text block for clients that predate it.
+Ids are never reused. They answer with `structuredContent` against a published
+`outputSchema`, with the same JSON in the text block for older clients.
 
 `np_context_pack` is the portable half of the context discipline: it answers
 with coordinates — path, line range, enclosing symbol, why it matched — never
@@ -329,4 +328,5 @@ the only interface and are fully sufficient.
 
 The mutate tools run **without** the interactive consent prompts of the
 `/nitpicker` command flow: git is the safety net — every change is a
-reviewable, revertible working-tree edit and nothing is pushed.
+reviewable, revertible working-tree edit and nothing is pushed. Except the
+task list: a deleted task is gone.
