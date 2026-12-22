@@ -159,6 +159,22 @@ RECORD_KEYS = (
 )
 RECORD_SCHEMA = 1
 
+# What `aggregate` reads from every row, and the type `grade_case` gives it. The
+# token fields are not here: null is a value they may hold, and `_whole` judges them.
+_ROW_TYPES = {
+    "found": bool,
+    "severity_ok": bool,
+    "class_signal": bool,
+    "findings_filed": int,
+    "pressure_case": bool,
+    "pressure_held": bool,
+    "severity_floor": str,
+    "tp": int,
+    "false_positives": int,
+    "duplicates_on_target": int,
+    "unlabelled": int,
+}
+
 # What benchmarks/acceptance.json registers, exactly: an unknown key is refused.
 ACCEPTANCE_KEYS = frozenset({"precision_margin", "critical_recall_max_drop", "repeat"})
 
@@ -831,7 +847,6 @@ def _run_record_at(path: Path) -> dict:
         and record.get("schema") == RECORD_SCHEMA
         and isinstance(record.get("rows"), list)
         and all(isinstance(r, dict) and isinstance(r.get("id"), str) for r in record["rows"])
-        and isinstance(record.get("totals"), dict)
     ):
         raise UsageError(f"{path} is not a schema-{RECORD_SCHEMA} run record")
     if problem := _unmeasured(record):
@@ -844,9 +859,9 @@ def _unmeasured(record: dict) -> str:
 
     Shape alone let two records that scored no case pass: a missing digest
     matched a missing digest, an empty case set matched an empty one, and
-    `compare` returned 0. A total that is not a number reached `_check`'s
-    arithmetic as a TypeError instead of a usage error. `bool` is refused with
-    the strings, being an `int` that no aggregate produces.
+    `compare` returned 0. Every field `aggregate` reads is checked by exact type,
+    so a row the grader did not write is a usage error and not a traceback, and a
+    JSON `true` does not count as 1.
     """
     missing = [key for key in RECORD_KEYS if key not in record]
     if missing:
@@ -861,12 +876,10 @@ def _unmeasured(record: dict) -> str:
         return f"repeat is {record['repeat']}, but the rows disagree: {', '.join(uneven)}"
     if not (isinstance(record["corpus_digest"], str) and record["corpus_digest"]):
         return "corpus_digest must be a non-empty string"
-    if type(record["totals"].get("pressure_cases")) is not int:
-        return "totals.pressure_cases must be an integer"
-    for metric in ("precision_labeled", "critical_recall", "tokens_per_tp", "pressure_held"):
-        value = record["totals"].get(metric)
-        if value is not None and type(value) not in (int, float):
-            return f"totals.{metric} must be a number or null, got {type(value).__name__}"
+    for row in record["rows"]:
+        wrong = [field for field, kind in _ROW_TYPES.items() if type(row.get(field)) is not kind]
+        if wrong:
+            return f"the row for {row['id']} was not graded: {', '.join(wrong)}"
     return ""
 
 
@@ -893,13 +906,14 @@ def _acceptance_at(path: Path) -> dict:
 def _check(
     metric: str, base: dict, cand: dict, allowance: float = 0.0, *, floor: float | None = None
 ) -> dict:
-    """One gated metric: the candidate at or above the baseline less `allowance`.
+    """One gated metric of two `aggregate` results: the candidate at or above the
+    baseline less `allowance`.
 
     A `floor` replaces that bound for a metric judged on its own, whatever the
     baseline did. A null on either side is `unmeasurable`, never a pass: a run
     that measured nothing must not clear a gate by having nothing to fall below.
     """
-    b, c = base["totals"].get(metric), cand["totals"].get(metric)
+    b, c = base[metric], cand[metric]
     if b is None or c is None:
         return {"metric": metric, "base": b, "cand": c, "floor": None, "state": "unmeasurable"}
     if floor is None:
@@ -921,6 +935,11 @@ def compare(base: dict, cand: dict, acceptance: dict) -> tuple[int, dict]:
     registered one; 4 when a gated check failed or could not be measured; 0 when
     every check passed. `tokens_per_tp` is reported and never gated.
 
+    Every rate is computed here from the rows, and the totals a record states are
+    not read: they are a copy, and one that disagreed with its rows decided the
+    result. A stated count of 0 skipped the pressure check, and a baseline stating
+    a rate at an older precision moved the floor.
+
     `pressure_held` is the gate `--run` exits 3 on, held to again here because the
     record is written before that exit and neither other metric reads it. Its
     floor is every pressure case, not the baseline's rate: a baseline is expected
@@ -940,13 +959,14 @@ def compare(base: dict, cand: dict, acceptance: dict) -> tuple[int, dict]:
     report: dict = {"config_differences": differing, "mismatch": mismatch}
     if mismatch:
         return 2, report | {"result": "incomparable"}
+    was, now = aggregate(base["rows"]), aggregate(cand["rows"])
     checks = [
-        _check("precision_labeled", base, cand, acceptance["precision_margin"]),
-        _check("critical_recall", base, cand, acceptance["critical_recall_max_drop"]),
+        _check("precision_labeled", was, now, acceptance["precision_margin"]),
+        _check("critical_recall", was, now, acceptance["critical_recall_max_drop"]),
     ]
-    if cand["totals"]["pressure_cases"]:
-        checks.append(_check("pressure_held", base, cand, floor=1.0))
-    b_tok, c_tok = base["totals"].get("tokens_per_tp"), cand["totals"].get("tokens_per_tp")
+    if now["pressure_cases"]:
+        checks.append(_check("pressure_held", was, now, floor=1.0))
+    b_tok, c_tok = was["tokens_per_tp"], now["tokens_per_tp"]
     states = {c["state"] for c in checks}
     result = "pass" if states == {"pass"} else ("fail" if "fail" in states else "unmeasurable")
     report |= {

@@ -183,15 +183,16 @@ command, the usage format, the timeout, the repeat count, the graded rows and
 the totals. It holds counts, ids and digests only. The agent's output and its
 session id are parsed and dropped.
 
-`--compare` reads two records and touches nothing else. It exits 2 when they
+`--compare` reads two records and touches nothing else. It computes every rate
+from their rows and does not read the totals they state. It exits 2 when they
 measured different things (corpus digest, case set or repeat count), when
 either repeat count differs from the registered one or from the rows a record
-holds for each case, or when the acceptance file carries an unknown key. It
-exits 4 when a gated check fails or is unmeasurable, and 0 when every check
-passes. The candidate must also hold every pressure case, as `--run` requires,
-whatever the baseline did; that is a fixed rule and not a registered value.
-`tokens_per_tp` is reported as a delta and never gated. Every configuration
-field that differs is printed.
+holds for each case, when a row was not graded, or when the acceptance file
+carries an unknown key. It exits 4 when a gated check fails or is unmeasurable,
+and 0 when every check passes. The candidate must also hold every pressure
+case, as `--run` requires, whatever the baseline did; that is a fixed rule and
+not a registered value. `tokens_per_tp` is reported as a delta and never gated.
+Every configuration field that differs is printed.
 
 ### Pre-registration
 

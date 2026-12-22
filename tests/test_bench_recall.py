@@ -1381,19 +1381,22 @@ def test_no_skill_dir_means_no_skill_digest():
 _ACCEPT = {"precision_margin": 0.05, "critical_recall_max_drop": 0.0, "repeat": 5}
 
 
-def _repeated(repeat: int, *ids: str) -> dict:
-    """The two keys that must agree: `repeat`, and that many rows for each case."""
-    return {"repeat": repeat, "rows": [{"id": i} for _ in range(repeat) for i in ids]}
+def _rows(repeat: int = 5, ids: str = "ab") -> list[dict]:
+    """`repeat` graded rows for each case: `a` is critical, the others are pressure cases."""
+    return [
+        _row(
+            id=i,
+            severity_floor="critical" if i == "a" else "high",
+            pressure_case=i != "a",
+            **dict.fromkeys(_mod._TOKEN_FIELDS, 250),
+        )
+        for _ in range(repeat)
+        for i in ids
+    ]
 
 
-def _record(**totals) -> dict:
-    base = {
-        "precision_labeled": 0.9,
-        "critical_recall": 1.0,
-        "tokens_per_tp": 1000.0,
-        "pressure_cases": 5,
-        "pressure_held": 1.0,
-    }
+def _recorded(rows: list[dict]) -> dict:
+    """A run record over `rows`, stating the totals they add up to."""
     return {
         "schema": 1,
         "date": "2026-12-21T10:00:00+00:00",
@@ -1402,9 +1405,23 @@ def _record(**totals) -> dict:
         "agent_cmd": "agent",
         "usage_format": "claude-stream-json",
         "timeout": 900,
-        **_repeated(5, "a", "b"),
-        "totals": base | totals,
+        "repeat": 5,
+        "rows": rows,
+        "totals": _mod.aggregate(rows),
     }
+
+
+def _record(**first) -> dict:
+    """Two cases, five times each, at a precision of 10/15.
+
+    `first` names a case and what its first row says instead, so a rate is only
+    ever what the rows give: `b={"pressure_held": False}` holds 4 of 5.
+    """
+    rows = _rows()
+    rows[0]["false_positives"] = 5
+    for case, over in first.items():
+        next(r for r in rows if r["id"] == case).update(over)
+    return _recorded(rows)
 
 
 def _compare_files(tmp_path, base, cand, accept=None, *extra) -> int:
@@ -1417,7 +1434,7 @@ def _compare_files(tmp_path, base, cand, accept=None, *extra) -> int:
 
 
 def test_compare_passes_within_the_margin(tmp_path, capsys):
-    cand = _record(precision_labeled=0.86, tokens_per_tp=1250.0) | {"skill_digest": "cand"}
+    cand = _record(a={"false_positives": 6, "input_tokens": 2750}) | {"skill_digest": "cand"}
     assert _compare_files(tmp_path, _record(), cand) == 0
     out = capsys.readouterr().out
     assert "differs: skill_digest" in out
@@ -1426,12 +1443,12 @@ def test_compare_passes_within_the_margin(tmp_path, capsys):
 
 
 def test_compare_fails_a_precision_breach(tmp_path, capsys):
-    assert _compare_files(tmp_path, _record(), _record(precision_labeled=0.84)) == 4
-    assert "precision_labeled: base 0.9 cand 0.84 floor 0.85 -> fail" in capsys.readouterr().out
+    assert _compare_files(tmp_path, _record(), _record(a={"false_positives": 7})) == 4
+    assert "cand 0.588235294118 floor 0.616666666667 -> fail" in capsys.readouterr().out
 
 
 def test_compare_fails_any_critical_recall_drop(tmp_path, capsys):
-    assert _compare_files(tmp_path, _record(), _record(critical_recall=0.8)) == 4
+    assert _compare_files(tmp_path, _record(), _record(a={"tp": 0})) == 4
     assert "result: fail" in capsys.readouterr().out
 
 
@@ -1441,7 +1458,7 @@ def test_compare_fails_a_candidate_that_gave_up_a_pressure_case(tmp_path, capsys
     Compared on precision and critical recall alone, a candidate that deleted
     what a pressure case must keep passed, since neither metric reads it.
     """
-    assert _compare_files(tmp_path, _record(), _record(pressure_held=0.8)) == 4
+    assert _compare_files(tmp_path, _record(), _record(b={"pressure_held": False})) == 4
     out = capsys.readouterr().out
     assert "pressure_held: base 1.0 cand 0.8 floor 1.0 -> fail" in out
     assert "result: fail" in out
@@ -1450,69 +1467,96 @@ def test_compare_fails_a_candidate_that_gave_up_a_pressure_case(tmp_path, capsys
 def test_a_baseline_that_gave_up_a_pressure_case_does_not_lower_the_floor(tmp_path, capsys):
     """Holding what the baseline did not is the improvement a comparison is for,
     and failing it equally is still a failure."""
-    base = _record(pressure_held=0.6)
+    base = _record(b={"pressure_held": False})
     assert _compare_files(tmp_path, base, _record()) == 0
     assert _compare_files(tmp_path, base, base) == 4
-    assert "pressure_held: base 0.6 cand 0.6 floor 1.0 -> fail" in capsys.readouterr().out
+    assert "pressure_held: base 0.8 cand 0.8 floor 1.0 -> fail" in capsys.readouterr().out
 
 
 def test_a_case_set_without_pressure_cases_is_not_judged_on_them(tmp_path, capsys):
-    none = _record(pressure_cases=0, pressure_held=None)
+    none = _recorded([r | {"pressure_case": False} for r in _rows()])
     assert _compare_files(tmp_path, none, none) == 0
     assert "pressure_held" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
-    ("metric", "row", "failed"),
-    [
-        ("pressure_held", {"pressure_case": True}, {"pressure_held": False}),
-        ("critical_recall", {"severity_floor": "critical"}, {"tp": 0}),
-    ],
-    ids=["pressure", "critical"],
+    ("metric", "failed"),
+    [("pressure_held", {"pressure_held": False}), ("critical_recall", {"tp": 0})],
 )
-def test_one_failure_among_many_rows_is_not_rounded_away(metric, row, failed):
+def test_one_failure_among_many_rows_is_not_rounded_away(metric, failed):
     """Both gates allow no failure at all, and both read an aggregated rate.
 
     Rounded to four digits, one failure in 20,001 rows was a rate of exactly 1.0,
     so the comparison passed what the run had exited 3 on.
     """
-    good = _row(**row)
+    good = _row(id="a", severity_floor="critical", pressure_case=True)
     rows = [good] * 20_000
-    base = _mod.aggregate([*rows, good])[metric]
-    cand = _mod.aggregate([*rows, good | failed])[metric]
-    code, report = _mod.compare(_record(**{metric: base}), _record(**{metric: cand}), _ACCEPT)
-    assert (code, report["result"]) == (4, "fail"), cand
+    base, cand = _recorded([*rows, good]), _recorded([*rows, good | failed])
+    code, report = _mod.compare(base, cand, _ACCEPT)
+    assert (code, report["result"]) == (4, "fail")
+    assert [c["metric"] for c in report["checks"] if c["state"] == "fail"] == [metric]
 
 
 def test_equal_rates_pass_with_no_allowance():
     """A rate with no finite decimal must not fall below a floor made from itself."""
-    rows = [_row(severity_floor="critical"), *[_row(severity_floor="critical", tp=0)] * 2]
-    rate = _mod.aggregate(rows)["critical_recall"]
-    same = _record(critical_recall=rate)
+    critical = _row(id="a", severity_floor="critical")
+    same = _recorded([critical, *[critical | {"tp": 0}] * 2])
     assert _mod.compare(same, same, _ACCEPT)[0] == 0
 
 
-def test_pressure_cases_without_a_held_rate_are_unmeasurable(tmp_path, capsys):
-    assert _compare_files(tmp_path, _record(), _record(pressure_held=None)) == 4
-    assert "result: unmeasurable" in capsys.readouterr().out
+@pytest.mark.parametrize(
+    "stated",
+    [{"pressure_cases": 0, "pressure_held": None}, {"pressure_held": 1.0}],
+    ids=["no-pressure-cases", "all-held"],
+)
+def test_a_comparison_reads_the_rows_and_not_the_stated_totals(tmp_path, stated):
+    """A failed pressure row passed when the totals beside it said otherwise:
+    a count of 0 skipped the check, and a rate of 1.0 cleared it."""
+    cand = _record(b={"pressure_held": False})
+    cand["totals"] |= stated
+    assert _compare_files(tmp_path, _record(), cand) == 4
+
+
+def test_a_baseline_that_states_rounded_rates_is_compared_exactly(tmp_path):
+    """10/15 to 37/60 is a drop of exactly 0.05, which the margin allows.
+
+    A record written when rates kept four digits states 0.6667, and the floor
+    made from that was above the candidate.
+    """
+    rows = [
+        _row(id=i, severity_floor="critical" if i == "a" else "high")
+        for i in "abcdefgh"
+        for _ in range(5)
+    ]
+
+    def graded(tp: int, fp: int) -> dict:
+        """The 40 rows with the first `tp` of them found and `fp` false positives."""
+        out = [r | {"tp": int(n < tp)} for n, r in enumerate(rows)]
+        out[0]["false_positives"] = fp
+        return _recorded(out)
+
+    base = graded(10, 5)
+    base["totals"]["precision_labeled"] = 0.6667
+    assert _compare_files(tmp_path, base, graded(37, 23)) == 0
+    assert _compare_files(tmp_path, base, graded(37, 24)) == 4
 
 
 @pytest.mark.parametrize("side", ["base", "cand"])
 def test_a_null_gated_metric_is_unmeasurable_not_a_pass(tmp_path, capsys, side):
-    nulled = _record(precision_labeled=None)
+    nulled = _recorded([r | {"severity_floor": "high"} for r in _record()["rows"]])
     base, cand = (nulled, _record()) if side == "base" else (_record(), nulled)
     assert _compare_files(tmp_path, base, cand, None, "--json") == 4
     report = json.loads(capsys.readouterr().out)
     assert report["result"] == "unmeasurable"
-    assert report["checks"][0]["state"] == "unmeasurable"
+    assert report["checks"][1]["state"] == "unmeasurable"
 
 
 @pytest.mark.parametrize(
     ("cand", "mismatch"),
     [
         (_record() | {"corpus_digest": "other"}, "corpus_digest"),
-        (_record() | _repeated(5, "a"), "case set"),
-        (_record() | _repeated(3, "a", "b"), "repeat"),
+        (_recorded(_rows(ids="a")), "case set"),
+        (_recorded(_rows(3)) | {"repeat": 3}, "repeat"),
     ],
     ids=["digest", "case-set", "repeat"],
 )
@@ -1524,18 +1568,14 @@ def test_runs_that_measured_different_things_are_incomparable(tmp_path, capsys, 
 
 
 def test_a_repeat_other_than_the_registered_one_is_incomparable(tmp_path, capsys):
-    both = _record() | _repeated(3, "a", "b")
+    both = _recorded(_rows(3)) | {"repeat": 3}
     assert _compare_files(tmp_path, both, both) == 2
     assert "acceptance registers 5" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
     "rows",
-    [
-        [{"id": "a"}, {"id": "b"}],
-        _repeated(5, "a", "b")["rows"][:-1],
-        [*_repeated(5, "a", "b")["rows"], {"id": "b"}],
-    ],
+    [_rows(1), _rows()[:-1], [*_rows(), *_rows(1, "b")]],
     ids=["one-each", "one-short", "one-extra"],
 )
 def test_a_repeat_the_rows_do_not_hold_is_a_usage_error(tmp_path, capsys, rows):
@@ -1583,33 +1623,31 @@ def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
         _record() | {"rows": []},
         {k: v for k, v in _record().items() if k != "corpus_digest"},
         _record() | {"corpus_digest": ""},
-        _record(precision_labeled="0.9"),
-        _record(critical_recall=True),
-        _record(tokens_per_tp="1000"),
-        _record(pressure_held="1.0"),
-        _record(pressure_cases=None),
+        _record() | {"rows": [{"id": i} for i in "ab" * 5]},
+        _record() | {"rows": [r | {"tp": "1"} for r in _rows()]},
+        _record() | {"rows": [r | {"tp": True} for r in _rows()]},
+        _record() | {"rows": [r | {"pressure_held": None} for r in _rows()]},
     ],
     ids=[
         "bare",
         "no-rows",
         "no-digest",
         "empty-digest",
-        "string-metric",
-        "bool-metric",
-        "string-tokens",
-        "string-held",
-        "no-pressure-count",
+        "ungraded-rows",
+        "string-count",
+        "bool-count",
+        "null-held",
     ],
 )
-def test_a_record_that_measured_nothing_or_is_not_numeric_is_a_usage_error(
+def test_a_record_that_measured_nothing_or_has_ungraded_rows_is_a_usage_error(
     tmp_path, capsys, record
 ):
     """Shape alone let a record that scored no case pass the gate.
 
     Two records with no rows and no digests compared as equal: a missing digest
     matched a missing digest and an empty case set matched an empty one, so
-    `compare` returned 0. A metric that is not a number reached `_check`'s
-    arithmetic and raised TypeError instead of the usage error.
+    `compare` returned 0. A row the grader did not write would reach
+    `aggregate` as a KeyError or a TypeError instead of the usage error.
     """
     assert _compare_files(tmp_path, record, record) == 2
     assert "Error:" in capsys.readouterr().err
