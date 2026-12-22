@@ -50,6 +50,7 @@ explicitly supplied <project_root> that holds no agent instruction files,
 
 import importlib.util
 import json
+import os
 import re
 import sys
 from collections.abc import Iterable
@@ -532,9 +533,11 @@ def _import_findings(
         for lineno, target in _imports(path.read_text(encoding="utf-8", errors="replace")):
             if target.startswith("~"):
                 continue
-            resolved = (path.parent / target).resolve()
+            # Not `Path.resolve`, which raises RuntimeError on a symlink loop before
+            # Python 3.13: a loop is an import that does not resolve, reported below.
+            resolved = Path(os.path.realpath(path.parent / target))
             # Containment first, before `is_file()` and before the read below.
-            # `resolve()` collapses `..` and follows symlinks, so this is the
+            # `realpath` collapses `..` and follows symlinks, so this is the
             # earliest point the real target is known — and the last point
             # before it would be opened. Without it, `@../../outside.md` or an
             # absolute `@/etc/x.md` is read, its own imports are followed, and

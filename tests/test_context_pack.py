@@ -341,6 +341,31 @@ def test_walk_does_not_follow_a_self_referential_directory_symlink(tmp_path):
     assert {p.name for p in cp._walk(tmp_path)} == {"a.py", "b.py"}
 
 
+@pytest.mark.parametrize("paths", [[], ["app.py"], ["loop.md"]], ids=["all", "beside", "loop"])
+@pytest.mark.parametrize(
+    ("mode", "changed_only", "expected"),
+    [
+        ("inventory", False, {"app.py"}),
+        ("symbols", False, {"app.py"}),
+        ("symbols", True, {"app.py"}),
+        ("evidence", False, {"app.py"}),
+        # The link is a change of its own, and git shows where it points.
+        ("diff", False, {"app.py", "loop.md"}),
+    ],
+)
+@pytest.mark.usefixtures("resolve_before_313")
+def test_a_symlink_loop_does_not_stop_a_pack(tmp_path, mode, changed_only, expected, paths):
+    """`Path.resolve` raises RuntimeError on a loop before Python 3.13, so one such
+    link anywhere in a repository failed the pack for all of it."""
+    root = _repo(tmp_path, {"app.py": "def pay():\n    return 1\n"})
+    (root / "app.py").write_text("def pay():\n    return 2\n", encoding="utf-8")
+    (root / "loop.md").symlink_to("loop.md")
+    subprocess.run(["git", "add", "loop.md"], cwd=root, check=True)
+    pack = cp.build(root=root, goal="pay", mode=mode, changed_only=changed_only, paths=paths)
+    found = {row["path"] for row in (*pack["candidates"], *pack["files"])}
+    assert found == (expected & set(paths) if paths else expected)
+
+
 def test_scoped_refuses_a_path_escaping_the_root(tmp_path):
     with pytest.raises(cp.PackError, match="escapes the project root"):
         cp._scoped(tmp_path, [], ["../elsewhere"])

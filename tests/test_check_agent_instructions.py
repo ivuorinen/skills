@@ -459,6 +459,15 @@ class TestImports:
         assert f["severity"] == "High"
         assert blocking is True, "a rule that silently never loads is not a warning"
 
+    @pytest.mark.usefixtures("resolve_before_313")
+    def test_an_import_of_a_symlink_loop_is_a_missing_target(self, tmp_path):
+        """`Path.resolve` raises RuntimeError on a loop before Python 3.13, so the
+        whole check failed and no other file was judged."""
+        (tmp_path / "loop.md").symlink_to("loop.md")
+        (tmp_path / "CLAUDE.md").write_text("# C\n\n@loop.md\n", encoding="utf-8")
+
+        assert self._codes(tmp_path) == ["dangling_import"]
+
     def test_a_resolving_import_is_not_a_finding(self, tmp_path):
         """An import that resolves is ordinary composition and must stay silent."""
         (tmp_path / "docs").mkdir()

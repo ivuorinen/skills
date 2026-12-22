@@ -468,6 +468,15 @@ def _language(path: Path) -> str:
     return LANGUAGES.get(path.suffix.lower(), path.suffix.lstrip(".") or "none")
 
 
+def _real(path: Path) -> Path:
+    """`path` with every link followed.
+
+    Not `Path.resolve`, which raises RuntimeError on a symlink loop before Python
+    3.13. A loop is one file that cannot be read, and no reason to fail the pack.
+    """
+    return Path(os.path.realpath(path))
+
+
 def _read(path: Path, root: Path) -> tuple[str | None, bool]:
     """`(text, oversize)`; text is None when unreadable, not text, too large, or outside `root`.
 
@@ -482,7 +491,7 @@ def _read(path: Path, root: Path) -> tuple[str | None, bool]:
     contents under an in-repo path. `skill-safety` and `deps` exist to audit
     untrusted third-party trees, which are exactly the ones likely to carry a
     hostile symlink and the ones where a plausible in-repo path in a pack draws
-    no attention. `.resolve()` collapses the link before the test.
+    no attention. `_real` collapses the link before the test.
 
     Decoded as `utf-8-sig` rather than `utf-8`: a BOM left in place survives as
     a leading `\\ufeff`, which makes `ast.parse` raise and stops the regex
@@ -506,7 +515,7 @@ def _read(path: Path, root: Path) -> tuple[str | None, bool]:
     the bytes are now decoded here rather than by `read_text`.
     """
     try:
-        if not path.resolve().is_relative_to(root):
+        if not _real(path).is_relative_to(root):
             return None, False
         if path.stat().st_size > MAX_READ_BYTES:
             return None, True
@@ -548,7 +557,7 @@ def _line_count(path: Path, root: Path) -> int | None:
     newlines alone reported a one-line file without one as empty.
     """
     try:
-        if not path.resolve().is_relative_to(root):
+        if not _real(path).is_relative_to(root):
             return None
         count, last = 0, b"\n"
         with path.open("rb") as handle:
@@ -566,11 +575,11 @@ def _scoped(root: Path, files: list[Path], paths: list[str]) -> list[Path]:
         return files
     prefixes: list[Path] = []
     for raw in paths:
-        resolved = (root / raw).resolve()
-        if not resolved.is_relative_to(root.resolve()):
+        resolved = _real(root / raw)
+        if not resolved.is_relative_to(_real(root)):
             raise PackError(f"path escapes the project root: {raw}")
         prefixes.append(resolved)
-    return [f for f in files if any(f.resolve().is_relative_to(p) for p in prefixes)]
+    return [f for f in files if any(_real(f).is_relative_to(p) for p in prefixes)]
 
 
 # --------------------------------------------------------------------------- symbols
@@ -767,7 +776,7 @@ def _diff(root: Path, files: list[Path], pack: Pack, base: str) -> None:
     change breaks — which a hunk's enclosing symbol names and a file dump does
     not.
     """
-    scope = {f.resolve() for f in files}
+    scope = {_real(f) for f in files}
     # `--no-prefix` because the a/ and b/ prefixes are not fixed: a user with
     # `diff.mnemonicPrefix` set gets c/ and w/ instead, and a parser keyed to
     # `+++ b/` silently returns zero hunks on their machine. `--relative`
@@ -818,7 +827,7 @@ def _diff(root: Path, files: list[Path], pack: Pack, base: str) -> None:
         # A deleted file has no post-image, so its hunks are attributed to the
         # pre-image path — the file the reader has to look at in `base`.
         target = current if current is not None else previous
-        if not hunk or target is None or target.resolve() not in scope:
+        if not hunk or target is None or _real(target) not in scope:
             continue
         first = int(hunk.group(1))
         count = int(hunk.group(2)) if hunk.group(2) else 1
@@ -1060,7 +1069,7 @@ def build(
     # check let a hostile value through whenever the mode happened not to use it,
     # and would silently reopen the hole the next time a mode started using it.
     base = _rev(base)
-    root = root.resolve()
+    root = _real(root)
     if not root.is_dir():
         raise PackError(f"not a directory: {root}")
 
@@ -1073,8 +1082,8 @@ def build(
     else:
         files = _tracked_files(root, unlistable)
         if changed_only:
-            changed = {f.resolve() for f in _changed_files(root, base)}
-            files = [f for f in files if f.resolve() in changed]
+            changed = {_real(f) for f in _changed_files(root, base)}
+            files = [f for f in files if _real(f) in changed]
     files = _scoped(root, files, paths or [])
 
     pack = Pack(mode=mode, goal=goal)

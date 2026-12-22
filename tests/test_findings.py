@@ -379,6 +379,15 @@ def test_location_fingerprint_returns_none_rather_than_raising(tmp_path, spec):
     assert findings.location_fingerprint(repo, spec) is None
 
 
+@pytest.mark.usefixtures("resolve_before_313")
+def test_location_fingerprint_returns_none_for_a_symlink_loop(tmp_path):
+    """`Path.resolve` raises RuntimeError on one before Python 3.13, so a finding
+    located at such a link could not be filed."""
+    repo, _ = _repo_with_store(tmp_path, SOURCE)
+    (repo / "loop.py").symlink_to("loop.py")
+    assert findings.location_fingerprint(repo, "loop.py:1") is None
+
+
 @pytest.mark.parametrize("brk", ["\x0c", "\x1c", "\u2028", "\x85"])
 def test_location_fingerprint_numbers_lines_by_newline_only(tmp_path, brk):
     """audit-3837502b: `splitlines()` also breaks on form feeds, \\x1c-\\x1e and
