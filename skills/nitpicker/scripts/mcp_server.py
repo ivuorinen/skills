@@ -62,6 +62,7 @@ stdout carries ONLY JSON-RPC frames; backing functions must never print to it
 (they write warnings to stderr). `tests/test_mcp_server.py` pins this.
 """
 
+import functools
 import json
 import os
 import re
@@ -1349,7 +1350,6 @@ _TASK_STATUSES = task_store.STATUSES
 # Stamped on every task this process writes, so a later process can tell the
 # tasks it inherited from the ones it is working.
 _SESSION = secrets.token_hex(8)
-_MEMORY_TASKS = task_store.Store(None)
 _ID_LIST = {"type": "array", "items": {"type": "string"}}
 _TASK_OUT = {
     "type": "object",
@@ -1407,20 +1407,28 @@ _TODO_ITEM = {
 }
 
 
-def _tasks() -> tuple[task_store.Store, Path | None]:
-    """This call's task list and the root its anchors resolve against.
+@functools.cache
+def _task_list_store() -> task_store.Store:
+    """This process's one task list: chosen by the first task call, then kept.
 
-    The list is the file in the allowed root's git dir, else memory. Resolved on
-    every call rather than once, because the allowed root is: a server whose
-    root cannot be resolved still tracks tasks, in memory and without anchors,
-    where the findings tools would refuse to run at all.
+    The file in the allowed root's git dir, else memory: a server whose root
+    cannot be resolved still tracks tasks, where the findings tools would refuse
+    to run at all. Never chosen again, because both lists count ids from 1. One
+    git timeout moved a run to the other list, and the id of a task made there
+    named a different task once git answered.
     """
     try:
-        root = _allowed_root()
+        return task_store.Store(task_store.locate(_allowed_root()))
     except ValueError:
-        return _MEMORY_TASKS, None
-    path = task_store.locate(root)
-    return (_MEMORY_TASKS if path is None else task_store.Store(path)), root
+        return task_store.Store(None)
+
+
+def _tasks() -> tuple[task_store.Store, Path | None]:
+    """The task list and the root its anchors resolve against, None when there is none."""
+    try:
+        return _task_list_store(), _allowed_root()
+    except ValueError:
+        return _task_list_store(), None
 
 
 def _carried(value: Any) -> Any:
@@ -1437,16 +1445,16 @@ def _carried(value: Any) -> Any:
 def _shown(task: dict, root: Path | None, keys: tuple[str, ...] | None = None) -> dict:
     """`task` as a result returns it: `keys` of it, or all of it.
 
-    A task an earlier process last updated has its text fenced: that session
-    could have been steered into writing a directive into a task, and a restart
-    must not turn the directive into an instruction. An open task carries
-    `validation`, so a resumed run knows which steps to re-check first.
+    A text field another process wrote is fenced, whoever updated the task since:
+    that session could have been steered into writing a directive into it, and
+    neither a restart nor a status change must turn the directive into an
+    instruction. An open task carries `validation`, so a resumed run knows which
+    steps to re-check first.
     """
-    shown = {k: task[k] for k in keys or task}
-    if task["session"] != _SESSION:
-        for key in task_store.TEXT_FIELDS:
-            if key in shown:
-                shown[key] = _carried(shown[key])
+    shown = {k: task[k] for k in keys or task if k != "authors"}
+    for key in task_store.TEXT_FIELDS:
+        if key in shown and task["authors"][key] != _SESSION:
+            shown[key] = _carried(shown[key])
     if shown.get("status") in ("pending", "in_progress"):
         shown["validation"] = task_store.validation(task, root, _SESSION)
     return shown
@@ -1466,7 +1474,8 @@ def _rows(store: task_store.Store, state: task_store.State, root: Path | None) -
     "TaskCreate does. `active_form` is the present-continuous label to show while the "
     "task is in progress ('Applying the security lens'). `anchors` names the files the "
     "step works on, as `path` or `path:START-END` relative to the project root; each is "
-    "fingerprinted, so a later read can say whether the tree moved under the task.",
+    "fingerprinted, so a later read can say whether the tree moved under the task. "
+    "`metadata` keys are labels (letters, digits, `_`, `.`, `-`); text goes in the values.",
     {
         "type": "object",
         "properties": {
@@ -1681,8 +1690,8 @@ def _todo_write(args: dict) -> dict:
                 status=todo["status"],
                 origin="todo",
             )
-        rows = _rows(store, state, root)
-    return rows
+    # After the block: leaving it drops expired tasks from `state`.
+    return _rows(store, state, root)
 
 
 def _scrub(exc: Exception) -> str:

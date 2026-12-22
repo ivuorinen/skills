@@ -64,13 +64,19 @@ _FIELDS: dict[str, type] = {
     "session": str,
     "anchors": list,
     "origin": str,
+    "authors": dict,
 }
 # Which tool made a task: `np_todo_write` replaces only the entries it made.
 ORIGINS = ("task", "todo")
 _ID_RE = re.compile(r"[1-9][0-9]*")
 # The fields a caller writes free text into: each is redacted before it is
-# stored, and fenced when a later process reads it back.
+# stored, and fenced when a process other than its author reads it back. `authors`
+# holds the session that wrote each one, apart from `session`, which any update
+# stamps: a status change is no evidence about text it did not touch.
 TEXT_FIELDS = ("subject", "description", "active_form", "owner", "metadata")
+# A metadata key is a label, `closed` or `resumed`, and not text: it is stored and
+# shown as it is, so it can be neither redacted nor fenced.
+_KEY_RE = re.compile(r"[A-Za-z0-9_.-]{1,40}")
 # The listing row: what a caller scans to pick the next step, no bodies.
 # `metadata` rides along because it is where a run records how each task closed
 # (`_audit-coverage.md`'s `metadata.closed`). Without it the readback before
@@ -143,6 +149,29 @@ def redacted(value: Any) -> Any:
     return value
 
 
+def _keys(value: Any) -> Generator[str, None, None]:
+    """Every object key in `value`, at any depth."""
+    if isinstance(value, dict):
+        yield from value
+        value = [*value.values()]
+    if isinstance(value, list):
+        for item in value:
+            yield from _keys(item)
+
+
+def _labelled(metadata: dict) -> dict:
+    """`metadata`, or a ValueError when a key in it is not a label.
+
+    The message does not quote the key: it may be the credential.
+    """
+    if any(not _KEY_RE.fullmatch(k) or findings.redact(k) != k for k in _keys(metadata)):
+        raise ValueError(
+            "metadata keys must be labels: 1 to 40 letters, digits, '_', '.' or '-', "
+            "and no credential. Put text in the value."
+        )
+    return metadata
+
+
 def _empty() -> State:
     return {"next_id": 1, "tasks": {}}
 
@@ -158,6 +187,10 @@ def _aware(value: str) -> bool:
         return datetime.fromisoformat(value).tzinfo is not None
     except ValueError:
         return False
+
+
+def _is_id(raw: Any) -> bool:
+    return isinstance(raw, str) and _ID_RE.fullmatch(raw) is not None
 
 
 def _is_anchor(raw: Any) -> bool:
@@ -176,12 +209,16 @@ def _is_task(raw: Any, next_id: int) -> bool:
         return False
     if raw["status"] not in STATUSES or raw["origin"] not in ORIGINS:
         return False
-    if not _ID_RE.fullmatch(raw["id"]):
+    if not all(_is_id(i) for i in (raw["id"], *raw["blocks"], *raw["blocked_by"])):
         return False
     if not all(_is_anchor(a) for a in raw["anchors"]):
         return False
+    if any(not isinstance(raw["authors"].get(field), str) for field in TEXT_FIELDS):
+        return False
+    if not all(_KEY_RE.fullmatch(k) for k in _keys(raw["metadata"])):
+        return False
     # An id at or past next_id would be handed out again.
-    return int(raw["id"]) < next_id and _aware(raw["updated"])
+    return int(raw["id"]) < next_id and _aware(raw["created"]) and _aware(raw["updated"])
 
 
 def _parse(path: Path, raw: Any) -> State:
@@ -305,12 +342,13 @@ def add(
         "owner": "",
         "blocks": [],
         "blocked_by": [],
-        "metadata": redacted(metadata or {}),
+        "metadata": redacted(_labelled(metadata or {})),
         "created": stamp,
         "updated": stamp,
         "session": session,
         "anchors": _fingerprinted(root, anchors or []),
         "origin": origin,
+        "authors": dict.fromkeys(TEXT_FIELDS, session),
     }
     state["next_id"] += 1
     state["tasks"][task["id"]] = task
@@ -330,8 +368,12 @@ def edit(
     caller updating it is the one vouching for the tree as it now is. `anchors`
     replaces the list when given.
     """
+    _labelled(changes.get("metadata", {}))
     for key, value in changes.items():
-        task[key] = redacted(value) if key in TEXT_FIELDS else value
+        if key in TEXT_FIELDS:
+            value = redacted(value)
+            task["authors"][key] = session
+        task[key] = value
     names = [a["anchor"] for a in task["anchors"]] if anchors is None else anchors
     task["anchors"] = _fingerprinted(root, names)
     task["updated"], task["session"] = now(), session
@@ -358,8 +400,10 @@ def _anchor(root: Path, text: str) -> str:
     start, end = match["start"], match["end"]
     if start is not None and not 1 <= int(start) <= int(end):
         raise ValueError(f"anchor {text!r}: lines count from 1 and START must not pass END")
-    path = (root / match["path"]).resolve()
-    if not path.is_relative_to(root):
+    # Stored as the path given and not as what it resolves to, so a link moved to
+    # another file reads as a change. Both must stay inside the root.
+    path = Path(os.path.normpath(root / match["path"]))
+    if not (path.is_relative_to(root) and path.resolve().is_relative_to(root)):
         raise ValueError(f"anchor {text!r} is outside the project root")
     rel = path.relative_to(root).as_posix()
     return rel if start is None else f"{rel}:{start}-{end}"

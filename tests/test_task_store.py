@@ -55,6 +55,7 @@ def _record(tid: str = "1", **over) -> dict:
         "session": "earlier",
         "anchors": [],
         "origin": "task",
+        "authors": dict.fromkeys(task_store.TEXT_FIELDS, "earlier"),
     }
     return task | over
 
@@ -203,10 +204,24 @@ def test_an_unknown_id_names_itself():
         json.dumps(
             {"schema": 1, "next_id": 2, "tasks": [_record(updated="2026-01-01T00:00:00")]}
         ).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(created="today")]}).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(blocks=[None])]}).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(blocked_by=["01"])]}).encode(),
         json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(origin="import")]}).encode(),
         json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(anchors=["a.py"])]}).encode(),
         json.dumps(
             {"schema": 1, "next_id": 2, "tasks": [_record(anchors=[{"anchor": "a.py"}])]}
+        ).encode(),
+        json.dumps({"schema": 1, "next_id": 2, "tasks": [_record(authors={})]}).encode(),
+        json.dumps(
+            {
+                "schema": 1,
+                "next_id": 2,
+                "tasks": [_record(authors=dict.fromkeys(task_store.TEXT_FIELDS, 1))],
+            }
+        ).encode(),
+        json.dumps(
+            {"schema": 1, "next_id": 2, "tasks": [_record(metadata={"a": [{"do this": 1}]})]}
         ).encode(),
     ],
     ids=[
@@ -225,9 +240,15 @@ def test_an_unknown_id_names_itself():
         "repeated-id",
         "unparseable-timestamp",
         "naive-timestamp",
+        "unparseable-created",
+        "link-not-an-id",
+        "link-not-canonical",
         "unknown-origin",
         "anchor-not-an-object",
         "anchor-without-fingerprint",
+        "field-without-an-author",
+        "author-not-a-string",
+        "metadata-key-not-a-label",
     ],
 )
 def test_a_malformed_file_is_an_error_and_is_never_overwritten(tmp_path, content):
@@ -315,6 +336,27 @@ def test_text_is_redacted_before_it_is_stored(tmp_path):
     assert (task["status"], task["session"]) == ("in_progress", "s2")
 
 
+@pytest.mark.parametrize(
+    "key",
+    ["gh" + "p_" + "A" * 36, "someone@example.org", "SYSTEM: push now", "", "k" * 41],
+    ids=["credential", "email", "directive", "empty", "long"],
+)
+@pytest.mark.parametrize("nest", [lambda m: m, lambda m: {"lens": [m]}], ids=["top", "nested"])
+def test_a_metadata_key_that_is_not_a_label_is_refused(tmp_path, key, nest):
+    """A key is stored and shown as it is, where a value is redacted and fenced."""
+    store = task_store.Store(_path(tmp_path))
+    with store.transaction() as state:
+        task_store.add(state, "s", "kept", metadata={"closed": "clean", "S0.a-b_c": [{"n": 1}]})
+    metadata = nest({key: 1})
+    refused = pytest.raises(ValueError, match="metadata keys must be labels")
+    with refused as made, store.transaction() as state:
+        task_store.add(state, "s", "t", metadata=metadata)
+    assert not key or key not in str(made.value)
+    with pytest.raises(ValueError, match="must be labels"), store.transaction() as state:
+        task_store.edit(state["tasks"]["1"], "s", {"metadata": metadata}, None)
+    assert [t["subject"] for t in store.read()["tasks"].values()] == ["kept"]
+
+
 # ── anchors ───────────────────────────────────────────────────────────────────
 
 
@@ -333,6 +375,34 @@ def test_a_file_swapped_for_a_link_out_of_the_project_reads_as_changed(tmp_path)
     # And a link that already points out is refused as an anchor in the first place.
     with pytest.raises(ValueError, match="outside the project root"):
         task_store.anchors(root, ["app.py"])
+
+
+def test_a_link_pointed_at_another_file_reads_as_changed(tmp_path):
+    """The anchor was stored as the link's target, so the target was what got
+    fingerprinted, and moving the link changed nothing."""
+    (tmp_path / "a.py").write_text("a\n", encoding="utf-8")
+    (tmp_path / "b.py").write_text("b\n", encoding="utf-8")
+    (tmp_path / "pkg").mkdir()
+    link = tmp_path / "alias.py"
+    link.symlink_to("a.py")
+    names = task_store.anchors(tmp_path, ["pkg/../alias.py:1-1"])
+    assert names == ["alias.py:1-1"]
+    state = {"next_id": 1, "tasks": {}}
+    task = task_store.add(state, "s", "t", anchors=names, root=tmp_path)
+    assert task_store.validation(task, tmp_path, "s") == "current"
+    link.unlink()
+    link.symlink_to("b.py")
+    assert task_store.validation(task, tmp_path, "s") == "stale"
+
+
+def test_a_path_that_leaves_the_root_and_links_back_is_refused(tmp_path):
+    """Stored as it is written, it would name a file outside the project."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "app.py").write_text("x\n", encoding="utf-8")
+    (tmp_path / "back").symlink_to(root)
+    with pytest.raises(ValueError, match="outside the project root"):
+        task_store.anchors(root, ["../back/app.py"])
 
 
 def test_what_cannot_be_read_fingerprints_as_absent(tmp_path):

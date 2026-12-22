@@ -29,7 +29,7 @@ This command writes no findings file: it changes code, not the findings store, a
 
 ## Process
 
-Work these steps in order. Copy every plan task into the task list before Step 2 begins (one tracker entry per task, with the task's `files:` as its `anchors` where the tracker takes them); no task is silently dropped.
+Work these steps in order. Copy every plan task into the task list before Step 2 begins: read the list first, reuse the open entry whose subject matches a plan task, and create one for each task that has none (with the task's `files:` as its `anchors` where the tracker takes them). No task is silently dropped, and none is listed twice.
 
 ### Step 1 — Setup
 
