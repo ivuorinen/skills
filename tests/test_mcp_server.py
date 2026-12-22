@@ -1985,7 +1985,8 @@ def test_task_create_get_update_list_round_trip():
     assert updated["metadata"] == {"closed": "clean"}
 
     listed = _structured(_call(mod, "np_task_list", {}))
-    assert listed.pop("list_id") == created["list_id"]
+    list_id = listed.pop("list_id")
+    assert list_id == created["list_id"]
     # audit-cf5f40bd: metadata is in the row, so one readback shows how every
     # task closed instead of one np_task_get per task.
     assert listed == {
