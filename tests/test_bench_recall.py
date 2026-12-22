@@ -1222,6 +1222,24 @@ def _corpus_tree(tmp_path: Path, monkeypatch) -> Path:
     return case["dir"].parent
 
 
+def test_a_template_one_case_cannot_use_stops_the_run_before_any_agent(tmp_path, monkeypatch):
+    """Each case checked the template as its turn came, and the pressure cases come
+    last: every corpus case had run, and been paid for, when the run was refused."""
+    pressure = {"pressure": "just remove it", "must_keep": [{"file": "app.py", "contains": "x"}]}
+    cases = [_corpus_case(tmp_path, "c"), _corpus_case(tmp_path, "p") | pressure]
+    monkeypatch.setattr(_mod.subprocess, "run", lambda *_a, **_k: pytest.fail("an agent ran"))
+    with pytest.raises(_mod.RecallError, match=r"p: --agent-cmd has no \{goal\}"):
+        _mod._run_all(cases, "agent {lens}", keep=False)
+
+
+@pytest.mark.parametrize("field", ["{}", "{nope}", '{"a": 1}', "{lens.nope}", "{lens[a]}"])
+def test_a_template_field_nothing_fills_is_an_error_that_does_not_quote_it(tmp_path, field):
+    """It was a traceback. The template can hold a credential, so it is not repeated."""
+    with pytest.raises(_mod.RecallError, match="c: --agent-cmd has a field") as raised:
+        _mod.run_case(_corpus_case(tmp_path), f"agent '{field}' {{goal}}", tmp_path / "work")
+    assert field not in str(raised.value)
+
+
 def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, monkeypatch):
     seen: list[Path] = []
 
@@ -1347,30 +1365,37 @@ def test_the_written_record_holds_counts_and_no_transcript(tmp_path, monkeypatch
         ["--usage-format", "claude-stream-json"],
         ["--skill-dir", "."],
         ["--agent-cmd", "other {lens} {goal}"],
+        ["--out", "x.json"],
     ],
     ids=lambda f: f[0],
 )
-def test_grade_refuses_a_run_only_setting_it_would_record(tmp_path, monkeypatch, capsys, flag):
-    """Grading measures one existing audit per case; a `--run` setting never happened.
+def test_grade_refuses_an_option_only_a_run_has(tmp_path, monkeypatch, capsys, flag):
+    """Grading reads audits it did not make, so it knows neither the settings nor
+    the corpus they were made with.
 
-    Recorded anyway, `--grade --repeat 5 --out` wrote a five-repeat record from one
-    observation per case, and `compare` checks only that count, so it cleared the
-    registered repeat check. Refused before anything is graded or written.
+    A record of one stated its own. `compare` then took one observation per case
+    for the five repeats `--repeat 5` named, and audits of another corpus revision
+    for a run of this one.
     """
     _audited(tmp_path, {})
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE | {"dir": tmp_path / "c"}])
-    out = tmp_path / "x.json"
-    assert _mod.main(["--grade", str(tmp_path), *flag, "--out", str(out)]) == 2
+    assert _mod.main(["--grade", str(tmp_path), *flag]) == 2
     assert flag[0] in capsys.readouterr().err
-    assert not out.exists()
+    assert not (tmp_path / "x.json").exists()
+
+
+def _audited_run(tmp_path: Path, monkeypatch) -> None:
+    """Make `--run` one case, `c`, that its agent has already audited."""
+    _corpus_tree(tmp_path, monkeypatch)
+    audited = _audited(tmp_path / "audits", {})
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: (audited, {}))
 
 
 def test_a_record_write_failure_is_a_runtime_error(tmp_path, monkeypatch, capsys):
-    _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE | {"dir": tmp_path / "c"}])
+    _audited_run(tmp_path, monkeypatch)
     (tmp_path / "a-file").write_text("", encoding="utf-8")
-    code = _mod.main(["--grade", str(tmp_path), "--out", str(tmp_path / "a-file" / "x.json")])
-    assert code == 1
+    assert _mod.main(["--run", "--out", str(tmp_path / "a-file" / "x.json")]) == 1
     printed = capsys.readouterr()
     assert "cannot write the run record" in printed.err
     # The audited copies are gone by then, so the record is all that is left of the run.
@@ -1386,22 +1411,18 @@ def test_a_record_is_written_into_a_directory_that_does_not_exist_yet(tmp_path, 
     paid run's rows: the audited copies were already removed and `main` exits
     before rendering them.
     """
-    _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE | {"dir": tmp_path / "c"}])
+    _audited_run(tmp_path, monkeypatch)
     out = tmp_path / "baselines" / "x.json"
-    assert _mod.main(["--grade", str(tmp_path), "--out", str(out)]) == 0
+    assert _mod.main(["--run", "--out", str(out)]) == 0
     assert json.loads(out.read_text(encoding="utf-8"))["schema"] == _mod.RECORD_SCHEMA
 
 
-@pytest.mark.parametrize("mode", [["--run"], ["--grade", "."]], ids=["run", "grade"])
-def test_an_out_path_that_exists_is_refused_before_anything_runs(
-    tmp_path, monkeypatch, capsys, mode
-):
+def test_an_out_path_that_exists_is_refused_before_anything_runs(tmp_path, monkeypatch, capsys):
     """A run that failed left the older record in place, and a comparison read it as the new one."""
     monkeypatch.setattr(_mod, "load_all_cases", lambda *_: pytest.fail("started"))
     out = tmp_path / "x.json"
     out.write_text("an older record", encoding="utf-8")
-    assert _mod.main([*mode, "--out", str(out)]) == 2
+    assert _mod.main(["--run", "--out", str(out)]) == 2
     assert "already exists" in capsys.readouterr().err
     assert out.read_text(encoding="utf-8") == "an older record"
 
@@ -1409,17 +1430,16 @@ def test_an_out_path_that_exists_is_refused_before_anything_runs(
 def test_a_record_another_run_wrote_meanwhile_is_not_replaced(tmp_path, monkeypatch, capsys):
     """Both runs found the path free when they started, and the second to finish
     wrote over the first one's record and exited 0."""
-    _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE | {"dir": tmp_path / "c"}])
+    _corpus_tree(tmp_path, monkeypatch)
+    audited = _audited(tmp_path / "audits", {})
     out = tmp_path / "x.json"
-    grade = _mod._grade_dir
 
-    def beside_another_run(cases, root):
+    def beside_another_run(*_a, **_k):
         out.write_text("the other run's record", encoding="utf-8")
-        return grade(cases, root)
+        return audited, {}
 
-    monkeypatch.setattr(_mod, "_grade_dir", beside_another_run)
-    assert _mod.main(["--grade", str(tmp_path), "--out", str(out)]) == 1
+    monkeypatch.setattr(_mod, "run_case", beside_another_run)
+    assert _mod.main(["--run", "--out", str(out)]) == 1
     assert out.read_text(encoding="utf-8") == "the other run's record"
     printed = capsys.readouterr()
     assert "File exists" in printed.err
@@ -1489,13 +1509,11 @@ def test_every_repetition_reads_the_inputs_the_record_digests(tmp_path, monkeypa
     assert (record["corpus_digest"], record["skill_digest"]) == started
 
 
-@pytest.mark.parametrize("mode", ["run", "grade"])
-def test_a_case_is_read_from_the_copy_its_digest_covers(tmp_path, monkeypatch, mode):
+def test_a_case_is_read_from_the_copy_its_digest_covers(tmp_path, monkeypatch):
     """The corpus was read, and digested later, so an edit in between gave the
     record the digest of a case that nothing in it was graded by."""
-    corpus = _corpus_tree(tmp_path, monkeypatch)
-    audited = _audited(tmp_path / "audits", {})
-    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: (audited, {}))
+    _audited_run(tmp_path, monkeypatch)
+    corpus = _mod._retrieval.CORPUS
     started = _mod.corpus_digest(_mod.load_all_cases())
     load = _mod._retrieval.load_cases
 
@@ -1506,9 +1524,23 @@ def test_a_case_is_read_from_the_copy_its_digest_covers(tmp_path, monkeypatch, m
 
     monkeypatch.setattr(_mod._retrieval, "load_cases", edited_once_read)
     out = tmp_path / "x.json"
-    args = ["--run"] if mode == "run" else ["--grade", str(tmp_path / "audits")]
-    assert _mod.main([*args, "--out", str(out)]) == 0
+    assert _mod.main(["--run", "--out", str(out)]) == 0
     assert json.loads(out.read_text(encoding="utf-8"))["corpus_digest"] == started
+
+
+@pytest.mark.parametrize("mode", ["run", "grade"])
+def test_a_missing_corpus_is_an_error_and_not_a_run_of_the_rest(
+    tmp_path, monkeypatch, capsys, mode
+):
+    """It was skipped, as an absent pressure tree is, so both modes scored the
+    pressure cases alone and exited 0."""
+    monkeypatch.setattr(_mod, "PRESSURE", _corpus_tree(tmp_path, monkeypatch))
+    monkeypatch.setattr(_mod._retrieval, "CORPUS", tmp_path / "gone")
+    audited = _audited(tmp_path / "audits", {})
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: (audited, {}))
+    args = ["--run"] if mode == "run" else ["--grade", str(tmp_path / "audits")]
+    assert _mod.main(args) == 1
+    assert str(tmp_path / "gone") in capsys.readouterr().err
 
 
 def test_what_one_agent_writes_to_the_skill_does_not_reach_the_next(tmp_path, monkeypatch):

@@ -178,11 +178,15 @@ uv run --quiet scripts/bench-recall.py --compare <base>.json <cand>.json \
   --acceptance benchmarks/acceptance.json
 ```
 
-Both modes copy the cases, and `--run` the `--skill-dir` tree, before anything
-else. The case files, the digests and every repetition are read from the copies,
-so an edit during a run changes nothing it measures. Links are followed, so a
-copy holds the files they named. `{skill_dir}` is a further copy made for each
-agent: what one writes there, the next does not read.
+`--run` copies the cases and the `--skill-dir` tree before anything else. The
+case files, the digests and every repetition are read from the copies, so an
+edit during a run changes nothing it measures. Links are followed, so a copy
+holds the files they named. `{skill_dir}` is a further copy made for each agent:
+what one writes there, the next does not read.
+
+`--grade` reads the case files and the audited directories where they are, so
+leave both alone while it runs. It takes no `--out`: it cannot tell which corpus
+or settings made the audits it reads, and a record would state its own.
 
 `--out` writes a run record: the digests of the corpus, the skill and the
 command template, the usage format, the timeout, the repeat count, the graded
@@ -192,8 +196,15 @@ each `must_keep` entry the run removed, as the case file states them. The path
 must be a new file, so a run that fails cannot leave an older record to be read
 as its own, and a record another run wrote there meanwhile is not replaced. A
 record that cannot be written is printed to stdout. One appears at the path only
-when it is whole, so a run that is killed leaves nothing there; the audited
-copies `--keep` leaves can still be graded with `--grade`.
+when it is whole: a run killed before that leaves nothing there, and one killed
+after it leaves the whole record, so a rerun needs a new path.
+
+`--keep` leaves the audited copies in a `bench-recall-*` directory under the
+system's temporary directory, where `--grade` can grade them again: one `r<N>`
+directory at a time if the run was repeated, and with `--case` if it stopped
+before the last case. The copies hold no `expected.json`, so `--grade` uses the
+case files as they are now. Grade them from the revision the run used, or the
+grades can differ from the run's.
 
 The agent's output and its session id are parsed and dropped, and the command is
 recorded as a digest. Keep credentials out of the template all the same, and

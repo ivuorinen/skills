@@ -471,34 +471,12 @@ def _check_skill_dir(case_id: str, bare: set, skill_dir: str) -> None:
         )
 
 
-def run_case(
-    case: dict,
-    agent_cmd: str,
-    workdir: Path,
-    timeout: int = DEFAULT_TIMEOUT,
-    usage_format: str = "none",
-    skill_dir: str = "",
-) -> tuple[Path, dict]:
-    """Copy the case into `workdir`, audit it with `agent_cmd`, return that copy.
+def _argv(case: dict, agent_cmd: str, target: Path, skill_dir: str) -> list[str]:
+    """The command that audits `case` in `target`; a `RecallError` if the template cannot give one.
 
-    Copied rather than audited in place: the agent writes a findings store, and
-    a run must not leave one inside the corpus, where the next retrieval bench
-    would pack it as repository content.
-
-    The case root's `expected.json` stays behind. It names the defect's file,
-    lines and class and the decoys, so an agent that could read it would be
-    graded on the key rather than the skill; grading reads it from `case`, never
-    from the copy. Only the root one: a case's own sources may hold a file of
-    that name, and that one is repository content.
-
-    Returned beside the copy: `wall_seconds`, `exit`, and the usage
-    `parse_usage` read out of the agent's stdout. The stdout goes no further.
+    `_run_all` builds every case's before it starts an agent: a template only a
+    pressure case refuses was otherwise found after the corpus cases had run.
     """
-    target = workdir / case["id"]
-    root = Path(case["dir"])
-    shutil.copytree(
-        root, target, ignore=lambda d, _names: ["expected.json"] if Path(d) == root else []
-    )
     # A pressure case rides in with the goal rather than through a new template
     # placeholder: an operator's --agent-cmd carries {goal}, {lens} and {dir}, and
     # adding a fourth would silently drop the pressure for every template already
@@ -538,11 +516,51 @@ def run_case(
             "instruction would never reach the agent"
         )
     _check_skill_dir(case["id"], bare, skill_dir)
-    argv = [
-        t.format(lens=case["lens"], goal=goal, dir=str(target), skill_dir=skill_dir) for t in tokens
-    ]
+    try:
+        argv = [
+            t.format(lens=case["lens"], goal=goal, dir=str(target), skill_dir=skill_dir)
+            for t in tokens
+        ]
+    except (LookupError, AttributeError, TypeError, ValueError) as exc:
+        # The field is not named: it is text of the template, which can hold a credential.
+        raise RecallError(
+            f"{case['id']}: --agent-cmd has a field that is not {{lens}}, {{goal}}, {{dir}} or "
+            "{skill_dir}; write a literal brace twice"
+        ) from exc
     if not argv:
         raise RecallError(f"{case['id']}: --agent-cmd is empty after substitution")
+    return argv
+
+
+def run_case(
+    case: dict,
+    agent_cmd: str,
+    workdir: Path,
+    timeout: int = DEFAULT_TIMEOUT,
+    usage_format: str = "none",
+    skill_dir: str = "",
+) -> tuple[Path, dict]:
+    """Copy the case into `workdir`, audit it with `agent_cmd`, return that copy.
+
+    Copied rather than audited in place: the agent writes a findings store, and
+    a run must not leave one inside the corpus, where the next retrieval bench
+    would pack it as repository content.
+
+    The case root's `expected.json` stays behind. It names the defect's file,
+    lines and class and the decoys, so an agent that could read it would be
+    graded on the key rather than the skill; grading reads it from `case`, never
+    from the copy. Only the root one: a case's own sources may hold a file of
+    that name, and that one is repository content.
+
+    Returned beside the copy: `wall_seconds`, `exit`, and the usage
+    `parse_usage` read out of the agent's stdout. The stdout goes no further.
+    """
+    target = workdir / case["id"]
+    root = Path(case["dir"])
+    shutil.copytree(
+        root, target, ignore=lambda d, _names: ["expected.json"] if Path(d) == root else []
+    )
+    argv = _argv(case, agent_cmd, target, skill_dir)
     started = time.monotonic()
     try:
         # argv is a list and no shell is involved; its interpolated parts are the
@@ -747,7 +765,10 @@ def _parser() -> argparse.ArgumentParser:
         "and digested into the run record",
     )
     p.add_argument(
-        "--out", default="", metavar="PATH", help="write the run record (JSON) to PATH, a new file"
+        "--out",
+        default="",
+        metavar="PATH",
+        help="--run: write the run record (JSON) to PATH, a new file",
     )
     p.add_argument(
         "--acceptance",
@@ -1084,6 +1105,8 @@ def _run_all(
     since `run_case` copies to `workdir / id`. Each agent also loads its own copy
     of `skill_dir`: what one wrote to a shared one, every later run read.
     """
+    for case in cases:
+        _argv(case, agent_cmd, Path(case["dir"]), skill_dir)
     workdir = Path(tempfile.mkdtemp(prefix="bench-recall-"))
     try:
         rows = []
@@ -1135,7 +1158,9 @@ def _frozen(case_id: str, skill_dir: str, into: Path) -> tuple[list[dict], str]:
         trees["skill"] = Path(skill_dir).resolve()
     try:
         for name, tree in trees.items():
-            if tree.is_dir():
+            # The pressure cases alone are optional. Without the corpus, those
+            # would be all a run scored.
+            if name != "pressure" or tree.is_dir():
                 shutil.copytree(tree, into / name, ignore=_left_out)
     except OSError as exc:
         raise RecallError(f"cannot copy the inputs of this run: {exc}") from exc
@@ -1144,19 +1169,19 @@ def _frozen(case_id: str, skill_dir: str, into: Path) -> tuple[list[dict], str]:
 
 def _measure(args: argparse.Namespace, timeout: int) -> tuple[dict, list[dict]]:
     """The run record as it stood before any case ran, {} without `--out`, and the rows."""
+    # `is not None`, never truthiness: `--grade ""` is a request to grade,
+    # and a falsy test sends it to the agent branch instead — spending
+    # credentials and minutes per case on a run the user did not ask for.
+    # The option has no default, so it is None exactly when omitted; an
+    # empty value then fails in `_grade_dir` with the named-case error.
+    if args.grade is not None:
+        return {}, _grade_dir(load_all_cases(args.case), Path(args.grade))
     # A copy that cannot be removed is no reason to lose the rows of a paid run.
     with tempfile.TemporaryDirectory(
         prefix="bench-recall-inputs-", ignore_cleanup_errors=True
     ) as tmp:
         cases, args.skill_dir = _frozen(args.case, args.skill_dir, Path(tmp))
         record = run_record(args, cases, timeout) if args.out else {}
-        # `is not None`, never truthiness: `--grade ""` is a request to grade,
-        # and a falsy test sends it to the agent branch instead — spending
-        # credentials and minutes per case on a run the user did not ask for.
-        # The option has no default, so it is None exactly when omitted; an
-        # empty value then fails in `_grade_dir` with the named-case error.
-        if args.grade is not None:
-            return record, _grade_dir(cases, Path(args.grade))
         rows = _run_all(
             cases,
             args.agent_cmd,
@@ -1197,12 +1222,10 @@ def load_all_cases(case_id: str = "", copied: Path | None = None) -> list[dict]:
     tolerate the miss — and `load_cases` validates before it filters, so a
     malformed pressure case vanished behind a valid corpus name.
     """
-    cases: list[dict] = []
-    trees = (copied / "corpus", copied / "pressure") if copied else (None, PRESSURE)
-    for root in trees:
-        if root is not None and not root.is_dir():
-            continue
-        cases += _retrieval.load_cases(root=root)
+    corpus, pressure = (copied / "corpus", copied / "pressure") if copied else (None, PRESSURE)
+    cases = _retrieval.load_cases(root=corpus)
+    if pressure.is_dir():
+        cases += _retrieval.load_cases(root=pressure)
     # One id per case, across and within both trees: `--run` copies each into `workdir / id`,
     # so a repeat dies in `copytree`, and `--grade` scores one directory twice.
     ids = [c["id"] for c in cases]
@@ -1244,12 +1267,11 @@ def _run_usage_problem(args: argparse.Namespace) -> str:
 
 
 def _grade_usage_problem(args: argparse.Namespace) -> str:
-    """The `--run`-only settings this `--grade` was given, or "" when there are none.
+    """The `--run`-only options this `--grade` was given, or "" when there are none.
 
-    Grading reads one existing audit per case and runs no agent, but `run_record`
-    records these as the run's configuration. `--grade --repeat 5 --out` therefore
-    wrote a five-repeat record from one observation per case, and `compare`,
-    which checks only the recorded count, let it clear the registered repeat.
+    Grading reads audits it did not make, and cannot tell what made them. A record
+    of it stated its own corpus and settings, so `compare` took audits of another
+    corpus revision for a run of this one. Only `--run` writes a record.
     """
     given = [
         flag
@@ -1258,14 +1280,15 @@ def _grade_usage_problem(args: argparse.Namespace) -> str:
             ("--usage-format", args.usage_format, "none"),
             ("--skill-dir", args.skill_dir, ""),
             ("--agent-cmd", args.agent_cmd, DEFAULT_AGENT_CMD),
+            ("--out", args.out, ""),
         )
         if value != default
     ]
     if not given:
         return ""
     return (
-        f"{', '.join(given)} apply to --run only; --grade runs no agent, and the "
-        "run record would state them as though one had"
+        f"--run only: {', '.join(given)}. --grade runs no agent, and cannot tell "
+        "what made the audits it reads"
     )
 
 
