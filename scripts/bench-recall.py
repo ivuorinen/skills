@@ -746,7 +746,9 @@ def _parser() -> argparse.ArgumentParser:
         help="--run: the skill tree to measure; substituted for {skill_dir} in --agent-cmd "
         "and digested into the run record",
     )
-    p.add_argument("--out", default="", metavar="PATH", help="write the run record (JSON) to PATH")
+    p.add_argument(
+        "--out", default="", metavar="PATH", help="write the run record (JSON) to PATH, a new file"
+    )
     p.add_argument(
         "--acceptance",
         default="",
@@ -809,10 +811,12 @@ def skill_digest(skill_dir: str) -> str | None:
     return _digest([(p.relative_to(root).as_posix(), p) for p in _files(root)])
 
 
-def run_record(
-    args: argparse.Namespace, cases: list[dict], rows: list[dict], totals: dict, timeout: int
-) -> dict:
-    """What `--out` writes: `RECORD_KEYS` and nothing else.
+def run_record(args: argparse.Namespace, cases: list[dict], timeout: int) -> dict:
+    """What `--out` writes, `RECORD_KEYS` and nothing else, before any case has run.
+
+    `main` fills in the rows and the totals afterwards. The digests are taken
+    here: after the runs, an edit made while they went on named a corpus or a
+    skill that no agent had seen.
 
     The rows carry counts the grader and `parse_usage` produced, never agent
     output. The command template is recorded as a digest: an operator's can carry
@@ -828,8 +832,8 @@ def run_record(
         "usage_format": args.usage_format,
         "timeout": timeout,
         "repeat": args.repeat,
-        "rows": rows,
-        "totals": totals,
+        "rows": [],
+        "totals": {},
     }
     # Built through RECORD_KEYS: a key added above and not there is dropped, and
     # one listed there and not built above is a KeyError, not a silent omission.
@@ -865,7 +869,8 @@ def _unmeasured(record: dict) -> str:
     matched a missing digest, an empty case set matched an empty one, and
     `compare` returned 0. Every field `aggregate` reads is checked by exact type,
     so a row the grader did not write is a usage error and not a traceback, and a
-    JSON `true` does not count as 1.
+    JSON `true` does not count as 1. A value of the right type that no grading
+    produces is refused as well.
     """
     missing = [key for key in RECORD_KEYS if key not in record]
     if missing:
@@ -884,6 +889,13 @@ def _unmeasured(record: dict) -> str:
         wrong = [field for field, kind in _ROW_TYPES.items() if type(row.get(field)) is not kind]
         if wrong:
             return f"the row for {row['id']} was not graded: {', '.join(wrong)}"
+        counts = (*_ROW_TYPES, *_TOKEN_FIELDS)
+        negative = [f for f in counts if isinstance(row.get(f), int) and row[f] < 0]
+        if negative:
+            return f"the row for {row['id']} counts below zero: {', '.join(negative)}"
+        # A case has one defect, and `tp` is whether it was filed severely enough.
+        if row["tp"] != row["severity_ok"]:
+            return f"the row for {row['id']} has tp {row['tp']}, which its severity_ok contradicts"
     return ""
 
 
@@ -1115,6 +1127,17 @@ def load_all_cases(case_id: str = "") -> list[dict]:
     return cases
 
 
+def _out_problem(out: str) -> str:
+    """Why `--out` cannot take this run's record, or "". Checked before any agent runs.
+
+    A run that fails writes no record. An older one at the same path would then be
+    compared as if it were this run's.
+    """
+    if out and Path(out).exists():
+        return f"--out {out} already exists; name a new file, or remove that one"
+    return ""
+
+
 def _run_usage_problem(args: argparse.Namespace) -> str:
     """Why this `--run` must not start, or "" when it may. Checked before any agent runs."""
     # Without stream-json the agent prints prose, the adapter reads no event, and
@@ -1162,14 +1185,19 @@ def _write_record(path: Path, record: dict) -> None:
 
     The write happens after every agent run, so a missing directory, such as
     the README's `benchmarks/baselines/`, failed the run after its budget was
-    spent and lost its rows: the audited copies were already removed. A parent
-    that cannot be made is still a `RecallError`, so `main` exits 1.
+    spent and lost its rows: the audited copies were already removed. A write
+    that still fails is a `RecallError`, so `main` exits 1, and prints the record
+    to stdout, where it can be saved by hand.
     """
+    text = json.dumps(record, indent=2) + "\n"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+        path.write_text(text, encoding="utf-8")
     except OSError as exc:
-        raise RecallError(f"cannot write the run record to {path}: {exc}") from exc
+        print(text, end="")
+        raise RecallError(
+            f"cannot write the run record to {path} ({exc}); it was printed to stdout"
+        ) from exc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1183,13 +1211,14 @@ def main(argv: list[str] | None = None) -> int:
     if timeout is None:
         return 2
     problem = _run_usage_problem(args) if args.run else _grade_usage_problem(args)
-    if problem:
+    if problem := problem or _out_problem(args.out):
         print(f"Error: {problem}", file=sys.stderr)
         return 2
     # Absolute, because the agent runs with the audited copy as its cwd.
     args.skill_dir = str(Path(args.skill_dir).resolve()) if args.skill_dir else ""
     try:
         cases = load_all_cases(args.case)
+        record = run_record(args, cases, timeout) if args.out else {}
         # `is not None`, never truthiness: `--grade ""` is a request to grade,
         # and a falsy test sends it to the agent branch instead — spending
         # credentials and minutes per case on a run the user did not ask for.
@@ -1209,7 +1238,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         totals = aggregate(rows)
         if args.out:
-            _write_record(Path(args.out), run_record(args, cases, rows, totals, timeout))
+            _write_record(Path(args.out), record | {"rows": rows, "totals": totals})
     except (RecallError, _retrieval.BenchError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

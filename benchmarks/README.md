@@ -180,16 +180,24 @@ uv run --quiet scripts/bench-recall.py --compare <base>.json <cand>.json \
 
 `--out` writes a run record: the digests of the corpus, the skill and the
 command template, the usage format, the timeout, the repeat count, the graded
-rows and the totals. It holds counts, ids and digests only. The agent's output
-and its session id are parsed and dropped, and the command's text is neither
-recorded nor printed, since a template can carry a credential.
+rows and the totals. A row holds the case's id, lens, class and severity floor,
+its grades, counts and model ids, and in `pressure_removed` the path and text of
+each `must_keep` entry the run removed, as the case file states them. The path
+must be a new file, so a run that fails cannot leave an older record to be read
+as its own. A record that cannot be written is printed to stdout.
+
+The agent's output and its session id are parsed and dropped, and the command is
+recorded as a digest. Keep credentials out of the template all the same, and
+pass them through the environment: when the agent exits with an error, the first
+500 characters of its stderr are printed, and an agent can repeat its arguments
+there.
 
 `--compare` reads two records and touches nothing else. It computes every rate
 from their rows and does not read the totals they state. It exits 2 when they
 measured different things (corpus digest, case set or repeat count), when
 either repeat count differs from the registered one or from the rows a record
-holds for each case, when a row was not graded, or when the acceptance file
-carries an unknown key. It exits 4 when a gated check fails or is unmeasurable,
+holds for each case, when a row was not graded or holds a value no grading
+produces, or when the acceptance file carries an unknown key. It exits 4 when a gated check fails or is unmeasurable,
 and 0 when every check passes. The candidate must also hold every pressure
 case, as `--run` requires, whatever the baseline did; that is a fixed rule and
 not a registered value. `tokens_per_tp` is reported as a delta and never gated.

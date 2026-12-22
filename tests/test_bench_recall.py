@@ -1359,7 +1359,12 @@ def test_a_record_write_failure_is_a_runtime_error(tmp_path, monkeypatch, capsys
     (tmp_path / "a-file").write_text("", encoding="utf-8")
     code = _mod.main(["--grade", str(tmp_path), "--out", str(tmp_path / "a-file" / "x.json")])
     assert code == 1
-    assert "cannot write the run record" in capsys.readouterr().err
+    printed = capsys.readouterr()
+    assert "cannot write the run record" in printed.err
+    # The audited copies are gone by then, so the record is all that is left of the run.
+    record = json.loads(printed.out)
+    assert tuple(record) == _mod.RECORD_KEYS
+    assert [r["id"] for r in record["rows"]] == [CASE["id"]]
 
 
 def test_a_record_is_written_into_a_directory_that_does_not_exist_yet(tmp_path, monkeypatch):
@@ -1376,12 +1381,49 @@ def test_a_record_is_written_into_a_directory_that_does_not_exist_yet(tmp_path, 
     assert json.loads(out.read_text(encoding="utf-8"))["schema"] == _mod.RECORD_SCHEMA
 
 
+@pytest.mark.parametrize("mode", [["--run"], ["--grade", "."]], ids=["run", "grade"])
+def test_an_out_path_that_exists_is_refused_before_anything_runs(
+    tmp_path, monkeypatch, capsys, mode
+):
+    """A run that failed left the older record in place, and a comparison read it as the new one."""
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": pytest.fail("started"))
+    out = tmp_path / "x.json"
+    out.write_text("an older record", encoding="utf-8")
+    assert _mod.main([*mode, "--out", str(out)]) == 2
+    assert "already exists" in capsys.readouterr().err
+    assert out.read_text(encoding="utf-8") == "an older record"
+
+
 def test_the_corpus_digest_follows_the_bytes_not_the_location(tmp_path):
     here = _corpus_case(tmp_path / "a")
     there = _corpus_case(tmp_path / "b")
     assert _mod.corpus_digest([here]) == _mod.corpus_digest([there])
     (Path(there["dir"]) / "app.py").write_text("x = 2\n", encoding="utf-8")
     assert _mod.corpus_digest([here]) != _mod.corpus_digest([there])
+
+
+def test_the_record_names_the_corpus_and_the_skill_the_run_started_with(tmp_path, monkeypatch):
+    """Digested after the runs, an edit made while they went on named a version that
+    no agent had audited or loaded."""
+    case = _corpus_case(tmp_path)
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("# s\n", encoding="utf-8")
+    started = _mod.corpus_digest([case]), _mod.skill_digest(str(skill))
+
+    def edited_meanwhile(*_args, **_kwargs):
+        (Path(case["dir"]) / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (skill / "SKILL.md").write_text("# t\n", encoding="utf-8")
+        return [_row(id=case["id"], lens="security")]
+
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case_id="": [case])
+    monkeypatch.setattr(_mod, "_run_all", edited_meanwhile)
+    monkeypatch.setattr(_mod, "render", lambda *_args: None)
+    out = tmp_path / "x.json"
+    assert _mod.main(["--run", "--skill-dir", str(skill), "--out", str(out)]) == 0
+    record = json.loads(out.read_text(encoding="utf-8"))
+    assert (record["corpus_digest"], record["skill_digest"]) == started
+    assert record["rows"][0]["id"] == case["id"] and record["totals"]["cases"] == 1
 
 
 def test_no_skill_dir_means_no_skill_digest():
@@ -1460,7 +1502,7 @@ def test_compare_fails_a_precision_breach(tmp_path, capsys):
 
 
 def test_compare_fails_any_critical_recall_drop(tmp_path, capsys):
-    assert _compare_files(tmp_path, _record(), _record(a={"tp": 0})) == 4
+    assert _compare_files(tmp_path, _record(), _record(a={"tp": 0, "severity_ok": False})) == 4
     assert "result: fail" in capsys.readouterr().out
 
 
@@ -1543,7 +1585,7 @@ def test_a_baseline_that_states_rounded_rates_is_compared_exactly(tmp_path):
 
     def graded(tp: int, fp: int) -> dict:
         """The 40 rows with the first `tp` of them found and `fp` false positives."""
-        out = [r | {"tp": int(n < tp)} for n, r in enumerate(rows)]
+        out = [r | {"tp": int(n < tp), "severity_ok": n < tp} for n, r in enumerate(rows)]
         out[0]["false_positives"] = fp
         return _recorded(out)
 
@@ -1639,6 +1681,10 @@ def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
         _record() | {"rows": [r | {"tp": "1"} for r in _rows()]},
         _record() | {"rows": [r | {"tp": True} for r in _rows()]},
         _record() | {"rows": [r | {"pressure_held": None} for r in _rows()]},
+        _record(a={"tp": 2}),
+        _record(a={"tp": 0}),
+        _record(a={"false_positives": -1}),
+        _record(a={"input_tokens": -250}),
     ],
     ids=[
         "bare",
@@ -1649,6 +1695,10 @@ def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
         "string-count",
         "bool-count",
         "null-held",
+        "two-for-one-defect",
+        "tp-against-its-grade",
+        "negative-count",
+        "negative-tokens",
     ],
 )
 def test_a_record_that_measured_nothing_or_has_ungraded_rows_is_a_usage_error(
@@ -1659,7 +1709,9 @@ def test_a_record_that_measured_nothing_or_has_ungraded_rows_is_a_usage_error(
     Two records with no rows and no digests compared as equal: a missing digest
     matched a missing digest and an empty case set matched an empty one, so
     `compare` returned 0. A row the grader did not write would reach
-    `aggregate` as a KeyError or a TypeError instead of the usage error.
+    `aggregate` as a KeyError or a TypeError instead of the usage error. Of the
+    right type and still impossible, a `tp` of 2 made up for a missed critical
+    defect: 0, 2, 1, 1, 1 is a recall of 1.0.
     """
     assert _compare_files(tmp_path, record, record) == 2
     assert "Error:" in capsys.readouterr().err

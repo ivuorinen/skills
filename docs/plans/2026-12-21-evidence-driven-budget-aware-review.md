@@ -390,9 +390,10 @@ configurations include them and the comparison still isolates the protocol in C.
     (PR 3 checkout) must succeed and the baseline (main checkout) must fail.
     Verify: both probes answer as expected. On a mismatch, stop.
 2. **E2. Baseline and candidate runs.** Run `bench-recall --run --repeat 5
-    --usage-format claude-stream-json --skill-dir <checkout> --out
-    benchmarks/baselines/<date>-<config>.json` once against the main checkout and
-    once against the PR 3 checkout. Both runs happen on the same day, with the same
+    --usage-format claude-stream-json --skill-dir <checkout> --agent-cmd
+    <template> --out benchmarks/baselines/<date>-<config>.json`, with the template
+    `benchmarks/README.md` gives, once against the main checkout and once against
+    the PR 3 checkout. Both runs happen on the same day, with the same
     `agent_cmd_digest` (the template names `{skill_dir}`) and timeout. Verify: both
     records are written, the corpus digests match, and the model ids are recorded.
 3. **E3. Compare and record.** Run `--compare base cand --acceptance
@@ -625,8 +626,8 @@ configurations include them and the comparison still isolates the protocol in C.
   - `acceptance.json` is validated strictly; an unknown key exits 2.
   - No environment variables are added.
 - **privacy:**
-  - Run records hold counts, ids and digests only; there is no transcript and no
-    `session_id`.
+  - Run records hold grades, counts, ids, digests and text from the corpus's own
+    case files; there is no transcript and no `session_id`.
   - Ledger text is redacted.
 - **observability:** the run summary is the signal this system emits. It gains
   counts by verification status, the ids of V3 refutations, and ledger health.
