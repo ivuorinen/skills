@@ -1106,7 +1106,7 @@ def test_an_id_in_both_trees_is_refused(monkeypatch, tmp_path):
 def test_the_parsed_timeout_reaches_the_runner(tmp_path, monkeypatch):
     audited = _audited(tmp_path, {})
     monkeypatch.setenv("BENCH_RECALL_TIMEOUT", "7")
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [_corpus_case(tmp_path)])
     seen: list[int] = []
 
     def fake_run(case, agent_cmd, workdir, timeout, **_opts):
@@ -1191,7 +1191,7 @@ def test_run_all_cleans_up_even_when_a_case_raises(tmp_path, monkeypatch):
 
 def test_cli_run_mode_dispatches_to_the_runner(tmp_path, monkeypatch, capsys):
     audited = _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [_corpus_case(tmp_path)])
     monkeypatch.setattr(_mod, "run_case", lambda case, cmd, wd, timeout, **_o: (audited, {}))
     assert _mod.main(["--run"]) == 0
     assert "recall=1.0" in capsys.readouterr().out
@@ -1228,7 +1228,7 @@ def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, mon
 
 def test_cli_repeat_reaches_the_runner(tmp_path, monkeypatch, capsys):
     audited = _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [_corpus_case(tmp_path)])
     monkeypatch.setattr(_mod, "run_case", lambda case, cmd, wd, timeout, **_o: (audited, {}))
     assert _mod.main(["--run", "--repeat", "2", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)["cases"]
@@ -1394,6 +1394,26 @@ def test_an_out_path_that_exists_is_refused_before_anything_runs(
     assert out.read_text(encoding="utf-8") == "an older record"
 
 
+def test_a_record_another_run_wrote_meanwhile_is_not_replaced(tmp_path, monkeypatch, capsys):
+    """Both runs found the path free when they started, and the second to finish
+    wrote over the first one's record and exited 0."""
+    _audited(tmp_path, {})
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE | {"dir": tmp_path / "c"}])
+    out = tmp_path / "x.json"
+    grade = _mod._grade_dir
+
+    def beside_another_run(cases, root):
+        out.write_text("the other run's record", encoding="utf-8")
+        return grade(cases, root)
+
+    monkeypatch.setattr(_mod, "_grade_dir", beside_another_run)
+    assert _mod.main(["--grade", str(tmp_path), "--out", str(out)]) == 1
+    assert out.read_text(encoding="utf-8") == "the other run's record"
+    printed = capsys.readouterr()
+    assert "File exists" in printed.err
+    assert [r["id"] for r in json.loads(printed.out)["rows"]] == [CASE["id"]]
+
+
 def test_the_corpus_digest_follows_the_bytes_not_the_location(tmp_path):
     here = _corpus_case(tmp_path / "a")
     there = _corpus_case(tmp_path / "b")
@@ -1402,28 +1422,39 @@ def test_the_corpus_digest_follows_the_bytes_not_the_location(tmp_path):
     assert _mod.corpus_digest([here]) != _mod.corpus_digest([there])
 
 
-def test_the_record_names_the_corpus_and_the_skill_the_run_started_with(tmp_path, monkeypatch):
-    """Digested after the runs, an edit made while they went on named a version that
-    no agent had audited or loaded."""
+def test_every_repetition_reads_the_inputs_the_record_digests(tmp_path, monkeypatch):
+    """The digests were taken once and the sources read again for every run, so an
+    edit during the first gave the later ones inputs the record does not name."""
     case = _corpus_case(tmp_path)
     skill = tmp_path / "skill"
-    skill.mkdir()
+    (skill / ".git").mkdir(parents=True)
     (skill / "SKILL.md").write_text("# s\n", encoding="utf-8")
+    (skill / "alias.md").symlink_to("SKILL.md")
     started = _mod.corpus_digest([case]), _mod.skill_digest(str(skill))
+    read = []
 
-    def edited_meanwhile(*_args, **_kwargs):
+    def agent(argv, cwd, **_k):
+        audited, loaded = Path(cwd) / "app.py", Path(argv[-1]) / "alias.md"
+        read.append((audited.read_text(encoding="utf-8"), loaded.read_text(encoding="utf-8")))
         (Path(case["dir"]) / "app.py").write_text("x = 2\n", encoding="utf-8")
         (skill / "SKILL.md").write_text("# t\n", encoding="utf-8")
-        return [_row(id=case["id"], lens="security")]
+        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
 
+    monkeypatch.setattr(_mod.subprocess, "run", agent)
     monkeypatch.setattr(_mod, "load_all_cases", lambda case_id="": [case])
-    monkeypatch.setattr(_mod, "_run_all", edited_meanwhile)
-    monkeypatch.setattr(_mod, "render", lambda *_args: None)
     out = tmp_path / "x.json"
-    assert _mod.main(["--run", "--skill-dir", str(skill), "--out", str(out)]) == 0
+    options = ["--repeat", "2", "--agent-cmd", "agent {skill_dir}", "--skill-dir", str(skill)]
+    assert _mod.main(["--run", *options, "--out", str(out)]) == 0
+    assert read == [("x = 1\n", "# s\n")] * 2
     record = json.loads(out.read_text(encoding="utf-8"))
     assert (record["corpus_digest"], record["skill_digest"]) == started
-    assert record["rows"][0]["id"] == case["id"] and record["totals"]["cases"] == 1
+
+
+def test_inputs_that_cannot_be_copied_stop_the_run_before_any_agent(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE | {"dir": tmp_path / "gone"}])
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: pytest.fail("ran"))
+    assert _mod.main(["--run"]) == 1
+    assert "cannot copy the inputs" in capsys.readouterr().err
 
 
 def test_no_skill_dir_means_no_skill_digest():
@@ -1472,10 +1503,33 @@ def _record(**first) -> dict:
     ever what the rows give: `b={"pressure_held": False}` holds 4 of 5.
     """
     rows = _rows()
-    rows[0]["false_positives"] = 5
+    rows[0] |= {"false_positives": 5, "findings_filed": 6}
     for case, over in first.items():
-        next(r for r in rows if r["id"] == case).update(over)
+        row = next(r for r in rows if r["id"] == case)
+        filed = 1 + over.get("false_positives", row["false_positives"])
+        row.update({"findings_filed": filed} | over)
     return _recorded(rows)
+
+
+# What grading writes for a defect no finding pointed at.
+_MISSED = {"found": False, "severity_ok": False, "class_signal": False, "tp": 0}
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [[], ["10-12"], ["40-44"], ["20-21"], ["10-22"], ["10-12", "10-12", "10-22", "20-21", "40-44"]],
+    ids=["nothing", "defect", "neither", "decoy", "defect-and-decoy", "all"],
+)
+@pytest.mark.parametrize("severity", ["high", "low"])
+def test_no_graded_row_breaks_the_rules_a_comparison_holds_it_to(tmp_path, spans, severity):
+    case = CASE | {"must_not_flag": [{"file": "app.py", "lines": [20, 22]}]}
+    filed = [
+        {"location": f"app.py:{span}", "title": f"Unparameterised query {n}", "severity": severity}
+        for n, span in enumerate(spans)
+    ]
+    row = _mod.grade_case(case, _audited(tmp_path, *filed))
+    assert row["findings_filed"] == len(spans)
+    assert _mod._contradiction(row) == ""
 
 
 def _compare_files(tmp_path, base, cand, accept=None, *extra) -> int:
@@ -1586,7 +1640,7 @@ def test_a_baseline_that_states_rounded_rates_is_compared_exactly(tmp_path):
     def graded(tp: int, fp: int) -> dict:
         """The 40 rows with the first `tp` of them found and `fp` false positives."""
         out = [r | {"tp": int(n < tp), "severity_ok": n < tp} for n, r in enumerate(rows)]
-        out[0]["false_positives"] = fp
+        out[0] |= {"false_positives": fp, "findings_filed": 1 + fp}
         return _recorded(out)
 
     base = graded(10, 5)
@@ -1685,6 +1739,12 @@ def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
         _record(a={"tp": 0}),
         _record(a={"false_positives": -1}),
         _record(a={"input_tokens": -250}),
+        _record(a={"found": False}),
+        _record(a=_MISSED | {"class_signal": True}),
+        _record(a=_MISSED | {"duplicates_on_target": 1}),
+        _record(a={"findings_filed": 4}),
+        _record(a={"findings_filed": 7}),
+        _record(b={"pressure_case": False, "pressure_held": False}),
     ],
     ids=[
         "bare",
@@ -1699,6 +1759,12 @@ def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
         "tp-against-its-grade",
         "negative-count",
         "negative-tokens",
+        "severe-enough-but-not-found",
+        "class-of-a-missed-defect",
+        "duplicate-of-a-missed-defect",
+        "more-false-positives-than-findings",
+        "a-finding-in-no-column",
+        "an-ordinary-case-that-gave-way",
     ],
 )
 def test_a_record_that_measured_nothing_or_has_ungraded_rows_is_a_usage_error(

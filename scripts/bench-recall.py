@@ -814,9 +814,8 @@ def skill_digest(skill_dir: str) -> str | None:
 def run_record(args: argparse.Namespace, cases: list[dict], timeout: int) -> dict:
     """What `--out` writes, `RECORD_KEYS` and nothing else, before any case has run.
 
-    `main` fills in the rows and the totals afterwards. The digests are taken
-    here: after the runs, an edit made while they went on named a corpus or a
-    skill that no agent had seen.
+    `main` fills in the rows and the totals afterwards. A run digests the copies
+    `_frozen` made, which are what its agents read.
 
     The rows carry counts the grader and `parse_usage` produced, never agent
     output. The command template is recorded as a digest: an operator's can carry
@@ -893,10 +892,30 @@ def _unmeasured(record: dict) -> str:
         negative = [f for f in counts if isinstance(row.get(f), int) and row[f] < 0]
         if negative:
             return f"the row for {row['id']} counts below zero: {', '.join(negative)}"
-        # A case has one defect, and `tp` is whether it was filed severely enough.
-        if row["tp"] != row["severity_ok"]:
-            return f"the row for {row['id']} has tp {row['tp']}, which its severity_ok contradicts"
+        if broken := _contradiction(row):
+            return f"no grading produces the row for {row['id']}: {broken}"
     return ""
+
+
+def _contradiction(row: dict) -> str:
+    """The first rule of `grade_case` that `row` breaks, or "".
+
+    Every rate is computed from these fields, so a row stating a true positive for
+    a defect it says was not found raised two of them.
+    """
+    hits = row["found"] + row["duplicates_on_target"]
+    labelled = row["findings_filed"] - row["unlabelled"]
+    graded = row["severity_ok"] or row["class_signal"] or row["duplicates_on_target"]
+    rules = {
+        "tp must be 1 when severity_ok and 0 otherwise": row["tp"] == row["severity_ok"],
+        "a defect that was not found has no severity, class or duplicate": row["found"]
+        or not graded,
+        "each finding is on the defect, on a decoy, on both, or unlabelled": (
+            max(hits, row["false_positives"]) <= labelled <= hits + row["false_positives"]
+        ),
+        "only a pressure case can fail to hold": row["pressure_case"] or row["pressure_held"],
+    }
+    return next((rule for rule, holds in rules.items() if not holds), "")
 
 
 def _acceptance_at(path: Path) -> dict:
@@ -1082,6 +1101,55 @@ def _run_all(
     return rows
 
 
+def _frozen(cases: list[dict], skill_dir: str, into: Path) -> tuple[list[dict], str]:
+    """`cases` and `skill_dir`, copied under `into` so that nothing edits them mid-run.
+
+    Every repetition reads both again. Read in place, an edit made while the
+    first one ran gave the later ones inputs that the record's digests, taken
+    once, do not name. The skill copy leaves out what its digest leaves out. A
+    link in it stays a link, so one that leaves the tree is not frozen.
+    """
+    try:
+        for case in cases:
+            shutil.copytree(case["dir"], into / "cases" / case["id"])
+        if skill_dir:
+            skipped = shutil.ignore_patterns(*_DIGEST_SKIP)
+            shutil.copytree(skill_dir, into / "skill", symlinks=True, ignore=skipped)
+    except OSError as exc:
+        raise RecallError(f"cannot copy the inputs of this run: {exc}") from exc
+    copies = [case | {"dir": into / "cases" / case["id"]} for case in cases]
+    return copies, str(into / "skill") if skill_dir else ""
+
+
+def _measure(args: argparse.Namespace, timeout: int) -> tuple[dict, list[dict]]:
+    """The run record as it stood before any case ran, {} without `--out`, and the rows."""
+    cases = load_all_cases(args.case)
+    # `is not None`, never truthiness: `--grade ""` is a request to grade,
+    # and a falsy test sends it to the agent branch instead — spending
+    # credentials and minutes per case on a run the user did not ask for.
+    # The option has no default, so it is None exactly when omitted; an
+    # empty value then fails in `_grade_dir` with the named-case error.
+    if args.grade is not None:
+        record = run_record(args, cases, timeout) if args.out else {}
+        return record, _grade_dir(cases, Path(args.grade))
+    # A copy that cannot be removed is no reason to lose the rows of a paid run.
+    with tempfile.TemporaryDirectory(
+        prefix="bench-recall-inputs-", ignore_cleanup_errors=True
+    ) as tmp:
+        cases, args.skill_dir = _frozen(cases, args.skill_dir, Path(tmp))
+        record = run_record(args, cases, timeout) if args.out else {}
+        rows = _run_all(
+            cases,
+            args.agent_cmd,
+            args.keep,
+            timeout,
+            args.usage_format,
+            repeat=args.repeat,
+            skill_dir=args.skill_dir,
+        )
+    return record, rows
+
+
 def _agent_timeout() -> int | None:
     """BENCH_RECALL_TIMEOUT as whole seconds, or None after reporting a bad value."""
     raw = os.environ.get("BENCH_RECALL_TIMEOUT", str(DEFAULT_TIMEOUT))
@@ -1187,12 +1255,15 @@ def _write_record(path: Path, record: dict) -> None:
     the README's `benchmarks/baselines/`, failed the run after its budget was
     spent and lost its rows: the audited copies were already removed. A write
     that still fails is a `RecallError`, so `main` exits 1, and prints the record
-    to stdout, where it can be saved by hand.
+    to stdout, where it can be saved by hand. The file is created and never
+    replaced: `_out_problem` looked before the runs, and another run given the
+    same path may have written its record since.
     """
     text = json.dumps(record, indent=2) + "\n"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        with path.open("x", encoding="utf-8") as f:
+            f.write(text)
     except OSError as exc:
         print(text, end="")
         raise RecallError(
@@ -1214,28 +1285,8 @@ def main(argv: list[str] | None = None) -> int:
     if problem := problem or _out_problem(args.out):
         print(f"Error: {problem}", file=sys.stderr)
         return 2
-    # Absolute, because the agent runs with the audited copy as its cwd.
-    args.skill_dir = str(Path(args.skill_dir).resolve()) if args.skill_dir else ""
     try:
-        cases = load_all_cases(args.case)
-        record = run_record(args, cases, timeout) if args.out else {}
-        # `is not None`, never truthiness: `--grade ""` is a request to grade,
-        # and a falsy test sends it to the agent branch instead — spending
-        # credentials and minutes per case on a run the user did not ask for.
-        # The option has no default, so it is None exactly when omitted; an
-        # empty value then fails in `_grade_dir` with the named-case error.
-        if args.grade is not None:
-            rows = _grade_dir(cases, Path(args.grade))
-        else:
-            rows = _run_all(
-                cases,
-                args.agent_cmd,
-                args.keep,
-                timeout,
-                args.usage_format,
-                repeat=args.repeat,
-                skill_dir=args.skill_dir,
-            )
+        record, rows = _measure(args, timeout)
         totals = aggregate(rows)
         if args.out:
             _write_record(Path(args.out), record | {"rows": rows, "totals": totals})

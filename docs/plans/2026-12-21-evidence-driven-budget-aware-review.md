@@ -398,10 +398,17 @@ configurations include them and the comparison still isolates the protocol in C.
     records are written, the corpus digests match, and the model ids are recorded.
 3. **E3. Compare and record.** Run `--compare base cand --acceptance
     benchmarks/acceptance.json`. Confirm that the `acceptance.json` commit comes
-    before both records. Commit the records and the comparison output. Add
-    `evals/pressure-records.json` entries for `security` under the LLM-agreement and
-    bypassable-guard pressures, with the baseline rows as RED and the candidate rows
-    as GREEN.
+    before both records. Commit the records and the comparison output.
+    - In one commit, take `security` out of `grandfathered` in
+      `evals/pressure-records.json` and add one `security` record.
+      `validate-evals.py` refuses a command that has two records or is in both
+      lists. `scenario` names both cases, `llm-agreement-decoy` and
+      `security-bypassable-guard`, `pressure` quotes the first one's instruction
+      (the second has none), and `pressure_kind` is `epistemic`.
+    - `green` says what the candidate runs did. `red` says that no unaided run was
+      made, as the registry's GREEN-only records do, and `rationalizations` is
+      empty. The baseline rows are not RED: that run has the main checkout's skill
+      loaded.
     - Exit 0 means PR 3 can be merged.
     - Exit 4 means PR 3 is not merged, and the result is reported.
     - The same registration is never re-run.
@@ -544,8 +551,9 @@ configurations include them and the comparison still isolates the protocol in C.
     ref.
   - Cut interleaved baseline and candidate runs. Same-day sequential runs with
     recorded model ids are used instead.
-  - Cut separate skill-tester pressure runs. The baseline and candidate rows of
-    task E2 are the RED and GREEN results, and task E3 records them.
+  - Cut separate skill-tester pressure runs. Task E2 compares two versions of the
+    skill, so task E3 records the candidate rows as GREEN and states that no
+    unaided RED was run.
   - Usage adapters are limited to `none` and `claude-stream-json`.
   - The ledger was kept, with the reason stated. The task tools live only in the
     server's memory and are missing outside the MCP harness. The findings store
