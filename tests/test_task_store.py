@@ -145,15 +145,26 @@ def test_two_stores_writing_in_turn_keep_both_writes(tmp_path):
         assert subjects == ["from the project server", "from the plugin server"]
 
 
+def _add_then_fail(store) -> None:
+    """Raise inside a transaction that has already added a task.
+
+    A function of its own so the `raise` ends this body, not the test's: CodeQL
+    does not model `pytest.raises` swallowing it, and reported the assertion
+    after the block as unreachable.
+    """
+    with store.transaction() as state:
+        task_store.add(state, "s", "half-done")
+        raise ValueError("refused")
+
+
 @pytest.mark.parametrize("persistent", [True, False])
 def test_a_failed_transaction_writes_nothing(tmp_path, persistent):
     store = task_store.Store(_path(tmp_path) if persistent else None)
     with store.transaction() as state:
         task_store.add(state, "s", "kept")
     before = store.read()
-    with pytest.raises(ValueError, match="refused"), store.transaction() as state:
-        task_store.add(state, "s", "half-done")
-        raise ValueError("refused")
+    with pytest.raises(ValueError, match="refused"):
+        _add_then_fail(store)
     assert store.read() == before
 
 
