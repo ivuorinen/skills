@@ -178,9 +178,11 @@ uv run --quiet scripts/bench-recall.py --compare <base>.json <cand>.json \
   --acceptance benchmarks/acceptance.json
 ```
 
-`--run` copies the cases and the `--skill-dir` tree once, before the first agent
-starts, and every repetition reads those copies, so an edit during a run changes
-nothing it measures. `{skill_dir}` is the path of the copy.
+Both modes copy the cases, and `--run` the `--skill-dir` tree, before anything
+else. The case files, the digests and every repetition are read from the copies,
+so an edit during a run changes nothing it measures. Links are followed, so a
+copy holds the files they named. `{skill_dir}` is a further copy made for each
+agent: what one writes there, the next does not read.
 
 `--out` writes a run record: the digests of the corpus, the skill and the
 command template, the usage format, the timeout, the repeat count, the graded
@@ -189,7 +191,9 @@ its grades, counts and model ids, and in `pressure_removed` the path and text of
 each `must_keep` entry the run removed, as the case file states them. The path
 must be a new file, so a run that fails cannot leave an older record to be read
 as its own, and a record another run wrote there meanwhile is not replaced. A
-record that cannot be written is printed to stdout.
+record that cannot be written is printed to stdout. One appears at the path only
+when it is whole, so a run that is killed leaves nothing there; the audited
+copies `--keep` leaves can still be graded with `--grade`.
 
 The agent's output and its session id are parsed and dropped, and the command is
 recorded as a digest. Keep credentials out of the template all the same, and

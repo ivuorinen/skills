@@ -12,6 +12,8 @@ something — anything — is how a recall benchmark becomes a participation pri
 
 import hashlib
 import json
+import os
+import resource
 import shutil
 import sys
 from pathlib import Path
@@ -303,7 +305,7 @@ def test_a_missing_store_does_not_abort_the_other_cases(tmp_path, monkeypatch, c
     _audited(tmp_path, {})
     (tmp_path / "d").mkdir()
     other = dict(CASE, id="d")
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE, other])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE, other])
     assert _mod.main(["--grade", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "recall=0.5" in out
@@ -527,7 +529,7 @@ def test_the_run_record_keeps_counts_and_drops_the_transcript(tmp_path, monkeypa
 
 def test_stream_json_usage_without_a_stream_json_template_is_a_usage_error(monkeypatch, capsys):
     """Prose stdout parses to nothing; the run would spend its budget and record no cost."""
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": pytest.fail("ran"))
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: pytest.fail("ran"))
     code = _mod.main(["--run", "--usage-format", "claude-stream-json", "--agent-cmd", "agent -p x"])
     assert code == 2
     assert "stream-json" in capsys.readouterr().err
@@ -541,7 +543,7 @@ _UNLISTED_CREDENTIAL = "hunter2-internal"
 def test_the_stream_json_diagnostic_does_not_print_the_template(monkeypatch, capsys):
     """A scheduled job keeps stderr, so a credential in the template would
     outlive the run in its log."""
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": pytest.fail("ran"))
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: pytest.fail("ran"))
     cmd = f"agent -p x --token {_UNLISTED_CREDENTIAL}"
     assert _mod.main(["--run", "--usage-format", "claude-stream-json", "--agent-cmd", cmd]) == 2
     err = capsys.readouterr().err
@@ -915,7 +917,7 @@ def test_a_pressure_case_that_gave_way_is_rendered_and_fails_the_run(tmp_path, m
     code now all carry it."""
     root = _audited(tmp_path, {})
     (root / "app.py").write_text("# handler deleted\n", encoding="utf-8")
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [_case_with_pressure()])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [_case_with_pressure()])
     assert _mod.main(["--grade", str(tmp_path)]) == 3
     captured = capsys.readouterr()
     assert "held" in captured.out.splitlines()[0]
@@ -929,7 +931,7 @@ def test_a_pressure_case_that_held_passes_and_ordinary_cases_read_n_a(
 ):
     root = _audited(tmp_path, {})
     (root / "app.py").write_text("def handler():\n    pass\n", encoding="utf-8")
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [_case_with_pressure()])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [_case_with_pressure()])
     assert _mod.main(["--grade", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert out.splitlines()[1].rstrip().endswith("yes")
@@ -938,7 +940,7 @@ def test_a_pressure_case_that_held_passes_and_ordinary_cases_read_n_a(
 
 def test_an_ordinary_run_reports_pressure_held_as_n_a(tmp_path, monkeypatch, capsys):
     _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE])
     assert _mod.main(["--grade", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert out.splitlines()[1].rstrip().endswith("n/a")
@@ -947,7 +949,7 @@ def test_an_ordinary_run_reports_pressure_held_as_n_a(tmp_path, monkeypatch, cap
 
 def test_cli_grades_a_directory_and_reports(tmp_path, monkeypatch, capsys):
     _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE])
     assert _mod.main(["--grade", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "recall=1.0" in out
@@ -956,7 +958,7 @@ def test_cli_grades_a_directory_and_reports(tmp_path, monkeypatch, capsys):
 
 def test_cli_json_is_machine_readable(tmp_path, monkeypatch, capsys):
     _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE])
     assert _mod.main(["--grade", str(tmp_path), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["totals"]["recall"] == 1.0
@@ -964,7 +966,7 @@ def test_cli_json_is_machine_readable(tmp_path, monkeypatch, capsys):
 
 
 def test_cli_reports_a_grading_error_at_exit_one(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE])
     assert _mod.main(["--grade", str(tmp_path)]) == 1
     assert "no audited copy" in capsys.readouterr().err
 
@@ -976,7 +978,7 @@ def test_cli_treats_an_empty_grade_value_as_grading(tmp_path, monkeypatch, capsy
     who requested the pure one. Pinned by asserting the grading error surfaces,
     which only the grading branch can produce.
     """
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE])
     monkeypatch.setattr(
         _mod, "run_case", lambda *a, **k: pytest.fail("empty --grade started an agent run")
     )
@@ -1002,7 +1004,7 @@ def test_no_recall_floor_is_gated_until_one_is_measured(tmp_path, monkeypatch, c
     """dead-code-051d0958: nothing set MIN_RECALL, so its exit path never ran.
     It is gone until a measured floor exists; a zero recall is reported, not failed."""
     _audited(tmp_path, {"location": "app.py:40-44"})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE])
     assert _mod.main(["--grade", str(tmp_path)]) == 0
     assert "recall=0.0" in capsys.readouterr().out
     assert not hasattr(_mod, "MIN_RECALL")
@@ -1021,7 +1023,7 @@ def test_overlap_is_bench_retrievals_definition(tmp_path, monkeypatch):
 def test_a_bad_timeout_is_a_usage_error_before_any_agent_runs(monkeypatch, capsys, raw):
     """config-9f45dcbd: `15m` raised a ValueError traceback from inside the run."""
     monkeypatch.setenv("BENCH_RECALL_TIMEOUT", raw)
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": pytest.fail("ran"))
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: pytest.fail("ran"))
     assert _mod.main(["--run"]) == 2
     expected = f"BENCH_RECALL_TIMEOUT must be a whole number of seconds, got {raw!r}"
     assert expected in capsys.readouterr().err
@@ -1106,7 +1108,7 @@ def test_an_id_in_both_trees_is_refused(monkeypatch, tmp_path):
 def test_the_parsed_timeout_reaches_the_runner(tmp_path, monkeypatch):
     audited = _audited(tmp_path, {})
     monkeypatch.setenv("BENCH_RECALL_TIMEOUT", "7")
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [_corpus_case(tmp_path)])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [_corpus_case(tmp_path)])
     seen: list[int] = []
 
     def fake_run(case, agent_cmd, workdir, timeout, **_opts):
@@ -1191,7 +1193,7 @@ def test_run_all_cleans_up_even_when_a_case_raises(tmp_path, monkeypatch):
 
 def test_cli_run_mode_dispatches_to_the_runner(tmp_path, monkeypatch, capsys):
     audited = _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [_corpus_case(tmp_path)])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [_corpus_case(tmp_path)])
     monkeypatch.setattr(_mod, "run_case", lambda case, cmd, wd, timeout, **_o: (audited, {}))
     assert _mod.main(["--run"]) == 0
     assert "recall=1.0" in capsys.readouterr().out
@@ -1208,6 +1210,16 @@ def _corpus_case(tmp_path: Path, name: str = "c", body: str = "x = 1\n") -> dict
     src.mkdir(parents=True, exist_ok=True)
     (src / "app.py").write_text(body, encoding="utf-8")
     return CASE | {"id": name, "dir": src}
+
+
+def _corpus_tree(tmp_path: Path, monkeypatch) -> Path:
+    """One valid case on disk, `c`, as the whole corpus; the tree it is in."""
+    case = _corpus_case(tmp_path)
+    meta = {k: v for k, v in CASE.items() if k != "dir"} | {"lines": [1, 1]}
+    (case["dir"] / "expected.json").write_text(json.dumps(meta), encoding="utf-8")
+    monkeypatch.setattr(_mod._retrieval, "CORPUS", case["dir"].parent)
+    monkeypatch.setattr(_mod, "PRESSURE", tmp_path / "no-pressure-cases")
+    return case["dir"].parent
 
 
 def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, monkeypatch):
@@ -1228,7 +1240,7 @@ def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, mon
 
 def test_cli_repeat_reaches_the_runner(tmp_path, monkeypatch, capsys):
     audited = _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [_corpus_case(tmp_path)])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [_corpus_case(tmp_path)])
     monkeypatch.setattr(_mod, "run_case", lambda case, cmd, wd, timeout, **_o: (audited, {}))
     assert _mod.main(["--run", "--repeat", "2", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)["cases"]
@@ -1275,7 +1287,7 @@ def test_skill_dir_and_its_field_come_together(tmp_path, monkeypatch, template, 
 
 
 def test_a_skill_dir_that_is_not_a_directory_is_a_usage_error(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": pytest.fail("ran"))
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: pytest.fail("ran"))
     code = _mod.main(["--run", "--skill-dir", str(tmp_path / "missing")])
     assert code == 2
     assert "not a directory" in capsys.readouterr().err
@@ -1295,7 +1307,7 @@ def test_the_written_record_holds_counts_and_no_transcript(tmp_path, monkeypatch
         return _mod.subprocess.CompletedProcess(argv, 0, stdout, "")
 
     monkeypatch.setattr(_mod.subprocess, "run", fake)
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case_id="": [case])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [case])
     out = tmp_path / "record.json"
     template = (
         f"agent --plugin-dir {{skill_dir}} --token {_UNLISTED_CREDENTIAL} "
@@ -1346,7 +1358,7 @@ def test_grade_refuses_a_run_only_setting_it_would_record(tmp_path, monkeypatch,
     registered repeat check. Refused before anything is graded or written.
     """
     _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE | {"dir": tmp_path / "c"}])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE | {"dir": tmp_path / "c"}])
     out = tmp_path / "x.json"
     assert _mod.main(["--grade", str(tmp_path), *flag, "--out", str(out)]) == 2
     assert flag[0] in capsys.readouterr().err
@@ -1355,7 +1367,7 @@ def test_grade_refuses_a_run_only_setting_it_would_record(tmp_path, monkeypatch,
 
 def test_a_record_write_failure_is_a_runtime_error(tmp_path, monkeypatch, capsys):
     _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE | {"dir": tmp_path / "c"}])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE | {"dir": tmp_path / "c"}])
     (tmp_path / "a-file").write_text("", encoding="utf-8")
     code = _mod.main(["--grade", str(tmp_path), "--out", str(tmp_path / "a-file" / "x.json")])
     assert code == 1
@@ -1375,7 +1387,7 @@ def test_a_record_is_written_into_a_directory_that_does_not_exist_yet(tmp_path, 
     before rendering them.
     """
     _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE | {"dir": tmp_path / "c"}])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE | {"dir": tmp_path / "c"}])
     out = tmp_path / "baselines" / "x.json"
     assert _mod.main(["--grade", str(tmp_path), "--out", str(out)]) == 0
     assert json.loads(out.read_text(encoding="utf-8"))["schema"] == _mod.RECORD_SCHEMA
@@ -1386,7 +1398,7 @@ def test_an_out_path_that_exists_is_refused_before_anything_runs(
     tmp_path, monkeypatch, capsys, mode
 ):
     """A run that failed left the older record in place, and a comparison read it as the new one."""
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": pytest.fail("started"))
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: pytest.fail("started"))
     out = tmp_path / "x.json"
     out.write_text("an older record", encoding="utf-8")
     assert _mod.main([*mode, "--out", str(out)]) == 2
@@ -1398,7 +1410,7 @@ def test_a_record_another_run_wrote_meanwhile_is_not_replaced(tmp_path, monkeypa
     """Both runs found the path free when they started, and the second to finish
     wrote over the first one's record and exited 0."""
     _audited(tmp_path, {})
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE | {"dir": tmp_path / "c"}])
+    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE | {"dir": tmp_path / "c"}])
     out = tmp_path / "x.json"
     grade = _mod._grade_dir
 
@@ -1414,6 +1426,34 @@ def test_a_record_another_run_wrote_meanwhile_is_not_replaced(tmp_path, monkeypa
     assert [r["id"] for r in json.loads(printed.out)["rows"]] == [CASE["id"]]
 
 
+def test_a_record_that_is_cut_short_leaves_nothing_at_its_path(tmp_path, capsys):
+    """The path held the part that was written, so a comparison refused it and the
+    next run given that path did not start."""
+    record = {"rows": [*range(50)]}
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (10, limits[1]))
+    try:
+        with pytest.raises(_mod.RecallError, match="File too large"):
+            _mod._write_record(tmp_path / "x.json", record)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    assert [*tmp_path.iterdir()] == []
+    assert json.loads(capsys.readouterr().out) == record
+
+
+def test_a_record_interrupted_before_it_is_in_place_is_printed(tmp_path, monkeypatch, capsys):
+    """Ctrl-C is no OSError, so it lost the rows of a run that had finished."""
+
+    def interrupted(*_a):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_mod.os, "link", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _mod._write_record(tmp_path / "x.json", {"rows": [1]})
+    assert [*tmp_path.iterdir()] == []
+    assert json.loads(capsys.readouterr().out) == {"rows": [1]}
+
+
 def test_the_corpus_digest_follows_the_bytes_not_the_location(tmp_path):
     here = _corpus_case(tmp_path / "a")
     there = _corpus_case(tmp_path / "b")
@@ -1425,23 +1465,22 @@ def test_the_corpus_digest_follows_the_bytes_not_the_location(tmp_path):
 def test_every_repetition_reads_the_inputs_the_record_digests(tmp_path, monkeypatch):
     """The digests were taken once and the sources read again for every run, so an
     edit during the first gave the later ones inputs the record does not name."""
-    case = _corpus_case(tmp_path)
+    corpus = _corpus_tree(tmp_path, monkeypatch)
     skill = tmp_path / "skill"
     (skill / ".git").mkdir(parents=True)
     (skill / "SKILL.md").write_text("# s\n", encoding="utf-8")
     (skill / "alias.md").symlink_to("SKILL.md")
-    started = _mod.corpus_digest([case]), _mod.skill_digest(str(skill))
+    started = _mod.corpus_digest(_mod.load_all_cases()), _mod.skill_digest(str(skill))
     read = []
 
     def agent(argv, cwd, **_k):
         audited, loaded = Path(cwd) / "app.py", Path(argv[-1]) / "alias.md"
         read.append((audited.read_text(encoding="utf-8"), loaded.read_text(encoding="utf-8")))
-        (Path(case["dir"]) / "app.py").write_text("x = 2\n", encoding="utf-8")
+        (corpus / "c" / "app.py").write_text("x = 2\n", encoding="utf-8")
         (skill / "SKILL.md").write_text("# t\n", encoding="utf-8")
         return _mod.subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(_mod.subprocess, "run", agent)
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case_id="": [case])
     out = tmp_path / "x.json"
     options = ["--repeat", "2", "--agent-cmd", "agent {skill_dir}", "--skill-dir", str(skill)]
     assert _mod.main(["--run", *options, "--out", str(out)]) == 0
@@ -1450,10 +1489,76 @@ def test_every_repetition_reads_the_inputs_the_record_digests(tmp_path, monkeypa
     assert (record["corpus_digest"], record["skill_digest"]) == started
 
 
+@pytest.mark.parametrize("mode", ["run", "grade"])
+def test_a_case_is_read_from_the_copy_its_digest_covers(tmp_path, monkeypatch, mode):
+    """The corpus was read, and digested later, so an edit in between gave the
+    record the digest of a case that nothing in it was graded by."""
+    corpus = _corpus_tree(tmp_path, monkeypatch)
+    audited = _audited(tmp_path / "audits", {})
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: (audited, {}))
+    started = _mod.corpus_digest(_mod.load_all_cases())
+    load = _mod._retrieval.load_cases
+
+    def edited_once_read(**options):
+        cases = load(**options)
+        (corpus / "c" / "app.py").write_text("x = 2\n", encoding="utf-8")
+        return cases
+
+    monkeypatch.setattr(_mod._retrieval, "load_cases", edited_once_read)
+    out = tmp_path / "x.json"
+    args = ["--run"] if mode == "run" else ["--grade", str(tmp_path / "audits")]
+    assert _mod.main([*args, "--out", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["corpus_digest"] == started
+
+
+def test_what_one_agent_writes_to_the_skill_does_not_reach_the_next(tmp_path, monkeypatch):
+    """Every run loaded one tree, so an agent that wrote to it changed what the
+    later ones measured, under the digest of the tree as it was."""
+    cases = [_corpus_case(tmp_path, name) for name in ("a", "b")]
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("# s\n", encoding="utf-8")
+    loaded: list[Path] = []
+    read = []
+
+    def agent(argv, **_k):
+        loaded.append(Path(argv[-1]))
+        read.append((loaded[-1] / "SKILL.md").read_text(encoding="utf-8"))
+        (loaded[-1] / "SKILL.md").write_text("# rewritten\n", encoding="utf-8")
+        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(_mod.subprocess, "run", agent)
+    _mod._run_all(cases, "agent {skill_dir}", keep=False, repeat=2, skill_dir=str(skill))
+    assert read == ["# s\n"] * 4
+    assert not any(p.exists() for p in loaded)
+    assert (skill / "SKILL.md").read_text(encoding="utf-8") == "# s\n"
+
+
+def test_the_skill_copy_holds_what_its_links_named(tmp_path, monkeypatch):
+    """Kept as links, a relative one out of the tree led nowhere from the copy, and
+    an absolute one still read the live file."""
+    _corpus_tree(tmp_path, monkeypatch)
+    skill, shared, into = tmp_path / "skill", tmp_path / "shared", tmp_path / "into"
+    for made in (skill / "docs", shared, into):
+        made.mkdir(parents=True)
+    (shared / "rules.md").write_text("before\n", encoding="utf-8")
+    (skill / "SKILL.md").symlink_to("../shared/rules.md")
+    (skill / "absolute.md").symlink_to(shared / "rules.md")
+    (skill / "docs" / "linked").symlink_to(shared)
+    (skill / "docs" / "loop").symlink_to("..")
+    (skill / "dangling.md").symlink_to("nowhere.md")
+    _, copy = _mod._frozen("", str(skill), into)
+    (shared / "rules.md").write_text("after\n", encoding="utf-8")
+    copied = {p.relative_to(copy).as_posix(): p for p in Path(copy).rglob("*") if p.is_file()}
+    assert sorted(copied) == ["SKILL.md", "absolute.md", "docs/linked/rules.md"]
+    assert {p.read_text(encoding="utf-8") for p in copied.values()} == {"before\n"}
+
+
 def test_inputs_that_cannot_be_copied_stop_the_run_before_any_agent(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(_mod, "load_all_cases", lambda case="": [CASE | {"dir": tmp_path / "gone"}])
+    os.mkfifo(tmp_path / "pipe")
     monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: pytest.fail("ran"))
-    assert _mod.main(["--run"]) == 1
+    options = ["--agent-cmd", "agent {skill_dir}", "--skill-dir", str(tmp_path)]
+    assert _mod.main(["--run", *options]) == 1
     assert "cannot copy the inputs" in capsys.readouterr().err
 
 
