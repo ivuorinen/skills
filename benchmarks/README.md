@@ -178,10 +178,11 @@ uv run --quiet scripts/bench-recall.py --compare <base>.json <cand>.json \
   --acceptance benchmarks/acceptance.json
 ```
 
-`--out` writes a run record: the corpus and skill digests, the redacted
-command, the usage format, the timeout, the repeat count, the graded rows and
-the totals. It holds counts, ids and digests only. The agent's output and its
-session id are parsed and dropped.
+`--out` writes a run record: the digests of the corpus, the skill and the
+command template, the usage format, the timeout, the repeat count, the graded
+rows and the totals. It holds counts, ids and digests only. The agent's output
+and its session id are parsed and dropped, and the command's text is neither
+recorded nor printed, since a template can carry a credential.
 
 `--compare` reads two records and touches nothing else. It computes every rate
 from their rows and does not read the totals they state. It exits 2 when they

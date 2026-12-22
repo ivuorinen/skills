@@ -10,6 +10,7 @@ defect only when it pointed at the right LINES. Crediting it for filing
 something — anything — is how a recall benchmark becomes a participation prize.
 """
 
+import hashlib
 import json
 import shutil
 import sys
@@ -532,18 +533,19 @@ def test_stream_json_usage_without_a_stream_json_template_is_a_usage_error(monke
     assert "stream-json" in capsys.readouterr().err
 
 
-def test_the_stream_json_diagnostic_redacts_the_template(monkeypatch, capsys):
-    """The run record redacts `--agent-cmd`; this early refusal printed it verbatim.
+# A credential in no vendor's format: redaction matches known shapes, so it let
+# this one through everywhere the command text was printed or stored.
+_PLAIN_SECRET = "hunter2-internal"
 
-    A scheduled job keeps stderr, so a token in the template outlived the run in
-    a log, the one output that skipped the redaction the record applies.
-    """
+
+def test_the_stream_json_diagnostic_does_not_print_the_template(monkeypatch, capsys):
+    """A scheduled job keeps stderr, so a credential in the template would
+    outlive the run in its log."""
     monkeypatch.setattr(_mod, "load_all_cases", lambda case="": pytest.fail("ran"))
-    token = "gh" + "p_" + "A" * 36
-    cmd = f"agent -p x --token {token}"
+    cmd = f"agent -p x --token {_PLAIN_SECRET}"
     assert _mod.main(["--run", "--usage-format", "claude-stream-json", "--agent-cmd", cmd]) == 2
     err = capsys.readouterr().err
-    assert "stream-json" in err and token not in err
+    assert "stream-json" in err and _PLAIN_SECRET not in err
 
 
 def test_run_case_reports_a_failed_agent_command(tmp_path):
@@ -662,24 +664,33 @@ def test_run_case_reports_a_command_that_cannot_start(tmp_path, monkeypatch):
         raise OSError("no shell")
 
     monkeypatch.setattr(_mod.subprocess, "run", boom)
-    with pytest.raises(_mod.RecallError, match="failed to run"):
+    with pytest.raises(_mod.RecallError, match=r"failed to run \(OSError\)"):
         _mod.run_case(case, "true", tmp_path / "work")
 
 
-def test_a_timed_out_agent_does_not_print_its_token(tmp_path, monkeypatch):
+def test_a_command_that_is_not_found_is_not_quoted(tmp_path):
+    """No shell runs the template, so a leading `KEY=value` is the program name,
+    and the operating system's error quotes the name it could not find."""
+    case = CASE | {"dir": tmp_path / "src"}
+    (tmp_path / "src").mkdir()
+    with pytest.raises(_mod.RecallError, match="No such file or directory") as raised:
+        _mod.run_case(case, f"KEY={_PLAIN_SECRET} agent", tmp_path / "work")
+    assert _PLAIN_SECRET not in str(raised.value)
+
+
+def test_a_timed_out_agent_does_not_print_its_command(tmp_path, monkeypatch):
     """`TimeoutExpired` quotes the whole argv, so the template's token reached stderr."""
     case = CASE | {"dir": tmp_path / "src"}
     (tmp_path / "src").mkdir()
-    token = "gh" + "p_" + "A" * 36
 
     def slow(argv, **_k):
         """The agent that never finishes: what `subprocess.run` raises at the timeout."""
         raise _mod.subprocess.TimeoutExpired(argv, 5)
 
     monkeypatch.setattr(_mod.subprocess, "run", slow)
-    with pytest.raises(_mod.RecallError, match="failed to run") as raised:
-        _mod.run_case(case, f"agent --token {token}", tmp_path / "work")
-    assert token not in str(raised.value)
+    with pytest.raises(_mod.RecallError, match="timed out after 5s") as raised:
+        _mod.run_case(case, f"agent --token {_PLAIN_SECRET}", tmp_path / "work", timeout=5)
+    assert _PLAIN_SECRET not in str(raised.value)
 
 
 # ── aggregation and CLI ──────────────────────────────────────────────────────
@@ -1271,8 +1282,8 @@ def test_a_skill_dir_that_is_not_a_directory_is_a_usage_error(tmp_path, monkeypa
 
 
 def test_the_written_record_holds_counts_and_no_transcript(tmp_path, monkeypatch):
-    """`--out` end to end: the agent's stdout carries a session id, its prose and
-    a token, and none of them reaches the file; the redacted command does."""
+    """`--out` end to end: the agent's stdout carries a session id and its prose,
+    the template a credential, and none of them reaches the file."""
     case = _corpus_case(tmp_path)
     skill = tmp_path / "skill"
     (skill / "__pycache__").mkdir(parents=True)
@@ -1286,10 +1297,9 @@ def test_the_written_record_holds_counts_and_no_transcript(tmp_path, monkeypatch
     monkeypatch.setattr(_mod.subprocess, "run", fake)
     monkeypatch.setattr(_mod, "load_all_cases", lambda case_id="": [case])
     out = tmp_path / "record.json"
-    # Assembled from parts, as TestRedactVendorCoverage does, so no contiguous
-    # vendor shape sits in this file for a secret scanner to report.
-    token = "gh" + "p_" + "A" * 36
-    template = f"agent --plugin-dir {{skill_dir}} --token {token} --output-format stream-json"
+    template = (
+        f"agent --plugin-dir {{skill_dir}} --token {_PLAIN_SECRET} --output-format stream-json"
+    )
     code = _mod.main(
         [
             "--run",
@@ -1308,7 +1318,8 @@ def test_the_written_record_holds_counts_and_no_transcript(tmp_path, monkeypatch
     assert tuple(record) == _mod.RECORD_KEYS
     text = out.read_text(encoding="utf-8")
     assert "sess-1234" not in text and "final prose" not in text
-    assert token not in text
+    assert _PLAIN_SECRET not in text
+    assert record["agent_cmd_digest"] == hashlib.sha256(template.encode()).hexdigest()
     assert record["rows"][0]["input_tokens"] == 100
     assert record["repeat"] == 1 and record["timeout"] == _mod.DEFAULT_TIMEOUT
     assert record["skill_digest"] == _mod.skill_digest(str(skill))
@@ -1402,7 +1413,7 @@ def _recorded(rows: list[dict]) -> dict:
         "date": "2026-12-21T10:00:00+00:00",
         "corpus_digest": "c0ffee",
         "skill_digest": "base",
-        "agent_cmd": "agent",
+        "agent_cmd_digest": "a9e47",
         "usage_format": "claude-stream-json",
         "timeout": 900,
         "repeat": 5,

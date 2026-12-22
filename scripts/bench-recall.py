@@ -150,7 +150,7 @@ RECORD_KEYS = (
     "date",
     "corpus_digest",
     "skill_digest",
-    "agent_cmd",
+    "agent_cmd_digest",
     "usage_format",
     "timeout",
     "repeat",
@@ -555,10 +555,13 @@ def run_case(
             text=True,
             timeout=timeout,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        # Redacted: `TimeoutExpired` quotes the whole argv, token and all.
+    except subprocess.TimeoutExpired as exc:
+        # Never `str(exc)`, here or below: it quotes the argv, and redaction only
+        # knows the credential formats it lists.
+        raise RecallError(f"{case['id']}: agent command timed out after {timeout}s") from exc
+    except OSError as exc:
         raise RecallError(
-            f"{case['id']}: agent command failed to run ({findings.redact(str(exc))})"
+            f"{case['id']}: agent command failed to run ({exc.strerror or type(exc).__name__})"
         ) from exc
     wall_seconds = round(time.monotonic() - started, 3)
     if result.returncode != 0:
@@ -812,15 +815,16 @@ def run_record(
     """What `--out` writes: `RECORD_KEYS` and nothing else.
 
     The rows carry counts the grader and `parse_usage` produced, never agent
-    output; `agent_cmd` is redacted because an operator's template can carry a
-    token. `timeout` is the one this run used.
+    output. The command template is recorded as a digest: an operator's can carry
+    a credential in a format no redaction knows, and a comparison only asks
+    whether two runs used the same one. `timeout` is the one this run used.
     """
     record = {
         "schema": RECORD_SCHEMA,
         "date": datetime.now(UTC).isoformat(timespec="seconds"),
         "corpus_digest": corpus_digest(cases),
         "skill_digest": skill_digest(args.skill_dir),
-        "agent_cmd": findings.redact(args.agent_cmd),
+        "agent_cmd_digest": hashlib.sha256(args.agent_cmd.encode()).hexdigest(),
         "usage_format": args.usage_format,
         "timeout": timeout,
         "repeat": args.repeat,
@@ -1115,13 +1119,12 @@ def _run_usage_problem(args: argparse.Namespace) -> str:
     """Why this `--run` must not start, or "" when it may. Checked before any agent runs."""
     # Without stream-json the agent prints prose, the adapter reads no event, and
     # every usage field comes back null — a run that cost the full budget and
-    # recorded nothing about it. Redacted as the run record is: stderr outlives the
-    # run in a scheduled job's log, and the template can carry a token.
+    # recorded nothing about it. The template is not quoted back: stderr outlives
+    # the run in a scheduled job's log, and the template can carry a credential.
     if args.usage_format == "claude-stream-json" and "stream-json" not in args.agent_cmd:
         return (
             "--usage-format claude-stream-json reads stream-json events, and --agent-cmd "
-            f"does not ask for them: {findings.redact(args.agent_cmd)!r}. "
-            "Add `--output-format stream-json --verbose` to the template."
+            "does not ask for them. Add `--output-format stream-json --verbose` to the template."
         )
     if args.skill_dir and not Path(args.skill_dir).is_dir():
         return f"--skill-dir {args.skill_dir!r} is not a directory"

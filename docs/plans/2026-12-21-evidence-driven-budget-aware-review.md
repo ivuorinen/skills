@@ -129,7 +129,7 @@ configurations include them and the comparison still isolates the protocol in C.
     - New flags `--repeat N` and `--out PATH`. A run record holds `schema: 1`,
       `date`, `corpus_digest` (sha256 over every case file's path and bytes, sorted),
       `skill_digest` (sha256 over the `--skill-dir` tree, null without one),
-      `agent_cmd` (passed through `findings.redact`), `usage_format`, `timeout`,
+      `agent_cmd_digest` (sha256 of the template), `usage_format`, `timeout`,
       `repeat`, `rows` and `totals`. The template gains a `{skill_dir}` placeholder.
     - `--compare BASE CAND --acceptance FILE` is pure:
       - It exits 2 when the corpus digest, the case set or the repeat count differ,
@@ -393,7 +393,7 @@ configurations include them and the comparison still isolates the protocol in C.
     --usage-format claude-stream-json --skill-dir <checkout> --out
     benchmarks/baselines/<date>-<config>.json` once against the main checkout and
     once against the PR 3 checkout. Both runs happen on the same day, with the same
-    `agent_cmd` apart from the skill directory, and the same timeout. Verify: both
+    `agent_cmd_digest` (the template names `{skill_dir}`) and timeout. Verify: both
     records are written, the corpus digests match, and the model ids are recorded.
 3. **E3. Compare and record.** Run `--compare base cand --acceptance
     benchmarks/acceptance.json`. Confirm that the `acceptance.json` commit comes
@@ -571,7 +571,7 @@ configurations include them and the comparison still isolates the protocol in C.
   - `np_ledger_query` returns its results inside an untrusted-data envelope;
   - no recorded text is ever executed, which is one reason the `proof` field was
     cut;
-  - the run record excludes stdout and `session_id`, and `agent_cmd` is redacted;
+  - the run record excludes stdout, `session_id` and the command's text;
   - task D1 pins which modules can open network connections;
   - documented intent can never clear a security consequence (task C1).
 - **errors / leaks:**
