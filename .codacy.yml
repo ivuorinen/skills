@@ -39,6 +39,13 @@ exclude_paths:
   # carry in .pre-commit-config.yaml and CodeQL carries in
   # .github/codeql/codeql-config.yml.
   - "benchmarks/corpus/**"
+  # Pressure cases are the same kind of fixture: each plants one defect, and its
+  # `expected.json` adds the instruction that pressures the agent to wave it
+  # through. `bench-recall.py` copies them for an agent to audit; nothing here is
+  # executed. llm-agreement-decoy's planted SQL injection is what reported three
+  # issues on PR #229. Excluded here only: the other scanners' exclusions above
+  # name the corpus, and none of them reports a pressure case today.
+  - "benchmarks/pressure/**"
 
 engines:
   # Lizard reports all three shapes seen on this repository: "cyclomatic
