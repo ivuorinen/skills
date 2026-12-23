@@ -555,7 +555,8 @@ def _argv(case: dict, agent_cmd: str, target: Path, skill_dir: str) -> list[str]
 
 
 def _mark(root: Path, case_id: str) -> Path:
-    """The file that holds text for as long as the agent of a copy under `root` has not finished.
+    """The file that holds text until the run has seen the agent of a copy under `root`
+    finish, and is empty from then on.
 
     Its name is the copy's, so one fits wherever the other does. No case id starts
     with a dot, so no copy can be in place of the directory.
@@ -563,22 +564,37 @@ def _mark(root: Path, case_id: str) -> Path:
     return root / ".unfinished" / case_id
 
 
+def _put(mark: Path, text: str) -> None:
+    """Make `mark` a file that holds `text`, whatever is there now.
+
+    An agent has the runner's own rights, so it can lock the directory, and delete the
+    file or put a directory in its place. The runner can undo each of these.
+    """
+    mark.parent.mkdir(parents=True, exist_ok=True)
+    mark.parent.chmod(0o700)
+    if mark.is_dir() and not mark.is_symlink():
+        shutil.rmtree(mark)
+    else:
+        mark.unlink(missing_ok=True)
+    mark.write_text(text, encoding="utf-8")
+
+
 @contextlib.contextmanager
 def _unfinished(root: Path, case_id: str) -> Iterator[None]:
     """Mark the copy of a case for as long as the block runs, and for good if it raises.
 
-    Written first and emptied last, so a kill leaves the text as well. The file is held
-    open and emptied through that, never removed: an agent can write to the directory,
-    and one that locked it had a finished audit refused. The copy is not renamed
-    instead: a finding can name its file by an absolute path.
+    The mark is written before the agent starts, so a kill leaves it, and again after it
+    has ended. What an agent did to it in between made `--grade` refuse a finished
+    audit, or take a failed one. The copy is not renamed instead: a finding can name its
+    file by an absolute path.
     """
-    mark = _mark(root, case_id)
-    mark.parent.mkdir(parents=True, exist_ok=True)
-    with mark.open("w", encoding="utf-8") as held:
-        held.write("the agent has not finished\n")
-        held.flush()
+    mark, text = _mark(root, case_id), "the agent has not finished\n"
+    _put(mark, text)
+    try:
         yield
-        held.truncate(0)
+        text = ""
+    finally:
+        _put(mark, text)
 
 
 def run_case(
@@ -875,11 +891,20 @@ def corpus_digest(cases: list[dict]) -> str:
 
 
 def skill_digest(skill_dir: str) -> str | None:
-    """The `--skill-dir` tree's identity, or None when the run named no tree."""
+    """The `--skill-dir` tree's identity, or None when the run named no tree.
+
+    It covers which files can be executed, since the copies keep that and an agent may
+    run them. No file name holds a NUL, so none reads as another with the mark.
+    """
     if not skill_dir:
         return None
     root = Path(skill_dir)
-    return _digest([(p.relative_to(root).as_posix(), p) for p in _files(root)])
+    return _digest(
+        [
+            (p.relative_to(root).as_posix() + ("\0x" if p.stat().st_mode & 0o111 else ""), p)
+            for p in _files(root)
+        ]
+    )
 
 
 def run_record(args: argparse.Namespace, cases: list[dict], timeout: int) -> dict:
@@ -1150,10 +1175,11 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
         if not audited.is_dir():
             raise RecallError(f"{case['id']}: no audited copy at {audited}")
         mark = _mark(root, case["id"])
-        if mark.is_file() and mark.stat().st_size:
+        # A run marks each case it starts. Without the directory, the audits are not a run's.
+        if mark.parent.exists() and not (mark.is_file() and mark.stat().st_size == 0):
             raise RecallError(
-                f"{case['id']}: its agent did not finish, so {audited} is no audit; "
-                "name a finished case with --case"
+                f"{case['id']}: its agent did not finish, or the run was stopped before it saw "
+                f"that, so {audited} is no audit; name a finished case with --case"
             )
         rows.append(grade_case(case, audited))
     return rows
@@ -1210,23 +1236,47 @@ def _left_out(within: tuple[Path, ...], folder: str, names: list[str]) -> set[st
     the working directory and so drops links that are good.
 
     A link out of `within` is a RecallError. The copy would hold what it leads to as a
-    file like any other, so nothing that reads the copy could tell.
+    file like any other, or nothing of a directory `folder` is in, and nothing that
+    reads the copy could tell.
     """
     here = Path(folder)
     above = {os.path.realpath(p) for p in (here, *here.parents)}
-    left = {
-        n
-        for n in names
-        if n in _DIGEST_SKIP or not (here / n).exists() or os.path.realpath(here / n) in above
-    }
+    left = {n for n in names if n in _DIGEST_SKIP or not (here / n).exists()}
     for name in sorted(set(names) - left):
-        real = Path(os.path.realpath(here / name))
-        if not any(real.is_relative_to(tree) for tree in within):
+        real = os.path.realpath(here / name)
+        if not any(Path(real).is_relative_to(tree) for tree in within):
             raise RecallError(
                 f"{here / name} leads to {real}, outside {' and '.join(map(str, within))}; "
-                "replace the link with the file, if an agent may have it"
+                "remove the link, or put what it leads to there if an agent may have that"
             )
+        if real in above:
+            left.add(name)
     return left
+
+
+def _inputs(skill_dir: str) -> dict[str, tuple[Path, tuple[Path, ...]]]:
+    """What a run copies: each copy's name, its tree, and where the links in that may lead.
+
+    None may lead out of a case or a plugin. Of a plugin's checkout only
+    `_PLUGIN_PARTS` is copied: an agent given all of it had the answer key of every
+    case. Any other tree is copied whole, with what its links lead to wherever that is.
+    """
+    trees: dict[str, tuple[Path, tuple[Path, ...]]] = {}
+    for name, root in (("corpus", _retrieval.CORPUS), ("pressure", PRESSURE)):
+        cases = [key.parent for key in root.glob("*/expected.json")]
+        # Asked here, since the copy of an empty tree is no tree, and the pressure cases
+        # are optional as a whole.
+        if not cases and (name == "corpus" or root.is_dir()):
+            raise RecallError(f"no cases under {root}")
+        trees |= {f"{name}/{case.name}": (case, (case.resolve(),)) for case in cases}
+    if skill_dir:
+        skill = Path(skill_dir).resolve()
+        if (skill / ".claude-plugin").is_dir():
+            parts = tuple(skill / part for part in _PLUGIN_PARTS)
+            trees |= {f"skill/{part.name}": (part, parts) for part in parts}
+        else:
+            trees["skill"] = skill, (Path(skill.anchor),)
+    return trees
 
 
 def _frozen(case_id: str, skill_dir: str, into: Path) -> tuple[list[dict], str]:
@@ -1235,31 +1285,34 @@ def _frozen(case_id: str, skill_dir: str, into: Path) -> tuple[list[dict], str]:
     The case files, the digests and every repetition read the copies. Read in
     place, an edit between any two of those gave the rows and the record different
     inputs. Links are followed: kept, one out of a tree led nowhere from the copy,
-    or back to a live file. None is followed out of a case or a plugin.
-
-    Of a plugin's checkout only `_PLUGIN_PARTS` is copied: an agent given all of it
-    had the answer key of every case. Any other tree is copied whole, with what its
-    links lead to wherever that is.
+    or back to a live file.
     """
-    # Each copy's name, the tree it is made of, and where the links in that may lead.
-    trees: dict[str, tuple[Path, tuple[Path, ...]]] = {
-        f"{name}/{key.parent.name}": (key.parent, (key.parent.resolve(),))
-        for name, root in (("corpus", _retrieval.CORPUS), ("pressure", PRESSURE))
-        for key in root.glob("*/expected.json")
-    }
-    if skill_dir:
-        skill = Path(skill_dir).resolve()
-        if (skill / ".claude-plugin").is_dir():
-            parts = tuple(skill / part for part in _PLUGIN_PARTS)
-            trees |= {f"skill/{part.name}": (part, parts) for part in parts}
-        else:
-            trees["skill"] = skill, (Path(skill.anchor),)
     try:
-        for name, (tree, within) in trees.items():
+        for name, (tree, within) in _inputs(skill_dir).items():
             shutil.copytree(tree, into / name, ignore=partial(_left_out, within))
     except OSError as exc:
         raise RecallError(f"cannot copy the inputs of this run: {exc}") from exc
+    _refuse_answers(into)
     return load_all_cases(case_id, into), str(into / "skill") if skill_dir else ""
+
+
+def _refuse_answers(copied: Path) -> None:
+    """A RecallError when a file under `copied` is an answer key by another name.
+
+    `run_case` leaves a case's `expected.json` behind by name. A link to it is a file
+    like any other here, so this compares what the files hold, which finds a plain copy
+    as well. Ceiling: one that was changed at all is not found.
+    """
+    keys = {
+        key for tree in ("corpus", "pressure") for key in copied.glob(f"{tree}/*/expected.json")
+    }
+    answers = {key.read_bytes() for key in keys}
+    for path in sorted(set(_files(copied)) - keys):
+        if path.read_bytes() in answers:
+            raise RecallError(
+                f"{path.relative_to(copied)} has the content of an answer key, and an agent "
+                "would be given it; remove it"
+            )
 
 
 def _measure(args: argparse.Namespace, timeout: int) -> tuple[dict, list[dict]]:

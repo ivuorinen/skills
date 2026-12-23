@@ -326,7 +326,7 @@ def load_cases(case_id: str = "", root: Path | None = None) -> list[dict]:
             known = sorted(p.parent.name for p in CORPUS.glob("*/expected.json"))
             raise BenchError(f"unknown case {case_id!r}; known: {', '.join(known)}")
     if not found:
-        raise BenchError(f"no cases under {CORPUS}")
+        raise BenchError(f"no cases under {root}")
     return found
 
 

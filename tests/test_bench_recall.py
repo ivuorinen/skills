@@ -1227,38 +1227,61 @@ def test_a_kept_copy_whose_agent_did_not_finish_is_not_graded(
     assert "c: its agent did not finish" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("did", ["locked", "replaced"])
-def test_a_run_and_a_later_grade_agree_that_an_agent_finished(tmp_path, monkeypatch, did):
-    """An agent is not confined to its copy. One that locked the directory, or put
-    another in place of the mark, had it stay: the run graded the audit, and `--grade`
-    refused the same copy."""
-    if did == "locked" and os.geteuid() == 0:
-        pytest.skip("root writes to a directory of any mode")
-    case = _corpus_case(tmp_path)
+def _agent_that_changes_its_mark(monkeypatch, tmp_path, did: str, code: int) -> None:
+    """An agent is not confined to its copy, and the mark is a file beside that."""
 
     def agent(argv, cwd, **_k):
-        beside = Path(cwd).parent
-        (mark,) = (
-            p for p in (beside / ".c.unfinished", beside / ".unfinished" / "c") if p.exists()
-        )
-        if did == "replaced":
-            mark.unlink()
-            mark.mkdir()
-        else:
+        mark = Path(cwd).parent / ".unfinished" / "c"
+        if did == "locked":
             mark.parent.chmod(0o500)
-        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
+        else:
+            mark.unlink()
+        if did == "replaced":
+            mark.mkdir()
+        return _mod.subprocess.CompletedProcess(argv, code, "", "")
 
     monkeypatch.setattr(_mod.subprocess, "run", agent)
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
+
+
+_MARK_CHANGES = pytest.mark.parametrize("did", ["deleted", "locked", "replaced"])
+
+
+@_MARK_CHANGES
+def test_a_finished_audit_is_graded_again_whatever_its_agent_did(tmp_path, monkeypatch, did):
+    """The run graded the audit, and `--grade` refused the same copy."""
+    case = _corpus_case(tmp_path)
+    _agent_that_changes_its_mark(monkeypatch, tmp_path, did, 0)
     (row,) = _mod._run_all([case], "agent", keep=True)
     (kept,) = tmp_path.glob("bench-recall-*")
-    try:
-        (again,) = _mod._grade_dir([case], kept)
-    finally:
-        for locked in (kept, kept / ".unfinished"):
-            if locked.is_dir():
-                locked.chmod(0o700)
+    (again,) = _mod._grade_dir([case], kept)
     assert again.items() <= row.items()
+
+
+@_MARK_CHANGES
+def test_a_failed_audit_is_refused_whatever_its_agent_did(tmp_path, monkeypatch, did):
+    """With the mark gone, or a directory in its place, what the agent left was graded."""
+    case = _corpus_case(tmp_path)
+    _agent_that_changes_its_mark(monkeypatch, tmp_path, did, 1)
+    with pytest.raises(_mod.RecallError, match="agent command exited 1"):
+        _mod._run_all([case], "agent", keep=True)
+    (kept,) = tmp_path.glob("bench-recall-*")
+    with pytest.raises(_mod.RecallError, match="c: its agent did not finish"):
+        _mod._grade_dir([case], kept)
+
+
+@pytest.mark.parametrize("left", ["text", "directory", "nothing"])
+def test_what_a_killed_run_leaves_is_refused(tmp_path, left):
+    """Killed, a run writes no last word. Its other marks still say that it kept them."""
+    case, mark = _corpus_case(tmp_path), tmp_path / "kept" / ".unfinished" / "c"
+    (tmp_path / "kept" / "c").mkdir(parents=True)
+    mark.parent.mkdir()
+    if left == "text":
+        mark.write_text("the agent has not finished\n", encoding="utf-8")
+    elif left == "directory":
+        mark.mkdir()
+    with pytest.raises(_mod.RecallError, match="c: its agent did not finish"):
+        _mod._grade_dir([case], tmp_path / "kept")
 
 
 def test_an_id_as_long_as_a_file_name_can_be_is_run_and_graded(tmp_path, monkeypatch):
@@ -1741,6 +1764,19 @@ def test_an_agent_gets_the_plugin_and_not_the_answers_in_its_checkout(tmp_path, 
     assert sorted(copied) == shipped
 
 
+@pytest.mark.parametrize("option", ["--run", "--grade"])
+def test_a_pressure_tree_without_cases_is_an_error(tmp_path, monkeypatch, capsys, option):
+    """Only a tree that is not there is optional. The run copied case by case and so did
+    not see this one: it went on, and passed with no pressure case held."""
+    _corpus_tree(tmp_path, monkeypatch)
+    pressure = tmp_path / "pressure"
+    pressure.mkdir()
+    monkeypatch.setattr(_mod, "PRESSURE", pressure)
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: pytest.fail("ran"))
+    assert _mod.main([option] if option == "--run" else [option, str(tmp_path / "kept")]) == 1
+    assert f"no cases under {pressure}" in capsys.readouterr().err
+
+
 def _linking_checkout(tmp_path: Path, name: str, target: str) -> Path:
     """A plugin's checkout with one case in it, and `name` in it a link to its `target`."""
     checkout = tmp_path / "checkout"
@@ -1758,6 +1794,7 @@ def _linking_checkout(tmp_path: Path, name: str, target: str) -> Path:
         ("skills/nitpicker/key.json", "benchmarks/corpus/c/expected.json"),
         ("skills/nitpicker/more", "benchmarks"),
         (".claude-plugin/more", "benchmarks"),
+        ("skills/nitpicker/up", "."),
         ("skills", "benchmarks"),
     ],
 )
@@ -1803,6 +1840,44 @@ def test_a_link_out_of_a_case_stops_the_run_before_any_agent(
     assert str(corpus / "c" / name) in capsys.readouterr().err
 
 
+def test_a_link_to_a_directory_the_case_is_in_stops_the_run(tmp_path, monkeypatch, capsys):
+    """It was left out as a loop, so the run went on without what the case names."""
+    corpus = _corpus_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: pytest.fail("ran"))
+    (corpus / "c" / "up").symlink_to("..")
+    assert _mod.main(["--run"]) == 1
+    assert str(corpus / "c" / "up") in capsys.readouterr().err
+
+
+def test_a_loop_inside_a_case_is_left_out(tmp_path, monkeypatch):
+    case = _corpus_tree(tmp_path, monkeypatch) / "c"
+    (case / "sub").mkdir()
+    (case / "sub" / "loop").symlink_to("..")
+    ((staged,), _) = _mod._frozen("", "", tmp_path / "into")
+    assert [p.name for p in staged["dir"].rglob("*") if p.is_dir()] == ["sub"]
+
+
+@pytest.mark.parametrize("how", ["symlink", "hard-link", "copy", "in-the-skill"])
+def test_an_answer_key_under_another_name_stops_the_run(tmp_path, monkeypatch, capsys, how):
+    """The key stays behind by its name. In the copies, a link to it was a file like any
+    other, so the agent was given the answers."""
+    key = _corpus_tree(tmp_path, monkeypatch) / "c" / "expected.json"
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: pytest.fail("ran"))
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    alias = (skill if how == "in-the-skill" else key.parent) / "notes.md"
+    if how == "symlink":
+        alias.symlink_to("expected.json")
+    elif how == "hard-link":
+        alias.hardlink_to(key)
+    else:
+        shutil.copy(key, alias)
+    options = ["--agent-cmd", "agent {skill_dir}", "--skill-dir", str(skill)]
+    assert _mod.main(["--run", *options]) == 1
+    where = "skill/notes.md" if how == "in-the-skill" else "corpus/c/notes.md"
+    assert f"{where} has the content of an answer key" in capsys.readouterr().err
+
+
 def test_a_link_inside_a_case_is_followed(tmp_path, monkeypatch):
     case = _corpus_tree(tmp_path, monkeypatch) / "c"
     (case / "app.py").rename(case / "real.py")
@@ -1827,6 +1902,22 @@ def test_inputs_that_cannot_be_copied_stop_the_run_before_any_agent(tmp_path, mo
     options = ["--agent-cmd", "agent {skill_dir}", "--skill-dir", str(tmp_path)]
     assert _mod.main(["--run", *options]) == 1
     assert "cannot copy the inputs" in capsys.readouterr().err
+
+
+def test_the_skill_digest_follows_what_can_be_executed(tmp_path):
+    """The copy an agent is given keeps the modes, so two skills that differ in one are
+    not the same. A case's files are read, and their modes come with the checkout."""
+    script = tmp_path / "skill" / "run.py"
+    script.parent.mkdir()
+    script.write_text("print()\n", encoding="utf-8")
+    script.chmod(0o644)
+    case = [CASE | {"id": "c", "dir": script.parent}]
+    plain = _mod.skill_digest(str(script.parent)), _mod.corpus_digest(case)
+    script.chmod(0o600)
+    assert (_mod.skill_digest(str(script.parent)), _mod.corpus_digest(case)) == plain
+    script.chmod(0o755)
+    assert _mod.skill_digest(str(script.parent)) != plain[0]
+    assert _mod.corpus_digest(case) == plain[1]
 
 
 def test_no_skill_dir_means_no_skill_digest():
