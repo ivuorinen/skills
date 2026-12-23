@@ -5799,6 +5799,128 @@ def test_closure_a_resumed_task_is_the_runs_step(tmp_path, monkeypatch, capsys):
     assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
 
 
+def test_closure_a_resumed_run_takes_its_next_task_after_closing_one(tmp_path, monkeypatch, capsys):
+    """Closing the first inherited task closed the run, so the next one was no run's
+    step, and stopping with it in progress raised no reminder."""
+    t = _Transcript().read("execute-plan").update("5", "in_progress").update("5", "completed")
+    t.update("6", "in_progress")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "execute-plan: 1 of 2 steps still open (task ids 6)" in text
+
+
+def test_closure_a_run_that_read_an_inherited_task_takes_it_after_its_own(
+    tmp_path, monkeypatch, capsys
+):
+    """The step the run created may come first and close before it takes up another."""
+    t = _Transcript().read("execute-plan").create("7")
+    t.call(f"{_NP}np_task_get", {"task_id": "6"}, {"task": {"id": "6", "status": "pending"}})
+    t.update("7", "completed").update("6", "in_progress")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "execute-plan: 1 of 2 steps still open (task ids 6)" in text
+
+
+def test_closure_a_task_made_after_a_resumed_run_closed_joins_none(tmp_path, monkeypatch, capsys):
+    """Only an inherited task can be a step the run had yet to reach."""
+    t = _Transcript().read("execute-plan").update("5", "in_progress").update("5", "completed")
+    t.create("9").update("9", "in_progress")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_reading_its_own_task_does_not_make_a_run_a_resumed_one(
+    tmp_path, monkeypatch, capsys
+):
+    t = _Transcript().read("cr").create("1")
+    t.call(f"{_NP}np_task_get", {"task_id": "1"}, {"task": {"id": "1", "status": "pending"}})
+    t.update("1", "completed").update("9", "in_progress")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [{"status": "completed"}, {"status": "deleted"}, {"metadata": {"plan": "p"}}],
+    ids=["closed", "deleted", "no-status"],
+)
+def test_closure_an_inherited_task_the_run_never_opened_is_no_step(
+    tmp_path, monkeypatch, capsys, sent
+):
+    """Every run checks what an earlier session left and closes what it finds done. That
+    counted as seeding its own steps, so a run that had seeded none got no reminder."""
+    t = _Transcript().read("security")
+    answer = {"task": {"id": "5", "status": sent.get("status", "pending")}}
+    t.call(f"{_NP}np_task_update", {"task_id": "5"} | sent, answer)
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "security: loaded, but no process step was seeded" in text
+
+
+def test_closure_a_task_found_done_leaves_the_next_one_to_the_run(tmp_path, monkeypatch, capsys):
+    t = _Transcript().read("execute-plan").update("5", "completed").update("6", "in_progress")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "execute-plan: 1 of 1 steps still open (task ids 6)" in text
+    t.update("6", "completed")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_deleted_inherited_step_the_run_had_opened_is_open(tmp_path, monkeypatch, capsys):
+    t = _Transcript().read("execute-plan").update("5", "in_progress").update("5", "deleted")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "execute-plan: 1 of 1 steps still open (task ids 5)" in text
+
+
+def _closed_audit_then(command):
+    """An audit seeds two steps and closes both, then `command` is loaded."""
+    t = _Transcript().read("audit").create("1").create("2")
+    return t.update("1", "completed").update("2", "completed").read(command)
+
+
+def test_closure_a_run_that_reopens_a_closed_runs_step_takes_it(tmp_path, monkeypatch, capsys):
+    """A command reuses an entry whose subject is its step. The run that made the entry
+    read as open again, and the one working it as never seeded, after closing it too."""
+    t = _closed_audit_then("execute-plan").update("1", "in_progress")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "execute-plan: 1 of 1 steps still open (task ids 1)" in text
+    assert "audit" not in text
+    t.update("1", "completed")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+    t.update("2", "in_progress")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "execute-plan: 1 of 2 steps still open (task ids 2)" in text
+    assert "audit" not in text
+
+
+def test_closure_an_open_runs_step_stays_with_it(tmp_path, monkeypatch, capsys):
+    """An audit that deep-runs a command goes on working its own steps."""
+    t = _Transcript().read("audit").create("1").read("security").update("1", "in_progress")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "audit: 1 of 1 steps still open (task ids 1)" in text
+    assert "security: loaded, but no process step was seeded" in text
+
+
+def test_closure_a_closed_step_that_is_not_reopened_stays_where_it_is(
+    tmp_path, monkeypatch, capsys
+):
+    """A note added to it is no sign that the later run works it."""
+    t = _closed_audit_then("security")
+    t.call(f"{_NP}np_task_update", {"task_id": "1", "metadata": {"n": 1}}, {"task": {"id": "1"}})
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "security: loaded, but no process step was seeded" in text
+
+
+def test_closure_a_closed_run_that_reopens_its_own_step_is_open(tmp_path, monkeypatch, capsys):
+    t = _Transcript().read("cr").create("1").update("1", "completed").update("1", "in_progress")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "cr: 1 of 1 steps still open (task ids 1)" in text
+
+
 def test_closure_a_task_updated_after_a_run_closed_joins_none(tmp_path, monkeypatch, capsys):
     """The rule np_task_create follows: what comes after a closed run is not its step."""
     t = _Transcript().read("cr").create("1").update("1", "completed").update("9", "in_progress")
@@ -5837,6 +5959,23 @@ def test_closure_a_readback_after_a_wipe_keeps_the_step_open(tmp_path, monkeypat
     assert code == "remind"
     assert "audit: 1 of 2 steps still open (task ids 1)" in text
     assert "security" not in text
+
+
+@pytest.mark.parametrize("listed", ["0a1b2c3d", "4e5f6a7b"], ids=["same-list", "another-list"])
+def test_closure_a_listing_speaks_for_its_own_list_only(tmp_path, monkeypatch, capsys, listed):
+    """Every list counts ids from 1. After a restart that opened another one, a task in
+    it closed the run's step of the same id."""
+    t = _Transcript().read("cr")
+    created = {"task": {"id": "1", "subject": "s"}, "list_id": "0a1b2c3d"}
+    t.call(f"{_NP}np_task_create", {"subject": "s"}, created)
+    rows = [{"id": "1", "status": "completed"}]
+    t.call(f"{_NP}np_task_list", {}, {"tasks": rows, "list_id": listed})
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    if listed == "0a1b2c3d":
+        assert (code, text) == (None, "")
+    else:
+        assert code == "remind"
+        assert "cr: 1 of 1 steps still open (task ids 1)" in text
 
 
 def test_closure_a_restart_does_not_reopen_a_closed_run(tmp_path, monkeypatch, capsys):

@@ -80,43 +80,68 @@ def _field(result: Any, key: str) -> Any:
     return result.get(key) if isinstance(result, dict) else None
 
 
+def _rows(result: Any) -> list[dict] | None:
+    """The tasks a result lists, or None when it holds no list of them."""
+    tasks = _field(result, "tasks")
+    if not isinstance(tasks, list):
+        return None
+    return [t for t in tasks if isinstance(t, dict) and "id" in t]
+
+
+# (server, epoch, task id): what `_Session` knows a task by.
+_Key = tuple[str, int | str, str]
+
+
 class _Session:
     """Command runs and task statuses, rebuilt from the transcript in order.
 
-    A run is `{server, command, tasks}`; `status` maps a task key — (server,
-    epoch, task id) — to the task's last known status, and a run's `tasks` hold
-    those keys. One handler per nitpicker tool that moves either.
+    A run is `{server, command, tasks, resuming}`; `status` maps a task key —
+    (server, epoch, task id) — to the task's last known status, and a run's `tasks`
+    hold those keys. A task that was in the list before this session has no status
+    until a run opens it: it is inherited, and a run that read or opened one is
+    `resuming`. A step that closed and that a later run took over is None in the run
+    it closed in. One handler per nitpicker tool that moves any of them.
 
-    The epoch exists because task ids are a per-process counter: a server that
-    restarts mid-session hands out 1, 2, … again while the transcript still holds
-    the runs from before. Keyed by (server, id) alone, the two lifetimes' ids
-    collided — a closed run read as open again, and a later run closing a reused
-    id closed an earlier run's never-finished step (audit-ccbbc6bf).
+    The epoch exists because every task list counts its ids from 1, and a server
+    that restarts mid-session can come back with another list while the transcript
+    still holds the runs from before. Keyed by (server, id) alone, the two lists'
+    ids collided — a closed run read as open again, and a later run closing a
+    reused id closed an earlier run's never-finished step (audit-ccbbc6bf). It is
+    the `list_id` the answers carry. An older server sends none, and there a
+    restart is read from the ids it issues.
     """
 
     def __init__(self) -> None:
         """Start with no runs and no tasks."""
         self.runs: list[dict] = []
-        self.status: dict[tuple[str, int, str], str] = {}
-        self.epoch: dict[str, int] = {}
+        self.status: dict[_Key, str] = {}
+        self.epoch: dict[str, int | str] = {}
         self.top: dict[str, int] = {}
 
-    def _key(self, server: str, task_id: Any) -> tuple[str, int, str]:
+    def heard(self, server: str, result: Any) -> None:
+        """Take the list an answer names as the one `server` is on."""
+        list_id = _field(result, "list_id")
+        if isinstance(list_id, str):
+            self.epoch[server] = list_id
+
+    def _key(self, server: str, task_id: Any) -> _Key:
         """The key for an id in the server's current lifetime."""
         return (server, self.epoch.get(server, 0), str(task_id))
 
-    def _fresh_key(self, server: str, task_id: Any) -> tuple[str, int, str]:
+    def _fresh_key(self, server: str, task_id: Any) -> _Key:
         """The key for an id the server just issued, starting a new epoch on a restart.
 
-        Ids are issued in increasing order and never reused within one server
-        process, so a new id at or below the highest seen means the process
-        restarted. A non-numeric id carries no order and opens no epoch.
+        Only for a server that does not name its list. Ids are issued in increasing
+        order and never reused within one server process, so a new id at or below the
+        highest seen means the process restarted. A non-numeric id carries no order
+        and opens no epoch.
         """
         tid = str(task_id)
-        if tid.isdigit():
+        epoch = self.epoch.get(server, 0)
+        if tid.isdigit() and isinstance(epoch, int):
             n = int(tid)
             if n <= self.top.get(server, 0):
-                self.epoch[server] = self.epoch.get(server, 0) + 1
+                self.epoch[server] = epoch + 1
                 self.top[server] = n
             else:
                 self.top[server] = n
@@ -130,9 +155,57 @@ class _Session:
         """True when the run seeded steps and none of them is still open."""
         return bool(run["tasks"]) and all(self.status.get(k) not in _OPEN for k in run["tasks"])
 
+    def _taking(self, server: str) -> dict | None:
+        """The run a new task on `server` joins: the latest one, unless it closed."""
+        run = self._latest(server)
+        return None if run is None or self._closed(run) else run
+
+    def _holder(self, key: _Key) -> dict | None:
+        """The run whose step `key` is, if any."""
+        return next((r for r in self.runs if key in r["tasks"]), None)
+
+    def _keeps(self, holder: dict | None, run: dict) -> bool:
+        """True when a step that is opened stays with `holder` and does not go to `run`.
+
+        A command reuses an entry whose subject is its step, so reopening a step of an
+        earlier run that closed passes it to `run`. A run still open keeps its own.
+        """
+        return holder is run or (holder is not None and not self._closed(holder))
+
+    def _adopt(self, server: str, key: _Key) -> None:
+        """Make a task that is opened a step of the latest run, unless another `_keeps` it.
+
+        The steps a resuming run has taken up are not all of its steps, so it goes on
+        taking inherited ones after closing those: it closed on the first, and the
+        next was left in progress without a reminder.
+        """
+        run, holder = self._latest(server), self._holder(key)
+        if run is None or self._keeps(holder, run):
+            return
+        inherited = holder is not None or key not in self.status
+        if self._closed(run) and not (run["resuming"] and inherited):
+            return
+        if holder is not None:
+            holder["tasks"][holder["tasks"].index(key)] = None
+        run["tasks"].append(key)
+        run["resuming"] |= inherited
+
+    def _clear(self, server: str, kept: dict, run: dict | None) -> None:
+        """Drop every task on `server` that is not in `kept`.
+
+        An open step of a run other than `run` is marked wiped instead, and stays open.
+        """
+        others = {t for r in self.runs if r is not run for t in r["tasks"]}
+        for key in [k for k in self.status if k[0] == server and k not in kept]:
+            if key in others and self.status[key] in _OPEN:
+                self.status[key] = _WIPED
+            else:
+                del self.status[key]
+
     def read_command(self, server: str, args: dict, _result: Any) -> None:
         """A command load opens a run."""
-        self.runs.append({"server": server, "command": str(args.get("command", "")), "tasks": []})
+        command = str(args.get("command", ""))
+        self.runs.append({"server": server, "command": command, "tasks": [], "resuming": False})
 
     def task_create(self, server: str, _args: dict, result: Any) -> None:
         """A created task joins the latest run on its server, unless that run closed.
@@ -147,10 +220,20 @@ class _Session:
         if not isinstance(task, dict) or "id" not in task:
             return
         key = self._fresh_key(server, task["id"])
-        run = self._latest(server)
-        if run is not None and not self._closed(run):
+        run = self._taking(server)
+        if run is not None:
             run["tasks"].append(key)
         self.status[key] = "pending"
+
+    def task_get(self, server: str, args: dict, _result: Any) -> None:
+        """Reading an inherited task makes an open run a resuming one.
+
+        The server has a task read before it is updated, so this is the first sign of
+        it: the run may close steps of its own before it takes an inherited one up.
+        """
+        run = self._taking(server)
+        if run is not None and self._key(server, args.get("task_id", "")) not in self.status:
+            run["resuming"] = True
 
     def task_update(self, server: str, args: dict, _result: Any) -> None:
         """An update moves one task's status; `deleted` removes it.
@@ -160,21 +243,18 @@ class _Session:
         as not open, so one call skipped the step and erased the evidence that
         it was skipped (agent-loopholes-ddcb0d52).
 
-        A task no run holds joins the latest run, by the rule `task_create`
-        follows. The list outlives a session, so a resumed command works entries
-        an earlier session seeded and creates none of its own, and it was reported
-        as never seeded. Ceiling: updating a leftover task that is not one of the
-        command's steps counts as seeding one.
+        A task no run holds joins the latest run when it is opened (`_adopt`). The list
+        outlives a session, so a resumed command works entries an earlier session seeded
+        and creates none of its own, and it was reported as never seeded. Any other
+        update says nothing of whose step the task is: a run takes one over by opening
+        it, and closing one it had not taken over counted as seeding. Ceiling: opening
+        a leftover task that is not one of the command's steps still does.
         """
-        key = self._key(server, args.get("task_id", ""))
-        run = self._latest(server)
-        if (
-            run is not None
-            and not self._closed(run)
-            and not any(key in r["tasks"] for r in self.runs)
-        ):
-            run["tasks"].append(key)
-        new = args.get("status")
+        key, new = self._key(server, args.get("task_id", "")), args.get("status")
+        if new in _OPEN:
+            self._adopt(server, key)
+        elif key not in self.status:
+            return
         if new == "deleted":
             if self.status.get(key) in _OPEN:
                 self.status[key] = _WIPED
@@ -192,14 +272,10 @@ class _Session:
         current lifetime only; a task from before a restart is left as it was
         (audit-ccbbc6bf).
         """
-        tasks = _field(result, "tasks")
-        if not isinstance(tasks, list):
+        rows = _rows(result)
+        if rows is None:
             return
-        listed = {
-            str(t["id"]): str(t.get("status", ""))
-            for t in tasks
-            if isinstance(t, dict) and "id" in t
-        }
+        listed = {str(t["id"]): str(t.get("status", "")) for t in rows}
         current = self.epoch.get(server, 0)
         for key in [k for k in self.status if k[0] == server and k[1] == current]:
             if key[2] in listed:
@@ -224,30 +300,17 @@ class _Session:
         the check with its own steps never closed (audit-8bb7d98f). Those steps are
         marked wiped instead, and stay open.
         """
-        tasks, todos = _field(result, "tasks"), args.get("todos")
-        if not isinstance(tasks, list) or not isinstance(todos, list):
+        rows, todos = _rows(result), args.get("todos")
+        if rows is None or not isinstance(todos, list):
             return
-        rows = [t for t in tasks if isinstance(t, dict) and "id" in t]
         split = max(len(rows) - len(todos), 0)
         kept = {self._key(server, t["id"]): str(t.get("status", "")) for t in rows[:split]}
-        run = self._latest(server)
-        if run is not None and self._closed(run):
-            run = None  # judged before the clear below, which would close any run
-        others = {
-            t for r in self.runs if r is not run and r["server"] == server for t in r["tasks"]
-        }
-        for key in [k for k in self.status if k[0] == server and k not in kept]:
-            if key in others and self.status[key] in _OPEN:
-                self.status[key] = _WIPED
-            else:
-                del self.status[key]
-        self.status |= kept
-        keys = [k for k in run["tasks"] if k in kept] if run is not None else []
-        for t in rows[split:]:
-            keys.append(self._fresh_key(server, t["id"]))
-            self.status[keys[-1]] = str(t.get("status", ""))
+        run = self._taking(server)  # judged before the clear, which would close any run
+        self._clear(server, kept, run)
+        fresh = {self._fresh_key(server, t["id"]): str(t.get("status", "")) for t in rows[split:]}
+        self.status |= kept | fresh
         if run is not None:
-            run["tasks"] = keys
+            run["tasks"] = [k for k in run["tasks"] if k in kept] + list(fresh)
 
     def reminders(self) -> list[str]:
         """One line per run with open steps, or loaded with none seeded."""
@@ -275,6 +338,7 @@ class _Session:
 _HANDLERS = {
     "np_read_command": _Session.read_command,
     "np_task_create": _Session.task_create,
+    "np_task_get": _Session.task_get,
     "np_task_update": _Session.task_update,
     "np_task_list": _Session.task_list,
     "np_todo_write": _Session.todo_write,
@@ -317,7 +381,9 @@ def open_steps(lines: list[str]) -> list[str]:
             call = calls.pop(str(block.get("tool_use_id")), None)
             if call:
                 server, tool, args = call
-                _HANDLERS[tool](session, server, args, _json(_text(block.get("content"))))
+                result = _json(_text(block.get("content")))
+                session.heard(server, result)
+                _HANDLERS[tool](session, server, args, result)
     return session.reminders()
 
 
