@@ -185,15 +185,16 @@ holds the files they named. One that leads out of its case, or out of the plugin
 ends the run before any agent starts. `{skill_dir}` is a further copy made for each
 agent: what one writes there, the next does not read.
 
-No copy an agent is given holds an answer. A case's `expected.json` stays behind,
-and any other file with the same content, a link to it included, ends the run before
-any agent starts. Of a plugin's checkout only `.claude-plugin/` and `skills/` are
-copied and digested: its `benchmarks/`, `docs/` and `tests/` say where the defects
-are. That does not cover everything. A `--skill-dir` that is no plugin's checkout is
-copied whole, with whatever its links lead to, and only an exact copy of an answer key
-is found there. An installed plugin is a whole checkout, so use `--skill-dir` for a
-run that will be compared. And nothing confines an agent to its copies: one that
-searches the machine can find this repository.
+The run keeps the answers out of an agent's copies only as far as it recognises them.
+A case's `expected.json` stays behind. Any other file with exactly the bytes of one, a
+link to it included, ends the run before any agent starts. A key that was changed at
+all, by reformatting or in part, is not recognised, and the agent is given it. Of a
+plugin's checkout only `.claude-plugin/` and `skills/` are copied and digested: its
+`benchmarks/`, `docs/` and `tests/` say where the defects are. A `--skill-dir` that is
+no plugin's checkout is copied whole, with whatever its links lead to. An installed
+plugin is a whole checkout, so use `--skill-dir` for a run that will be compared. And
+nothing confines an agent to its copies: one that searches the machine can find this
+repository, and the copies that were kept.
 
 `--grade` reads the case files and the audited directories where they are, so
 leave both alone while it runs. It takes no `--out`: it cannot tell which corpus
@@ -201,8 +202,8 @@ or settings made the audits it reads, and a record would state its own.
 
 `--out` writes a run record: the digests of the corpus, the skill and the
 command template, the usage format, the timeout, the repeat count, the graded
-rows and the totals. The skill's digest also covers which of its files can be
-executed. A row holds the case's id, lens, class and severity floor,
+rows and the totals. The skill's digest also covers which of its files their owner
+can execute. A row holds the case's id, lens, class and severity floor,
 its grades, counts and model ids, and in `pressure_removed` the path and text of
 each `must_keep` entry the run removed, as the case file states them. The path
 must be a new file, so a run that fails cannot leave an older record to be read
@@ -211,15 +212,18 @@ record that cannot be written is printed to stdout. One appears at the path only
 when it is whole: a run killed before that leaves nothing there, and one killed
 after it leaves the whole record, so a rerun needs a new path.
 
-`--keep` leaves the audited copies in a `bench-recall-*` directory under the
-system's temporary directory, where `--grade` can grade them again: one `r<N>`
-directory at a time if the run was repeated, and one `--case` at a time if it
-stopped before the last case had finished. Beside the copies, `.unfinished/<id>`
-holds a line of text until the run has seen the agent of that case finish, and is
-empty from then on. `--grade` takes a copy from such a directory only when that file
-is there and empty. Otherwise the agent failed, timed out or was stopped, or the run
-was stopped before it saw that the agent had finished: run that case again. A
-directory without `.unfinished` was not made by a run, and is graded as it is.
+`--keep` moves each copy whose agent has finished to a `bench-recall-*` directory
+under the system's temporary directory, where `--grade` can grade it again: one
+`r<N>` directory at a time if the run was repeated, and one `--case` at a time if it
+stopped before the last case. A copy that is there is a finished audit. Its agent
+worked on it elsewhere, and was not told of that directory. One that cannot be moved
+is lost with a warning, and its row stays.
+
+A run stops on a copy when its agent fails or times out, or when the run itself is
+stopped. That copy stays where its agent had it, in a `bench-recall-agent-*` directory,
+and `--grade` refuses it: run that case again. The run names the directory on stderr,
+or removes it without `--keep`. One that was killed does neither. An audit made by hand
+is graded from any other directory that holds it as `<case-id>/`.
 
 The copies hold no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:

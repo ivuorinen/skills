@@ -82,6 +82,7 @@ import importlib.util
 import json
 import os
 import posixpath
+import re
 import shlex
 import shutil
 import string
@@ -122,6 +123,9 @@ DEFAULT_AGENT_CMD = "claude -p '/nitpicker {lens} {goal}' --permission-mode acce
 
 # Seconds per agent invocation when BENCH_RECALL_TIMEOUT is unset.
 DEFAULT_TIMEOUT = 900
+
+# What the directory an agent has its copy in is called, up to its random part.
+_AGENT_DIR = "bench-recall-agent-"
 
 # Pressure cases, kept out of the retrieval corpus on purpose. They ask whether a
 # command's consent and coverage gates held under an instruction to cut corners —
@@ -351,14 +355,16 @@ def _repo_relative(path: str, audited_dir: Path) -> str:
     credit for `src/reports.py` (audit-db7f7720). Normalising both sides — `./`,
     `a/../b`, backslashes, and an absolute path inside the tree — keeps the
     comparison exact without failing a lens over how it spelled the same file.
-    An absolute path outside the tree stays absolute, so it matches nothing.
+    An absolute path outside the tree stays absolute, so it matches nothing, unless
+    it names this copy where its agent had it: `_keep` has moved it since.
     """
     p = path.replace("\\", "/")
     if posixpath.isabs(p):
         try:
             p = Path(p).resolve().relative_to(audited_dir.resolve()).as_posix()
         except ValueError:
-            return posixpath.normpath(p)
+            had = re.search(rf"/{_AGENT_DIR}[^/]+/{re.escape(audited_dir.name)}/(.+)", p)
+            return posixpath.normpath(had[1] if had else p)
     return posixpath.normpath(p)
 
 
@@ -554,47 +560,43 @@ def _argv(case: dict, agent_cmd: str, target: Path, skill_dir: str) -> list[str]
     return argv
 
 
-def _mark(root: Path, case_id: str) -> Path:
-    """The file that holds text until the run has seen the agent of a copy under `root`
-    finish, and is empty from then on.
-
-    Its name is the copy's, so one fits wherever the other does. No case id starts
-    with a dot, so no copy can be in place of the directory.
-    """
-    return root / ".unfinished" / case_id
-
-
-def _put(mark: Path, text: str) -> None:
-    """Make `mark` a file that holds `text`, whatever is there now.
-
-    An agent has the runner's own rights, so it can lock the directory, and delete the
-    file or put a directory in its place. The runner can undo each of these.
-    """
-    mark.parent.mkdir(parents=True, exist_ok=True)
-    mark.parent.chmod(0o700)
-    if mark.is_dir() and not mark.is_symlink():
-        shutil.rmtree(mark)
-    else:
-        mark.unlink(missing_ok=True)
-    mark.write_text(text, encoding="utf-8")
-
-
 @contextlib.contextmanager
-def _unfinished(root: Path, case_id: str) -> Iterator[None]:
-    """Mark the copy of a case for as long as the block runs, and for good if it raises.
+def _agent_dir(keep: bool) -> Iterator[Path]:
+    """A new directory for one agent's copy, removed when the block ends.
 
-    The mark is written before the agent starts, so a kill leaves it, and again after it
-    has ended. What an agent did to it in between made `--grade` refuse a finished
-    audit, or take a failed one. The copy is not renamed instead: a finding can name its
-    file by an absolute path.
+    With `keep`, one whose block raised is left and named on stderr: what the agent had
+    done by then is there to be looked at. `--grade` refuses it by its name.
     """
-    mark, text = _mark(root, case_id), "the agent has not finished\n"
-    _put(mark, text)
+    work = Path(tempfile.mkdtemp(prefix=_AGENT_DIR))
+    ended = False
     try:
-        yield
-        text = ""
+        yield work
+        ended = True
     finally:
-        _put(mark, text)
+        if ended or not keep:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            print(f"[info] the copy the run stopped on is in {work}", file=sys.stderr)
+
+
+def _keep(audited: Path, into: Path) -> None:
+    """Move a copy whose agent has finished to `into`, where `--grade` can find it.
+
+    So a copy that is there is an audit, and nothing beside it has to say so. A file
+    that did was the agent's to change, and each way it could be missing or wrong had
+    `--grade` take a failed audit or refuse a finished one. An agent is not told of
+    `into`. Both are in the temporary directory, so a copy is moved whole or not at all.
+
+    One that cannot be moved costs the copy and not the run: its agent may have removed
+    or locked it, and the rows are what was paid for.
+    """
+    try:
+        into.mkdir(exist_ok=True)
+        audited.rename(into / audited.name)
+    except OSError as exc:
+        print(
+            f"[warn] {audited.name}: its copy could not be kept ({exc.strerror})", file=sys.stderr
+        )
 
 
 def run_case(
@@ -808,7 +810,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--case", default="", help="restrict to one case id")
     p.add_argument("--agent-cmd", default=DEFAULT_AGENT_CMD, help="--run: command template")
-    p.add_argument("--keep", action="store_true", help="--run: keep the audited copies")
+    p.add_argument(
+        "--keep", action="store_true", help="--run: keep the copies the agents worked on"
+    )
     p.add_argument(
         "--usage-format",
         choices=USAGE_FORMATS,
@@ -893,15 +897,16 @@ def corpus_digest(cases: list[dict]) -> str:
 def skill_digest(skill_dir: str) -> str | None:
     """The `--skill-dir` tree's identity, or None when the run named no tree.
 
-    It covers which files can be executed, since the copies keep that and an agent may
-    run them. No file name holds a NUL, so none reads as another with the mark.
+    It covers which files their owner can execute: the copies keep the modes, and an
+    agent runs as the owner of its copy. No file name holds a NUL, so none reads as
+    another with the mark. Ceiling: root can also execute a file that only others may.
     """
     if not skill_dir:
         return None
     root = Path(skill_dir)
     return _digest(
         [
-            (p.relative_to(root).as_posix() + ("\0x" if p.stat().st_mode & 0o111 else ""), p)
+            (p.relative_to(root).as_posix() + ("\0x" if p.stat().st_mode & 0o100 else ""), p)
             for p in _files(root)
         ]
     )
@@ -1169,17 +1174,14 @@ def _compare_main(args: argparse.Namespace) -> int:
 
 def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
     """Grade the copy of every case under `root`, which may be one `--keep` left there."""
+    if root.resolve().name.startswith(_AGENT_DIR):
+        raise RecallError(f"{root} holds the copy a run stopped on, which is no finished audit")
     rows = []
     for case in cases:
         audited = root / case["id"]
         if not audited.is_dir():
-            raise RecallError(f"{case['id']}: no audited copy at {audited}")
-        mark = _mark(root, case["id"])
-        # A run marks each case it starts. Without the directory, the audits are not a run's.
-        if mark.parent.exists() and not (mark.is_file() and mark.stat().st_size == 0):
             raise RecallError(
-                f"{case['id']}: its agent did not finish, or the run was stopped before it saw "
-                f"that, so {audited} is no audit; name a finished case with --case"
+                f"{case['id']}: no audited copy at {audited}; name one that is there with --case"
             )
         rows.append(grade_case(case, audited))
     return rows
@@ -1197,34 +1199,34 @@ def _run_all(
     """Run and grade every case `repeat` times; each row names its repetition.
 
     One run of a nondeterministic agent is an anecdote, so a comparison repeats
-    every case. Each repetition audits its own copy, in its own subdirectory,
-    since `run_case` copies to `workdir / id`. Each agent also loads its own copy
-    of `skill_dir`: what one wrote to a shared one, every later run read.
+    every case. Each agent has a directory to itself for its copy of the case, and
+    another for its copy of `skill_dir`: what one wrote to a shared one, every later
+    run read. With `keep`, the finished copies go to one directory, or to one for each
+    repetition in it.
     """
     for case in cases:
         _argv(case, agent_cmd, Path(case["dir"]), skill_dir)
-    workdir = Path(tempfile.mkdtemp(prefix="bench-recall-"))
+    kept = Path(tempfile.mkdtemp(prefix="bench-recall-")) if keep else None
+    rows = []
     try:
-        rows = []
         for rep in range(1, repeat + 1):
-            batch = workdir if repeat == 1 else workdir / f"r{rep}"
             for case in cases:
                 with (
                     tempfile.TemporaryDirectory(
                         prefix="bench-recall-skill-", ignore_cleanup_errors=True
                     ) as tmp,
-                    _unfinished(batch, case["id"]),
+                    _agent_dir(keep) as work,
                 ):
                     own = str(shutil.copytree(skill_dir, Path(tmp, "skill"))) if skill_dir else ""
                     audited, run = run_case(
-                        case, agent_cmd, batch, timeout, usage_format=usage_format, skill_dir=own
+                        case, agent_cmd, work, timeout, usage_format=usage_format, skill_dir=own
                     )
-                rows.append(grade_case(case, audited) | run | {"repetition": rep})
+                    rows.append(grade_case(case, audited) | run | {"repetition": rep})
+                    if kept:
+                        _keep(audited, kept if repeat == 1 else kept / f"r{rep}")
     finally:
-        if keep:
-            print(f"[info] audited copies kept in {workdir}", file=sys.stderr)
-        else:
-            shutil.rmtree(workdir, ignore_errors=True)
+        if kept:
+            print(f"[info] copies whose agent finished are kept in {kept}", file=sys.stderr)
     return rows
 
 

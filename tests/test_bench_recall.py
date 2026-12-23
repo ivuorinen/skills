@@ -1184,24 +1184,17 @@ def test_run_all_grades_each_case_and_cleans_up(tmp_path, monkeypatch):
 
 def test_run_all_keeps_the_copies_and_says_where_when_asked(tmp_path, monkeypatch, capsys):
     """`--keep` exists to make a bad run inspectable, so it must name the path."""
-    audited = _audited(tmp_path, {})
-    seen: list[Path] = []
-
-    def fake_run(case, agent_cmd, workdir, timeout, **_opts):
-        seen.append(workdir)
-        return audited, {}
-
-    monkeypatch.setattr(_mod, "run_case", fake_run)
+    audited = _audited(tmp_path / "audits", {})
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: (audited, {}))
+    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
     _mod._run_all([CASE], "agent", keep=True)
-    assert seen[0].exists()
-    assert str(seen[0]) in capsys.readouterr().err
-    shutil.rmtree(seen[0], ignore_errors=True)
+    (kept,) = tmp_path.glob("bench-recall-*")
+    assert (kept / "c" / findings.DEFAULT_ROOT).is_dir()
+    assert str(kept) in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("stopped", ["failed", "timed-out", "interrupted", "never-started"])
-def test_a_kept_copy_whose_agent_did_not_finish_is_not_graded(
-    tmp_path, monkeypatch, capsys, stopped
-):
+def test_a_copy_whose_agent_did_not_finish_is_not_graded(tmp_path, monkeypatch, capsys, stopped):
     """`--grade` took it for an audit. A pressure case nobody had audited still held
     all its files, so it was graded as held."""
     _corpus_tree(tmp_path, monkeypatch)
@@ -1220,72 +1213,76 @@ def test_a_kept_copy_whose_agent_did_not_finish_is_not_graded(
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
     with pytest.raises((_mod.RecallError, KeyboardInterrupt)):
         _mod._run_all(_mod.load_all_cases(), "agent", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-*")
-    assert (kept / "c" / "app.py").is_file(), "it is kept to be looked at"
-    capsys.readouterr()
-    assert _mod.main(["--grade", str(kept)]) == 1
-    assert "c: its agent did not finish" in capsys.readouterr().err
+    (left,) = tmp_path.glob("bench-recall-agent-*")
+    assert (left / "c" / "app.py").is_file(), "it is left to be looked at"
+    assert str(left) in capsys.readouterr().err
+    (kept,) = set(tmp_path.glob("bench-recall-*")) - {left}
+    for named, why in ((left, "the copy a run stopped on"), (kept, "c: no audited copy")):
+        assert _mod.main(["--grade", str(named)]) == 1
+        assert why in capsys.readouterr().err
 
 
-def _agent_that_changes_its_mark(monkeypatch, tmp_path, did: str, code: int) -> None:
-    """An agent is not confined to its copy, and the mark is a file beside that."""
+def _agent_that_does(monkeypatch, tmp_path, act) -> None:
+    """Have `act` do an agent's work, given its copy, with every copy under `tmp_path`."""
 
     def agent(argv, cwd, **_k):
-        mark = Path(cwd).parent / ".unfinished" / "c"
-        if did == "locked":
-            mark.parent.chmod(0o500)
-        else:
-            mark.unlink()
-        if did == "replaced":
-            mark.mkdir()
-        return _mod.subprocess.CompletedProcess(argv, code, "", "")
+        act(Path(cwd))
+        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(_mod.subprocess, "run", agent)
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
 
 
-_MARK_CHANGES = pytest.mark.parametrize("did", ["deleted", "locked", "replaced"])
-
-
-@_MARK_CHANGES
-def test_a_finished_audit_is_graded_again_whatever_its_agent_did(tmp_path, monkeypatch, did):
-    """The run graded the audit, and `--grade` refused the same copy."""
+def test_a_kept_audit_is_graded_as_the_run_graded_it(tmp_path, monkeypatch):
+    """A finding can name its file by the path the copy had while its agent worked on
+    it, and the copy has been moved since."""
     case = _corpus_case(tmp_path)
-    _agent_that_changes_its_mark(monkeypatch, tmp_path, did, 0)
+    _agent_that_does(
+        monkeypatch,
+        tmp_path,
+        lambda copy: _audited(copy.parent, {"location": f"{copy / 'app.py'}:10-12"}),
+    )
     (row,) = _mod._run_all([case], "agent", keep=True)
     (kept,) = tmp_path.glob("bench-recall-*")
     (again,) = _mod._grade_dir([case], kept)
+    assert row["found"] is True
     assert again.items() <= row.items()
 
 
-@_MARK_CHANGES
-def test_a_failed_audit_is_refused_whatever_its_agent_did(tmp_path, monkeypatch, did):
-    """With the mark gone, or a directory in its place, what the agent left was graded."""
-    case = _corpus_case(tmp_path)
-    _agent_that_changes_its_mark(monkeypatch, tmp_path, did, 1)
-    with pytest.raises(_mod.RecallError, match="agent command exited 1"):
-        _mod._run_all([case], "agent", keep=True)
+def test_only_where_its_agent_had_a_copy_reads_as_that_copy(tmp_path):
+    """The case an agent finds in the corpus itself is another file."""
+    had, root = "/tmp/bench-recall-agent-x1", tmp_path / "c"
+    assert _mod._repo_relative(f"{had}/c/src/app.py", root) == "src/app.py"
+    for other in ("/corpus/c/src/app.py", f"{had}/d/src/app.py", f"{had}/app.py"):
+        assert _mod._repo_relative(other, root) == other
+
+
+def test_an_agent_has_no_other_copy_beside_its_own(tmp_path, monkeypatch):
+    """It had every copy there, and the files that said which of them were finished."""
+    cases = [_corpus_case(tmp_path, name) for name in ("c", "d")]
+    beside = []
+    _agent_that_does(
+        monkeypatch,
+        tmp_path,
+        lambda copy: beside.append([p.name for p in copy.parent.iterdir()]),
+    )
+    _mod._run_all(cases, "agent", keep=True)
+    assert beside == [["c"], ["d"]]
     (kept,) = tmp_path.glob("bench-recall-*")
-    with pytest.raises(_mod.RecallError, match="c: its agent did not finish"):
-        _mod._grade_dir([case], kept)
+    assert sorted(p.name for p in kept.iterdir()) == ["c", "d"]
 
 
-@pytest.mark.parametrize("left", ["text", "directory", "nothing"])
-def test_what_a_killed_run_leaves_is_refused(tmp_path, left):
-    """Killed, a run writes no last word. Its other marks still say that it kept them."""
-    case, mark = _corpus_case(tmp_path), tmp_path / "kept" / ".unfinished" / "c"
-    (tmp_path / "kept" / "c").mkdir(parents=True)
-    mark.parent.mkdir()
-    if left == "text":
-        mark.write_text("the agent has not finished\n", encoding="utf-8")
-    elif left == "directory":
-        mark.mkdir()
-    with pytest.raises(_mod.RecallError, match="c: its agent did not finish"):
-        _mod._grade_dir([case], tmp_path / "kept")
+def test_a_copy_that_cannot_be_kept_costs_no_row(tmp_path, monkeypatch, capsys):
+    """An agent can remove or lock its copy. The rows are what the run was paid for."""
+    case = _corpus_case(tmp_path)
+    _agent_that_does(monkeypatch, tmp_path, shutil.rmtree)
+    (row,) = _mod._run_all([case], "agent", keep=True)
+    assert row["store_missing"] is True
+    assert "c: its copy could not be kept" in capsys.readouterr().err
 
 
 def test_an_id_as_long_as_a_file_name_can_be_is_run_and_graded(tmp_path, monkeypatch):
-    """The mark had the id and more for its name, so the longest ids failed on it."""
+    """A name with anything added to the id is too long for the longest ids."""
     case = _corpus_case(tmp_path, "c" * os.pathconf(tmp_path, "PC_NAME_MAX"))
 
     def agent(argv, **_k):
@@ -1305,23 +1302,6 @@ def test_an_id_no_file_can_have_is_an_error_and_no_traceback(tmp_path, monkeypat
     key.write_text(json.dumps(meta), encoding="utf-8")
     assert _mod.main(["--run"]) == 1
     assert "Error: " in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("ids", [("c", "c.unfinished"), ("c.unfinished", "c")])
-def test_no_case_can_be_named_as_the_mark_of_another(tmp_path, monkeypatch, ids):
-    """A case named `c.unfinished` was the mark of `c`. Run second, its copy had `c`
-    refused; run first, it was in place of the file to remove, and that failed a run
-    whose agents had all finished."""
-    cases = [_corpus_case(tmp_path, name) for name in ids]
-
-    def agent(argv, **_k):
-        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(_mod.subprocess, "run", agent)
-    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
-    _mod._run_all(cases, "agent", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-*")
-    assert [row["id"] for row in _mod._grade_dir(cases, kept)] == list(ids)
 
 
 @pytest.mark.parametrize("repeat", [1, 2])
@@ -1412,10 +1392,12 @@ def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, mon
         return target, {}
 
     monkeypatch.setattr(_mod, "run_case", fake_run)
+    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
     rows = _mod._run_all([CASE], "agent", keep=True, repeat=3)
     assert [r["repetition"] for r in rows] == [1, 2, 3]
     assert len(set(seen)) == 3, "each repetition audits its own copy"
-    shutil.rmtree(seen[0].parent, ignore_errors=True)
+    (kept,) = tmp_path.glob("bench-recall-*")
+    assert sorted(p.parent.name for p in kept.glob("*/c")) == ["r1", "r2", "r3"]
 
 
 def test_cli_repeat_reaches_the_runner(tmp_path, monkeypatch, capsys):
@@ -1913,11 +1895,15 @@ def test_the_skill_digest_follows_what_can_be_executed(tmp_path):
     script.chmod(0o644)
     case = [CASE | {"id": "c", "dir": script.parent}]
     plain = _mod.skill_digest(str(script.parent)), _mod.corpus_digest(case)
-    script.chmod(0o600)
-    assert (_mod.skill_digest(str(script.parent)), _mod.corpus_digest(case)) == plain
-    script.chmod(0o755)
-    assert _mod.skill_digest(str(script.parent)) != plain[0]
-    assert _mod.corpus_digest(case) == plain[1]
+    # An agent runs as the owner of its copy, and who else may execute a file is no
+    # help to it: 0601 is refused where 0700 runs.
+    for mode in (0o600, 0o601):
+        script.chmod(mode)
+        assert (_mod.skill_digest(str(script.parent)), _mod.corpus_digest(case)) == plain
+    for mode in (0o755, 0o700):
+        script.chmod(mode)
+        assert _mod.skill_digest(str(script.parent)) != plain[0]
+        assert _mod.corpus_digest(case) == plain[1]
 
 
 def test_no_skill_dir_means_no_skill_digest():
