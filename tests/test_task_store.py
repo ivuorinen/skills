@@ -463,6 +463,21 @@ def test_retention_drops_an_old_completed_task_and_keeps_an_old_open_one(tmp_pat
     assert tasks["2"]["blocked_by"] == []
 
 
+def test_an_update_that_repeats_what_is_there_is_an_update(tmp_path, monkeypatch):
+    """In the second of the last write it leaves the row as it was. The task still read
+    `current` to its maker, which says that no other session has updated it."""
+    stamp = task_store.now()
+    monkeypatch.setattr(task_store, "now", lambda: stamp)
+    mine, other = (task_store.Store(_path(tmp_path), session) for session in ("mine", "other"))
+    with mine.transaction() as state:
+        tid = task_store.add(state, "mine", "step")["id"]
+    with other.transaction() as state:
+        task_store.edit(task_store.find(state, tid), "other", {"status": "pending"})
+    task = mine.read()["tasks"][tid]
+    assert task_store.validation(task, tmp_path, "mine") == "unverified"
+    assert not mine.seen(task)
+
+
 def test_a_link_dropped_with_an_expired_task_is_a_change(tmp_path):
     path = _path(tmp_path)
     old = (datetime.now(UTC) - task_store.RETENTION - timedelta(hours=1)).isoformat()

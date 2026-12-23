@@ -363,8 +363,8 @@ class Store:
         after: the change is its own. One it had not seen stays that way.
 
         Every row that changed here and that another session made or updated loses its
-        `session`. Found by comparing, not by each change saying so: a link, a deletion
-        and `_prune` all write to rows no caller named.
+        `session`. `edit` sees to the one it is given. The others are found by comparing,
+        since a link, a deletion and `_prune` all write to rows no caller named.
         """
         with findings.store_lock(self.path.parent) if self.path else contextlib.nullcontext():
             state = self.read()
@@ -457,6 +457,10 @@ def edit(task: dict, session: str, changes: dict, anchors: list[dict] | None = N
         task[key] = value
     if anchors is not None:
         task["anchors"], task["authors"]["anchors"] = anchors, session
+    # Not left to `transaction`: one that repeats what is there leaves the row as it was
+    # when it comes in the same second.
+    if task["session"] != session:
+        task["session"] = ""
     task["updated"] = now()
 
 

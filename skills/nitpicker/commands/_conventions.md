@@ -54,10 +54,17 @@ Severity reflects actual risk, never preference.
   works on, with their `list_id`, and read back exactly those: in an answer with
   another `list_id` they name other tasks, so count this run's steps as open and
   seed them again. Send that `list_id` with each `np_task_update` too, which then
-  refuses to change another list's task. The nitpicker list belongs to the
-  project's git dir, not to the run, so a concurrent run's entries and an earlier
-  session's open tasks sit beside yours — an unscoped readback either blocks on work that is not
-  this run's or passes on it.
+  refuses to change another list's task. Take over an earlier session's entry with
+  a first update that sets it `in_progress`, even when it already is: closing one
+  without that says only that its work was found done, not that it is a step of
+  this run. A server still running from before an upgrade answers without a
+  `list_id`, refuses it and `anchors`, and keeps a list of its own that shows none
+  of the entries here. A run that begins on one seeds every step there, sends
+  neither, and says in its summary that a restart brings the newer server. Never
+  leave out a `list_id` an answer gave to get an update through. The nitpicker
+  list belongs to the project's git dir, not to the run, so a concurrent run's
+  entries and an earlier session's open tasks sit beside yours — an unscoped
+  readback either blocks on work that is not this run's or passes on it.
   Deleting a step does not close it: one of those entries that this run
   removed with `np_task_update` `status: deleted` while `pending` or
   `in_progress` counts as open in that readback even though the list no longer
