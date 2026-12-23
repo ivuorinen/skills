@@ -2383,8 +2383,8 @@ def test_a_task_file_error_does_not_echo_a_git_dir_outside_the_root(
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", linked)
     mod = _load()
     store = mod.task_store.locate(Path(linked)).parent
-    store.mkdir()
     if broken == ".lock":
+        (store / broken).unlink()
         (store / broken).mkdir()
     else:
         (store / broken).write_text("{not json", encoding="utf-8")
@@ -2624,7 +2624,7 @@ def test_anchor_paths_from_an_earlier_server_are_fenced(tmp_path):
     task = _structured(_call(later, "np_task_get", {"task_id": tid}))["task"]
     assert task["anchors"][0].startswith(fence) and planted in task["anchors"][0]
     # Where the text came from is this server's bookkeeping, not part of the task.
-    assert not {"authors", "session"} & set(task)
+    assert not {"authors", "session", "revision"} & set(task)
     # A status change does not vouch for the text of the paths.
     for change, own in (({"status": "in_progress"}, False), ({"anchors": ["app.py"]}, True)):
         updated = _structured(_call(later, "np_task_update", {"task_id": tid, **change}))["task"]

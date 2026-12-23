@@ -32,7 +32,6 @@ import secrets
 import stat
 import subprocess
 import sys
-import tempfile
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -81,6 +80,7 @@ _FIELDS: dict[str, type] = {
     "anchors": list,
     "origin": str,
     "authors": dict,
+    "revision": int,
 }
 # Which tool made a task: `np_todo_write` replaces only the entries it made.
 ORIGINS = ("task", "todo")
@@ -141,40 +141,41 @@ def _rev_parse(root: Path, question: str) -> bytes | None:
     return proc.stdout.removesuffix(b"\n") if proc.returncode == 0 else None
 
 
-def _cannot_start(path: Path) -> bool:
-    """Whether there is no list at `path` and none can be made.
+def _taken(path: Path) -> bool:
+    """Whether there is a list at `path`, or something that only an error can tell of.
 
-    Told apart from a list that is there and cannot be written: its tasks can still be
-    read, and a change to one is an error, where a list in memory would hide them. A
-    folder that cannot be searched may hold one, so that is left to be an error too, and
-    so is a link in place of the folder.
-
-    Found by making a file, as `_atomic_write` makes its own, and removing it: modes and
-    mounts say nothing of a sandbox. In a folder made for it where the list's own is
-    still to be made, since a sandbox can allow a file and refuse a folder. Only where
-    there is no list, so a read of one that is there writes nothing.
+    A folder that cannot be searched may hold one. So may what a link in place of the
+    folder leads to, and that is not looked at.
     """
     try:
         os.lstat(path)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
+        return path.parent.is_symlink()
+    except OSError:
         pass
-    except OSError:
-        return False
-    else:
-        return False
-    if path.parent.is_symlink():
-        return False
-    folder = path.parent
-    try:
-        made = (
-            contextlib.nullcontext(folder)
-            if folder.is_dir()
-            else tempfile.TemporaryDirectory(dir=folder.parent, ignore_cleanup_errors=True)
-        )
-        with made as there, tempfile.NamedTemporaryFile(dir=there):
-            return False
-    except OSError:
+    return True
+
+
+def _started(path: Path) -> bool:
+    """Whether there is a list at `path`, an empty one made here where there was none.
+
+    Where none can be made the list is one in memory. One that is there and cannot be
+    written is still the list: its tasks can be read, and a change to one is an error,
+    where a list in memory would hide them.
+
+    Made, and not tried out first: a sandbox can go by what is written, by how, and by
+    its name, and modes and mounts say nothing of it. So the first task call writes a
+    list, a listing too, and every session finds the same one from then on.
+    """
+    if _taken(path):
         return True
+    try:
+        with Store(path, "").transaction():
+            pass
+    except (OSError, TaskStoreError, findings.FindingError):
+        # Another session may have started one meanwhile.
+        return _taken(path)
+    return True
 
 
 def locate(root: Path) -> Path | None:
@@ -186,7 +187,7 @@ def locate(root: Path) -> Path | None:
 
     None also when git is missing or does not answer in `GIT_TIMEOUT`, on a
     platform without `fcntl` (Windows), where nothing would lock the shared file, and
-    where a list `_cannot_start`: the caller then keeps the list in memory and reports
+    where no list can be `_started`: the caller then keeps the list in memory and reports
     `persistent: false`, which is the honest answer each time.
     """
     if findings.fcntl is None:
@@ -197,7 +198,7 @@ def locate(root: Path) -> Path | None:
     # Empty at the top of the worktree.
     name = f"tasks-{hashlib.sha256(prefix).hexdigest()[:16]}.json" if prefix else FILE_NAME
     path = Path(os.fsdecode(git_dir)) / "nitpicker" / name
-    return None if _cannot_start(path) else path
+    return path if _started(path) else None
 
 
 def now() -> str:
@@ -426,8 +427,8 @@ class Store:
         after: the change is its own. One it had not seen stays that way.
 
         Every row that changed here and that another session made or updated loses its
-        `session`. `edit` sees to the one it is given. The others are found by comparing,
-        since a link and a deletion both write to rows no caller named.
+        `session`. They are found by comparing, since a link and a deletion both write to
+        rows no caller named.
         """
         with self._lock():
             state = self.read()
@@ -499,6 +500,7 @@ def add(
         "anchors": anchors or [],
         "origin": origin,
         "authors": dict.fromkeys(AUTHORED, session),
+        "revision": 0,
     }
     state["next_id"] += 1
     state["tasks"][task["id"]] = task
@@ -520,10 +522,9 @@ def edit(task: dict, session: str, changes: dict, anchors: list[dict] | None = N
         task[key] = value
     if anchors is not None:
         task["anchors"], task["authors"]["anchors"] = anchors, session
-    # Not left to `transaction`: one that repeats what is there leaves the row as it was
-    # when it comes in the same second.
-    if task["session"] != session:
-        task["session"] = ""
+    # Counted, so that one which repeats what is there changes the row too. In the second
+    # of the last one it did not, and of two sessions taking a task over both were let.
+    task["revision"] += 1
     task["updated"] = now()
 
 

@@ -1490,7 +1490,7 @@ def _shown(task: dict, root: Path | None, keys: tuple[str, ...] | None = None) -
     directive into an instruction. An open task carries `validation`, so a resumed
     run knows which steps to re-check first.
     """
-    shown = {k: task[k] for k in keys or task if k not in ("authors", "session")}
+    shown = {k: task[k] for k in keys or task if k not in ("authors", "session", "revision")}
     if "anchors" in shown:
         shown["anchors"] = [a["anchor"] for a in task["anchors"]]
     for key in task_store.AUTHORED:

@@ -58,6 +58,7 @@ def _record(tid: str = "1", **over) -> dict:
         "anchors": [],
         "origin": "task",
         "authors": dict.fromkeys(task_store.AUTHORED, "earlier"),
+        "revision": 0,
     }
     return task | over
 
@@ -190,11 +191,57 @@ def test_a_refused_folder_is_found_where_a_file_is_not_refused(tmp_path, monkeyp
     assert task_store.locate(git_dir.parent) is not None, "there is none to be made"
 
 
-def test_looking_for_the_list_leaves_nothing_behind(tmp_path):
-    git_dir = _repo(tmp_path / "repo") / ".git"
-    before = sorted(p.name for p in git_dir.iterdir())
-    assert task_store.locate(git_dir.parent) is not None
-    assert sorted(p.name for p in git_dir.iterdir()) == before
+@pytest.mark.parametrize(
+    ("call", "name"), [("mkdir", "nitpicker"), ("open", ".lock"), ("replace", "tasks.json")]
+)
+def test_a_name_that_is_refused_is_found_where_others_are_not(tmp_path, monkeypatch, call, name):
+    """A sandbox can go by the name. What was tried had another, so the list was said to
+    be kept, and the first task to be stored was an error."""
+    root, real = _repo(tmp_path / "repo"), getattr(os, call)
+
+    def by_name(*args, **kwargs):
+        if Path(args[1 if call == "replace" else 0]).name == name:
+            raise PermissionError(13, "Permission denied")
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, call, by_name)
+        assert task_store.locate(root) is None
+    assert task_store.locate(root) is not None
+
+
+def test_a_file_in_place_of_the_folder_holds_no_list(tmp_path):
+    """A sandbox can put a device there to refuse the name. No task is hidden by a list
+    in memory then, and every task to be stored was an error."""
+    root = _repo(tmp_path / "repo")
+    (root / ".git" / "nitpicker").write_text("", encoding="utf-8")
+    assert task_store.locate(root) is None
+
+
+def test_a_list_that_another_session_starts_meanwhile_is_the_list(tmp_path, monkeypatch):
+    root = _repo(tmp_path / "repo")
+
+    def held(folder, _name):
+        _write(folder / "tasks.json", [_record()])
+        raise task_store.findings.FindingError("locked by another session")
+
+    monkeypatch.setattr(task_store.findings, "store_lock", held)
+    path = task_store.locate(root)
+    assert path is not None
+    assert [*task_store.Store(path, "s").read()["tasks"]] == ["1"]
+
+
+def test_the_list_is_started_once_and_every_session_finds_that_one(tmp_path):
+    """Two sessions that looked before there was a list each had a name for it, and the
+    first task to be stored left one of them with the wrong one."""
+    root = _repo(tmp_path / "repo")
+    path = task_store.locate(root)
+    assert path is not None
+    first, there = task_store.Store(path, "first").read(), path.stat()
+    assert first["tasks"] == {}
+    assert task_store.locate(root) == path
+    assert task_store.Store(path, "second").read()["list_id"] == first["list_id"]
+    assert path.stat() == there, "one that is there is not written"
 
 
 @needs_permissions
@@ -468,6 +515,18 @@ def test_a_malformed_file_is_an_error_and_is_never_overwritten(tmp_path, content
     assert path.read_bytes() == content
 
 
+@pytest.mark.parametrize("field", sorted(_record()))
+def test_a_task_that_lacks_a_field_was_not_written_here(tmp_path, field):
+    """Read as if it were, its first use would be a KeyError."""
+    path = _path(tmp_path)
+    _write(path, [_record()])
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    del payload["tasks"][0][field]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(task_store.TaskStoreError, match="not a task this store wrote"):
+        task_store.Store(path, "s").read()
+
+
 def test_an_unreadable_file_is_an_error(tmp_path):
     path = _path(tmp_path)
     path.mkdir(parents=True)  # a directory where the file should be
@@ -586,6 +645,22 @@ def test_an_update_that_repeats_what_is_there_is_an_update(tmp_path, monkeypatch
     task = mine.read()["tasks"][tid]
     assert task_store.validation(task, tmp_path, "mine") == "unverified"
     assert not mine.seen(task)
+
+
+def test_of_two_sessions_that_read_a_task_only_one_takes_it_over(tmp_path, monkeypatch):
+    """A second session had updated it already, so the takeover left the row as it was
+    when it came in the same second. The other session's was then let through as well."""
+    stamp = task_store.now()
+    monkeypatch.setattr(task_store, "now", lambda: stamp)
+    path = _path(tmp_path)
+    _write(path, [_record(status="in_progress", session="", updated=stamp)])
+    one, two = (task_store.Store(path, session) for session in ("one", "two"))
+    for store in (one, two):
+        store.saw(store.read()["tasks"]["1"])
+    with one.transaction() as state:
+        task_store.edit(state["tasks"]["1"], "one", {"status": "in_progress"})
+    task = two.read()["tasks"]["1"]
+    assert (one.seen(task), two.seen(task)) == (True, False)
 
 
 def test_retention_changes_no_task_it_keeps(tmp_path):
