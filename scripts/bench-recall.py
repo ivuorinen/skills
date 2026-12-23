@@ -79,11 +79,13 @@ import argparse
 import contextlib
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import posixpath
 import shlex
 import shutil
+import stat
 import string
 import subprocess
 import sys
@@ -187,6 +189,9 @@ ACCEPTANCE_KEYS = frozenset({"precision_margin", "critical_recall_max_drop", "re
 # Left out of both digests: VCS metadata and bytecode change without the corpus
 # or the skill changing.
 _DIGEST_SKIP = frozenset({".git", "__pycache__"})
+
+# A tree a run holds in memory: the path of each file in it, its bytes and its mode.
+_Tree = dict[str, tuple[bytes, int]]
 
 # claude-stream-json: the `usage` key on a `result` event behind each row field.
 _CLAUDE_USAGE_KEYS = {
@@ -579,47 +584,27 @@ def _agent_dir(keep: bool) -> Iterator[Path]:
             print(f"[info] the copy the run stopped on is in {work}", file=sys.stderr)
 
 
-@contextlib.contextmanager
-def _kept_dir(keep: bool, rep: int) -> Iterator[int | None]:
-    """A new open directory for the links of repetition `rep`, or None without `keep`.
+def _link(finished: dict[int, list[Path]]) -> None:
+    """For each repetition a new directory of links to its finished copies, named on
+    stderr, for `--grade` to read.
 
-    Open until the repetition ends: a link then goes to the directory made here,
-    whatever an agent has put at its path meanwhile.
+    Made when no agent is left to run. One that could reach the directory could link to a
+    copy it then failed on, or put another directory in its place. A copy stays where it
+    was, since a finding or a link in it can name a file by its full path.
+
+    Links that cannot be made cost nothing else. The rows are what was paid for.
     """
-    if not keep:
-        yield None
-        return
-    kept = tempfile.mkdtemp(prefix="bench-recall-kept-")
-    into = os.open(kept, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        yield into
-    finally:
-        os.close(into)
-        print(
-            f"[info] links to the copies of repetition {rep} whose agent finished: {kept}",
-            file=sys.stderr,
-        )
-
-
-def _keep(audited: Path, into: int) -> None:
-    """Link from the open directory `into` to a copy whose agent has finished, for
-    `--grade` to find.
-
-    So a copy with a link is an audit, and nothing beside it has to say so: what did was
-    the agent's to change, and an agent is not told of `into`. The copy stays where it
-    was, since a finding or a link in it can name a file by its full path, and since a
-    path the agent could redirect is none to rename.
-
-    A link that cannot be made costs nothing else. The rows are what was paid for.
-    """
-    try:
-        os.symlink(audited, audited.name, dir_fd=into)
-    except OSError as exc:
-        print(
-            f"[warn] {audited.name}: no link to its copy in {audited.parent} could be made "
-            f"({exc.strerror})",
-            file=sys.stderr,
-        )
+    for rep, copies in finished.items():
+        try:
+            kept = Path(tempfile.mkdtemp(prefix="bench-recall-kept-"))
+            for copy in copies:
+                (kept / copy.name).symlink_to(copy)
+        except OSError as exc:
+            said = f"[warn] repetition {rep}: no links to its copies ({exc.strerror}): "
+            said += ", ".join(map(str, copies))
+        else:
+            said = f"[info] links to the copies of repetition {rep} whose agent finished: {kept}"
+        print(said, file=sys.stderr)
 
 
 def run_case(
@@ -630,9 +615,9 @@ def run_case(
     usage_format: str = "none",
     skill_dir: str = "",
 ) -> tuple[Path, dict]:
-    """Copy the case into `workdir`, audit it with `agent_cmd`, return that copy.
+    """Write the case into `workdir`, audit it with `agent_cmd`, return that copy.
 
-    Copied rather than audited in place: the agent writes a findings store, and
+    A copy rather than the corpus itself: the agent writes a findings store, and
     a run must not leave one inside the corpus, where the next retrieval bench
     would pack it as repository content.
 
@@ -645,12 +630,8 @@ def run_case(
     Returned beside the copy: `wall_seconds`, `exit`, and the usage
     `parse_usage` read out of the agent's stdout. The stdout goes no further.
     """
-    target = workdir / case["id"]
-    root = Path(case["dir"])
-    workdir.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(
-        root, target, ignore=lambda d, _names: ["expected.json"] if Path(d) == root else []
-    )
+    given = {name: file for name, file in case["files"].items() if name != "expected.json"}
+    target = _write_tree(given, workdir / case["id"])
     argv = _argv(case, agent_cmd, target, skill_dir)
     started = time.monotonic()
     try:
@@ -894,12 +875,30 @@ def _files(root: Path) -> list[Path]:
     ]
 
 
-def _digest(entries: list[tuple[str, Path]]) -> str:
+def _read_tree(root: Path) -> _Tree:
+    """Every file under `root`, but for what the digests skip."""
+    return {
+        p.relative_to(root).as_posix(): (p.read_bytes(), stat.S_IMODE(p.stat().st_mode))
+        for p in _files(root)
+    }
+
+
+def _write_tree(tree: _Tree, root: Path) -> Path:
+    """`root`, made here with the files of `tree` in it."""
+    root.mkdir(parents=True)
+    for name, (data, mode) in tree.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(mode)
+    return root
+
+
+def _digest(entries: list[tuple[str, bytes]]) -> str:
     """sha256 over (name, bytes) pairs in name order, each length-prefixed so no
     two different trees can concatenate to the same stream."""
     digest = hashlib.sha256()
-    for name, path in sorted(entries):
-        data = path.read_bytes()
+    for name, data in sorted(entries):
         digest.update(f"{name}\0{len(data)}\0".encode())
         digest.update(data)
     return digest.hexdigest()
@@ -910,36 +909,34 @@ def corpus_digest(cases: list[dict]) -> str:
     the digest does not depend on where the checkout lives."""
     return _digest(
         [
-            (f"{case['id']}/{p.relative_to(case['dir']).as_posix()}", p)
+            (f"{case['id']}/{name}", data)
             for case in cases
-            for p in _files(Path(case["dir"]))
+            for name, (data, _mode) in case["files"].items()
         ]
     )
 
 
-def skill_digest(skill_dir: str) -> str | None:
+def skill_digest(skill: _Tree | None) -> str | None:
     """The `--skill-dir` tree's identity, or None when the run named no tree.
 
     It covers which files their owner can execute: the copies keep the modes, and an
     agent runs as the owner of its copy. No file name holds a NUL, so none reads as
     another with the mark. Ceiling: root can also execute a file that only others may.
     """
-    if not skill_dir:
+    if skill is None:
         return None
-    root = Path(skill_dir)
     return _digest(
-        [
-            (p.relative_to(root).as_posix() + ("\0x" if p.stat().st_mode & 0o100 else ""), p)
-            for p in _files(root)
-        ]
+        [(name + ("\0x" if mode & 0o100 else ""), data) for name, (data, mode) in skill.items()]
     )
 
 
-def run_record(args: argparse.Namespace, cases: list[dict], timeout: int) -> dict:
+def run_record(
+    args: argparse.Namespace, cases: list[dict], skill: _Tree | None, timeout: int
+) -> dict:
     """What `--out` writes, `RECORD_KEYS` and nothing else, before any case has run.
 
-    `main` fills in the rows and the totals afterwards. The digests are of the
-    copies `_frozen` made, which are what the agents and the grading read.
+    `main` fills in the rows and the totals afterwards. The digests are of what
+    `_frozen` read, which is what every agent is given.
 
     The rows carry counts the grader and `parse_usage` produced, never agent
     output. The command template is recorded as a digest: an operator's can carry
@@ -950,7 +947,7 @@ def run_record(args: argparse.Namespace, cases: list[dict], timeout: int) -> dic
         "schema": RECORD_SCHEMA,
         "date": datetime.now(UTC).isoformat(timespec="seconds"),
         "corpus_digest": corpus_digest(cases),
-        "skill_digest": skill_digest(args.skill_dir),
+        "skill_digest": skill_digest(skill),
         "agent_cmd_digest": hashlib.sha256(args.agent_cmd.encode()).hexdigest(),
         "usage_format": args.usage_format,
         "timeout": timeout,
@@ -1230,42 +1227,38 @@ def _run_all(
     timeout: int = DEFAULT_TIMEOUT,
     usage_format: str = "none",
     repeat: int = 1,
-    skill_dir: str = "",
+    skill: _Tree | None = None,
 ) -> list[dict]:
     """Run and grade every case `repeat` times; each row names its repetition.
 
     One run of a nondeterministic agent is an anecdote, so a comparison repeats
     every case. Each agent has a directory to itself for its copy of the case, and
-    another for its copy of `skill_dir`: what one wrote to a shared one, every later
-    run read. With `keep`, each repetition has a directory for links to its finished
-    copies.
+    another for its copy of `skill`: what one wrote to a shared one, every later
+    run read. Nothing confines an agent to its copies, so each is written from memory.
+    With `keep` the copies stay, and those whose agent finished are linked to at the
+    end, also of a run that stops.
     """
     for case in cases:
-        _argv(case, agent_cmd, Path(case["dir"]), skill_dir)
-    inputs = corpus_digest(cases), skill_digest(skill_dir)
+        _argv(case, agent_cmd, Path(case["id"]), "" if skill is None else "skill")
     rows = []
-    for rep in range(1, repeat + 1):
-        with _kept_dir(keep, rep) as into:
-            for case in cases:
-                # Nothing confines an agent to its copies, and the record names these.
-                if (corpus_digest(cases), skill_digest(skill_dir)) != inputs:
-                    raise RecallError(
-                        f"{case['id']}: an agent changed the inputs of this run, which are not "
-                        "those it began with; run it again"
-                    )
-                with (
-                    tempfile.TemporaryDirectory(
-                        prefix="bench-recall-skill-", ignore_cleanup_errors=True
-                    ) as tmp,
-                    _agent_dir(keep) as work,
-                ):
-                    own = str(shutil.copytree(skill_dir, Path(tmp, "skill"))) if skill_dir else ""
-                    audited, run = run_case(
-                        case, agent_cmd, work, timeout, usage_format=usage_format, skill_dir=own
-                    )
-                    rows.append(grade_case(case, audited) | run | {"repetition": rep})
-                    if into is not None:
-                        _keep(audited, into)
+    finished: dict[int, list[Path]] = {}
+    try:
+        for rep, case in itertools.product(range(1, repeat + 1), cases):
+            with (
+                tempfile.TemporaryDirectory(
+                    prefix="bench-recall-skill-", ignore_cleanup_errors=True
+                ) as tmp,
+                _agent_dir(keep) as work,
+            ):
+                own = "" if skill is None else str(_write_tree(skill, Path(tmp, "skill")))
+                audited, run = run_case(
+                    case, agent_cmd, work, timeout, usage_format=usage_format, skill_dir=own
+                )
+                rows.append(grade_case(case, audited) | run | {"repetition": rep})
+                finished.setdefault(rep, []).append(audited)
+    finally:
+        if keep:
+            _link(finished)
     return rows
 
 
@@ -1320,21 +1313,31 @@ def _inputs(skill_dir: str) -> dict[str, tuple[Path, tuple[Path, ...]]]:
     return trees
 
 
-def _frozen(case_id: str, skill_dir: str, into: Path) -> tuple[list[dict], str]:
-    """The cases and the skill tree as they are now, read from copies made under `into`.
+def _frozen(case_id: str, skill_dir: str) -> tuple[list[dict], _Tree | None]:
+    """The cases, each with its `files`, and the skill tree, all as they are now.
 
-    The case files, the digests and every repetition read the copies. Read in
-    place, an edit between any two of those gave the rows and the record different
-    inputs. Links are followed: kept, one out of a tree led nowhere from the copy,
-    or back to a live file.
+    Held in memory, and the digests, the grading and every agent's copies come from
+    there. Read again from any directory, an edit in between gave the rows and the record
+    different inputs, and an agent could find the directory. Links are followed, by a copy
+    that is read once and gone before any agent starts: kept, one out of a tree led nowhere
+    from the copy, or back to a live file.
     """
-    try:
-        for name, (tree, within) in _inputs(skill_dir).items():
-            shutil.copytree(tree, into / name, ignore=partial(_left_out, within))
-    except OSError as exc:
-        raise RecallError(f"cannot copy the inputs of this run: {exc}") from exc
-    _refuse_answers(into)
-    return load_all_cases(case_id, into), str(into / "skill") if skill_dir else ""
+    # A copy that cannot be removed is no reason to stop, since nothing reads it again.
+    with tempfile.TemporaryDirectory(
+        prefix="bench-recall-inputs-", ignore_cleanup_errors=True
+    ) as tmp:
+        into = Path(tmp)
+        try:
+            for name, (tree, within) in _inputs(skill_dir).items():
+                shutil.copytree(tree, into / name, ignore=partial(_left_out, within))
+        except OSError as exc:
+            raise RecallError(f"cannot copy the inputs of this run: {exc}") from exc
+        _refuse_answers(into)
+        cases = [
+            case | {"files": _read_tree(Path(case["dir"]))}
+            for case in load_all_cases(case_id, into)
+        ]
+        return cases, _read_tree(into / "skill") if skill_dir else None
 
 
 def _refuse_answers(copied: Path) -> None:
@@ -1365,21 +1368,17 @@ def _measure(args: argparse.Namespace, timeout: int) -> tuple[dict, list[dict]]:
     # empty value then fails in `_grade_dir` with the named-case error.
     if args.grade is not None:
         return {}, _grade_dir(load_all_cases(args.case), Path(args.grade))
-    # A copy that cannot be removed is no reason to lose the rows of a paid run.
-    with tempfile.TemporaryDirectory(
-        prefix="bench-recall-inputs-", ignore_cleanup_errors=True
-    ) as tmp:
-        cases, args.skill_dir = _frozen(args.case, args.skill_dir, Path(tmp))
-        record = run_record(args, cases, timeout) if args.out else {}
-        rows = _run_all(
-            cases,
-            args.agent_cmd,
-            args.keep,
-            timeout,
-            args.usage_format,
-            repeat=args.repeat,
-            skill_dir=args.skill_dir,
-        )
+    cases, skill = _frozen(args.case, args.skill_dir)
+    record = run_record(args, cases, skill, timeout) if args.out else {}
+    rows = _run_all(
+        cases,
+        args.agent_cmd,
+        args.keep,
+        timeout,
+        args.usage_format,
+        repeat=args.repeat,
+        skill=skill,
+    )
     return record, rows
 
 
@@ -1434,8 +1433,8 @@ def _out_problem(out: str) -> str:
     A run that fails writes no record. An older one at the same path would then be
     compared as if it were this run's. A link that leads nowhere takes the path too.
 
-    Its directory is made here and a file in it tried, since what is wrong with either
-    was found when the record was written, with the budget of the run spent.
+    Its directory is made here and an empty record tried in it, since what is wrong with
+    either was found when the record was written, with the budget of the run spent.
     """
     if not out:
         return ""
@@ -1445,10 +1444,12 @@ def _out_problem(out: str) -> str:
             os.lstat(path)
             return f"--out {out} already exists; name a new file, or remove that one"
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".bench-recall-"):
-            return ""
+        tried = path.with_name(_unused_name())
+        _publish("", tried, path.parent.stat())
+        tried.unlink()
     except OSError as exc:
         return f"--out {out} cannot be written ({exc.strerror}); name another file"
+    return ""
 
 
 def _run_usage_problem(args: argparse.Namespace) -> str:
@@ -1493,31 +1494,49 @@ def _grade_usage_problem(args: argparse.Namespace) -> str:
     )
 
 
-def _write_record(path: Path, record: dict) -> None:
-    """Write the run record to `path`, creating its directory first.
+def _unused_name() -> str:
+    return f".bench-recall-{os.urandom(8).hex()}"
 
-    The write happens after every agent run, so a missing directory, such as
-    the README's `benchmarks/baselines/`, failed the run after its budget was
-    spent and lost its rows: the audited copies were already removed. A write
-    that still fails is a `RecallError`, so `main` exits 1. Whatever stops the
-    write, an interrupt included, prints the record to stdout, where it can be
-    saved by hand.
 
-    Written beside `path` and then linked to it, so the record is there whole or
-    not at all: a part of one could not be compared, and kept the next run from
-    starting. A link replaces nothing. `_out_problem` looked before the runs, and
-    another run given the same path may have written its record since.
+def _publish(text: str, path: Path, checked: os.stat_result) -> None:
+    """Make `path` a new file that holds `text`, in the directory that is `checked`.
+
+    Written beside `path` and then linked to it, so it is there whole or not at all: a part
+    of a record could not be compared, and kept the next run from starting. A link replaces
+    nothing: another run given the same path may have written its record since
+    `_out_problem` looked.
+
+    An agent can put another directory at the path of this one, so it is opened once, seen
+    to be the one that was checked, and written to through that.
+    """
+    into = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if not os.path.samestat(os.fstat(into), checked):
+            raise OSError(f"{path.parent} is not the directory it was when the run began")
+        part = _unused_name()
+        within = partial(os.open, mode=0o666, dir_fd=into)
+        try:
+            with open(part, "x", encoding="utf-8", opener=within) as whole:
+                whole.write(text)
+            os.link(part, path.name, src_dir_fd=into, dst_dir_fd=into)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(part, dir_fd=into)
+    finally:
+        os.close(into)
+
+
+def _write_record(path: Path, record: dict, checked: os.stat_result) -> None:
+    """Write the run record to `path`, in the directory `_out_problem` made or found.
+
+    The write happens after every agent run, and the audited copies are already removed.
+    One that fails is a `RecallError`, so `main` exits 1. Whatever stops it, an interrupt
+    included, prints the record to stdout, where it can be saved by hand.
     """
     text = json.dumps(record, indent=2) + "\n"
     published = False
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(
-            dir=path.parent, prefix=".bench-recall-", ignore_cleanup_errors=True
-        ) as tmp:
-            whole = Path(tmp, "record.json")
-            whole.write_text(text, encoding="utf-8")
-            os.link(whole, path)
+        _publish(text, path, checked)
         published = True
     except OSError as exc:
         raise RecallError(
@@ -1543,10 +1562,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {problem}", file=sys.stderr)
         return 2
     try:
+        checked = Path(args.out).parent.stat() if args.out else None
         record, rows = _measure(args, timeout)
         totals = aggregate(rows)
-        if args.out:
-            _write_record(Path(args.out), record | {"rows": rows, "totals": totals})
+        if checked is not None:
+            _write_record(Path(args.out), record | {"rows": rows, "totals": totals}, checked)
     except (RecallError, _retrieval.BenchError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

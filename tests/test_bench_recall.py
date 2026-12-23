@@ -41,6 +41,7 @@ CASE = {
     "file": "app.py",
     "lines": [10, 12],
     "dir": Path("/nonexistent"),
+    "files": {},
 }
 
 
@@ -360,7 +361,7 @@ def test_run_case_copies_the_case_and_returns_the_copy(tmp_path):
     src = tmp_path / "src"
     (src / "nested").mkdir(parents=True)
     (src / "nested" / "app.py").write_text("x = 1\n", encoding="utf-8")
-    case = CASE | {"dir": src}
+    case = _held(CASE | {"dir": src})
 
     target, run = _mod.run_case(case, "true", tmp_path / "work")
 
@@ -385,7 +386,7 @@ def test_run_case_keeps_the_answer_key_out_of_the_audited_copy(tmp_path):
     (src / "expected.json").write_text('{"file": "app.py"}\n', encoding="utf-8")
     (src / "nested" / "expected.json").write_text("{}\n", encoding="utf-8")
     (src / "app.py").write_text("x = 1\n", encoding="utf-8")
-    case = CASE | {"dir": src}
+    case = _held(CASE | {"dir": src})
 
     target, _run = _mod.run_case(case, "true", tmp_path / "work")
 
@@ -1169,18 +1170,20 @@ def test_run_all_grades_each_case_and_cleans_up(tmp_path, monkeypatch):
     cannot do; the tempdir lifecycle around it is ordinary code and is not
     exempt from being covered.
     """
-    audited = _audited(tmp_path, {})
+    audited, scratch = _audited(tmp_path, {}), tmp_path / "scratch"
     seen: list[Path] = []
 
     def fake_run(case, agent_cmd, workdir, timeout, **_opts):
         seen.append(workdir)
         return audited, {"wall_seconds": 1.5}
 
+    scratch.mkdir()
+    monkeypatch.setattr(_mod.tempfile, "tempdir", str(scratch))
     monkeypatch.setattr(_mod, "run_case", fake_run)
     rows = _mod._run_all([CASE], "agent", keep=False)
     assert [r["found"] for r in rows] == [True]
     assert rows[0]["wall_seconds"] == 1.5, "the run's record rides on its graded row"
-    assert seen and not seen[0].exists(), "the scratch workdir outlived the run"
+    assert seen and [*scratch.iterdir()] == [], "something of the run outlived it"
 
 
 def test_run_all_keeps_the_copies_and_says_where_when_asked(tmp_path, monkeypatch, capsys):
@@ -1213,14 +1216,13 @@ def test_a_copy_whose_agent_did_not_finish_is_not_graded(tmp_path, monkeypatch, 
     monkeypatch.setattr(_mod.subprocess, "run", agent)
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
     with pytest.raises((_mod.RecallError, KeyboardInterrupt)):
-        _mod._run_all(_mod.load_all_cases(), "agent", keep=True)
+        _mod._run_all(_held_cases(), "agent", keep=True)
     (left,) = tmp_path.glob("bench-recall-agent-*")
     assert (left / "c" / "app.py").is_file(), "it is left to be looked at"
     assert str(left) in capsys.readouterr().err
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    for named, why in ((left, "is where an agent had its copy"), (kept, "c: no audited copy")):
-        assert _mod.main(["--grade", str(named)]) == 1
-        assert why in capsys.readouterr().err
+    assert [*tmp_path.glob("bench-recall-kept-*")] == []
+    assert _mod.main(["--grade", str(left)]) == 1
+    assert "is where an agent had its copy" in capsys.readouterr().err
 
 
 def _agent_that_does(monkeypatch, tmp_path, act) -> None:
@@ -1362,51 +1364,57 @@ def test_an_agent_has_no_other_copy_beside_its_own(tmp_path, monkeypatch):
     assert sorted(p.name for p in kept.iterdir()) == ["c", "d"]
 
 
-def test_a_link_goes_to_the_directory_that_the_run_made(tmp_path, monkeypatch):
-    """An agent that searches for it can put a link to another directory in its place,
-    and the run then made its own link there."""
-    case, victim, aside = _corpus_case(tmp_path), tmp_path / "victim", tmp_path / "aside"
-    victim.mkdir()
-
-    def act(_copy: Path) -> None:
-        if aside.exists():
-            return
-        (kept,) = tmp_path.glob("bench-recall-kept-*")
-        kept.rename(aside)
-        kept.symlink_to(victim)
-
-    _agent_that_does(monkeypatch, tmp_path, act)
-    _mod._run_all([case], "agent", keep=True, repeat=2)
-    assert [*victim.iterdir()] == []
-    assert (aside / "c").is_symlink()
-    (second,) = [d for d in tmp_path.glob("bench-recall-kept-*") if not d.is_symlink()]
-    assert (second / "c").is_symlink(), "the first agent could not know of the second one"
+def test_no_agent_runs_while_there_are_links(tmp_path, monkeypatch):
+    """One could move the directory they were in, or put another in its place, and the path
+    the run named was then not where they were."""
+    cases, there = [_corpus_case(tmp_path, name) for name in ("c", "d")], []
+    _agent_that_does(
+        monkeypatch, tmp_path, lambda _copy: there.extend(tmp_path.glob("bench-recall-kept-*"))
+    )
+    _mod._run_all(cases, "agent", keep=True, repeat=2)
+    assert there == []
+    kept = [*tmp_path.glob("bench-recall-kept-*")]
+    assert [sorted(p.name for p in d.iterdir()) for d in kept] == [["c", "d"]] * 2
 
 
-def test_the_directory_of_the_links_is_closed_when_its_repetition_ends(tmp_path, monkeypatch):
-    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
-    with _mod._kept_dir(True, 1) as into:
-        assert stat.S_ISDIR(os.fstat(into).st_mode)
-    with pytest.raises(OSError, match="Bad file descriptor"):
-        os.fstat(into)
-
-
-def test_a_copy_that_cannot_be_linked_to_costs_no_row(tmp_path, monkeypatch, capsys):
-    """An agent that searches for the directory can remove it. The rows are what the run
-    was paid for, and the copy is still there."""
-    case = _corpus_case(tmp_path)
+def test_a_copy_gets_no_link_from_its_own_agent(tmp_path, monkeypatch):
+    """An agent that made one and then failed left a copy that was graded as an audit."""
+    cases = [_corpus_case(tmp_path, name) for name in ("c", "d")]
 
     def act(copy: Path) -> None:
-        (kept,) = tmp_path.glob("bench-recall-kept-*")
-        kept.rmdir()
-        kept.write_text("", encoding="utf-8")
+        for kept in tmp_path.glob("bench-recall-kept-*"):
+            (kept / copy.name).symlink_to(copy)
+        if copy.name == "d":
+            raise OSError(5, "Input/output error")
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    with pytest.raises(_mod.RecallError, match="d: agent command failed to run"):
+        _mod._run_all(cases, "agent", keep=True)
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
+    assert [p.name for p in kept.iterdir()] == ["c"]
+
+
+@pytest.mark.parametrize("refused", ["directory", "link"])
+def test_copies_that_cannot_be_linked_to_cost_no_row(tmp_path, monkeypatch, capsys, refused):
+    """The rows are what the run was paid for, and the copies are still there."""
+    case = _corpus_case(tmp_path)
+
+    def full(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    def act(_copy: Path) -> None:
+        if refused == "directory":
+            monkeypatch.setattr(_mod.tempfile, "mkdtemp", full)
+        else:
+            monkeypatch.setattr(Path, "symlink_to", full)
 
     _agent_that_does(monkeypatch, tmp_path, act)
     (row,) = _mod._run_all([case], "agent", keep=True)
     assert row["id"] == "c"
     (left,) = tmp_path.glob("bench-recall-agent-*")
     assert (left / "c" / "app.py").is_file()
-    assert f"c: no link to its copy in {left}" in capsys.readouterr().err
+    said = capsys.readouterr().err
+    assert f"repetition 1: no links to its copies (No space left on device): {left / 'c'}" in said
 
 
 def test_a_copy_its_agent_removed_is_no_audit(tmp_path, monkeypatch):
@@ -1451,7 +1459,7 @@ def test_a_kept_copy_whose_agent_finished_is_graded_again(tmp_path, monkeypatch,
 
     monkeypatch.setattr(_mod.subprocess, "run", agent)
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
-    _mod._run_all(_mod.load_all_cases(), "agent", keep=True, repeat=repeat)
+    _mod._run_all(_held_cases(), "agent", keep=True, repeat=repeat)
     batches = [*tmp_path.glob("bench-recall-kept-*")]
     assert [_mod.main(["--grade", str(batch)]) for batch in batches] == [0] * repeat
 
@@ -1484,17 +1492,27 @@ def test_cli_run_mode_dispatches_to_the_runner(tmp_path, monkeypatch, capsys):
 # (corpus, skill, command, repeat) and nothing about what the agent said.
 
 
+def _held(case: dict) -> dict:
+    """`case` with its files, as a run holds them."""
+    return case | {"files": _mod._read_tree(case["dir"])}
+
+
+def _held_cases() -> list[dict]:
+    return [_held(case) for case in _mod.load_all_cases()]
+
+
 def _corpus_case(tmp_path: Path, name: str = "c", body: str = "x = 1\n") -> dict:
     src = tmp_path / "corpus" / name
     src.mkdir(parents=True, exist_ok=True)
     (src / "app.py").write_text(body, encoding="utf-8")
-    return CASE | {"id": name, "dir": src}
+    return _held(CASE | {"id": name, "dir": src})
 
 
 def _corpus_tree(tmp_path: Path, monkeypatch) -> Path:
     """One valid case on disk, `c`, as the whole corpus; the tree it is in."""
     case = _corpus_case(tmp_path)
-    meta = {k: v for k, v in CASE.items() if k != "dir"} | {"lines": [1, 1]}
+    meta = {k: v for k, v in CASE.items() if k not in ("dir", "files")}
+    meta["lines"] = [1, 1]
     (case["dir"] / "expected.json").write_text(json.dumps(meta), encoding="utf-8")
     monkeypatch.setattr(_mod._retrieval, "CORPUS", case["dir"].parent)
     monkeypatch.setattr(_mod, "PRESSURE", tmp_path / "no-pressure-cases")
@@ -1637,9 +1655,8 @@ def test_the_written_record_holds_counts_and_no_transcript(tmp_path, monkeypatch
     assert record["agent_cmd_digest"] == hashlib.sha256(template.encode()).hexdigest()
     assert record["rows"][0]["input_tokens"] == 100
     assert record["repeat"] == 1 and record["timeout"] == _mod.DEFAULT_TIMEOUT
-    assert record["skill_digest"] == _mod.skill_digest(str(skill))
-    (skill / "__pycache__" / "x.pyc").write_bytes(b"changed")
-    assert _mod.skill_digest(str(skill)) == record["skill_digest"], "bytecode is not the skill"
+    assert record["skill_digest"] == _mod.skill_digest(_mod._read_tree(skill))
+    assert record["skill_digest"] == _mod.skill_digest({"SKILL.md": (b"# s\n", 0o644)})
 
 
 @pytest.mark.parametrize(
@@ -1678,9 +1695,12 @@ def _audited_run(tmp_path: Path, monkeypatch) -> None:
 
 def test_a_record_write_failure_is_a_runtime_error(tmp_path, monkeypatch, capsys):
     _audited_run(tmp_path, monkeypatch)
+    link = os.link
 
-    def full(*_a):
-        raise OSError(28, "No space left on device")
+    def full(source, path, **where):
+        if path == "x.json":
+            raise OSError(28, "No space left on device")
+        link(source, path, **where)
 
     monkeypatch.setattr(_mod.os, "link", full)
     assert _mod.main(["--run", "--out", str(tmp_path / "x.json")]) == 1
@@ -1703,6 +1723,23 @@ def test_a_record_is_written_into_a_directory_that_does_not_exist_yet(tmp_path, 
     out = tmp_path / "baselines" / "x.json"
     assert _mod.main(["--run", "--out", str(out)]) == 0
     assert json.loads(out.read_text(encoding="utf-8"))["schema"] == _mod.RECORD_SCHEMA
+    assert [*out.parent.iterdir()] == [out]
+    assert not out.stat().st_mode & 0o111, "a record is nothing to execute"
+
+
+def test_the_directory_of_a_record_is_closed_once_it_is_written(tmp_path, monkeypatch):
+    opened, plain = [], os.open
+
+    def recorded(*args, **where):
+        opened.append(plain(*args, **where))
+        return opened[-1]
+
+    monkeypatch.setattr(_mod.os, "open", recorded)
+    _mod._write_record(tmp_path / "x.json", {"rows": [1]}, tmp_path.stat())
+    assert opened
+    for descriptor in opened:
+        with pytest.raises(OSError, match="Bad file descriptor"):
+            os.fstat(descriptor)
 
 
 def test_an_out_path_that_exists_is_refused_before_anything_runs(tmp_path, monkeypatch, capsys):
@@ -1732,6 +1769,50 @@ def test_an_out_path_that_cannot_take_a_record_is_refused_before_anything_runs(
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-file", "nowhere"]
 
 
+def test_a_directory_that_takes_no_link_is_refused_before_anything_runs(
+    tmp_path, monkeypatch, capsys
+):
+    """Some file systems have none. A file could be made there, so the run started, and the
+    record could not be put in place at its end."""
+    _corpus_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: pytest.fail("ran"))
+
+    def none(*_a, **_k):
+        raise OSError(1, "Operation not permitted")
+
+    monkeypatch.setattr(_mod.os, "link", none)
+    out = tmp_path / "records" / "x.json"
+    assert _mod.main(["--run", "--out", str(out)]) == 2
+    assert "cannot be written (Operation not permitted)" in capsys.readouterr().err
+    assert [*out.parent.iterdir()] == []
+
+
+@pytest.mark.parametrize("instead", ["nothing", "a-directory", "a-link"])
+def test_a_record_goes_to_no_other_directory_than_the_one_that_was_checked(
+    tmp_path, monkeypatch, capsys, instead
+):
+    """It was found by its path again after the last agent, which can have put another there."""
+    _corpus_tree(tmp_path, monkeypatch)
+    audited, out = _audited(tmp_path / "audits", {}), tmp_path / "records" / "x.json"
+    victim = tmp_path / "victim"
+    victim.mkdir()
+
+    def redirected(*_a, **_k):
+        out.parent.rename(tmp_path / "aside")
+        if instead == "a-directory":
+            victim.rename(out.parent)
+        elif instead == "a-link":
+            out.parent.symlink_to(victim)
+        return audited, {}
+
+    monkeypatch.setattr(_mod, "run_case", redirected)
+    assert _mod.main(["--run", "--out", str(out)]) == 1
+    printed = capsys.readouterr()
+    assert "cannot write the run record" in printed.err
+    assert [r["id"] for r in json.loads(printed.out)["rows"]] == [CASE["id"]]
+    assert not out.exists() and [*(tmp_path / "aside").iterdir()] == []
+
+
 def test_a_record_another_run_wrote_meanwhile_is_not_replaced(tmp_path, monkeypatch, capsys):
     """Both runs found the path free when they started, and the second to finish
     wrote over the first one's record and exited 0."""
@@ -1759,7 +1840,7 @@ def test_a_record_that_is_cut_short_leaves_nothing_at_its_path(tmp_path, capsys)
     resource.setrlimit(resource.RLIMIT_FSIZE, (10, limits[1]))
     try:
         with pytest.raises(_mod.RecallError, match="File too large"):
-            _mod._write_record(tmp_path / "x.json", record)
+            _mod._write_record(tmp_path / "x.json", record, tmp_path.stat())
     finally:
         resource.setrlimit(resource.RLIMIT_FSIZE, limits)
     assert [*tmp_path.iterdir()] == []
@@ -1769,12 +1850,12 @@ def test_a_record_that_is_cut_short_leaves_nothing_at_its_path(tmp_path, capsys)
 def test_a_record_interrupted_before_it_is_in_place_is_printed(tmp_path, monkeypatch, capsys):
     """Ctrl-C is no OSError, so it lost the rows of a run that had finished."""
 
-    def interrupted(*_a):
+    def interrupted(*_a, **_k):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(_mod.os, "link", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        _mod._write_record(tmp_path / "x.json", {"rows": [1]})
+        _mod._write_record(tmp_path / "x.json", {"rows": [1]}, tmp_path.stat())
     assert [*tmp_path.iterdir()] == []
     assert json.loads(capsys.readouterr().out) == {"rows": [1]}
 
@@ -1784,7 +1865,14 @@ def test_the_corpus_digest_follows_the_bytes_not_the_location(tmp_path):
     there = _corpus_case(tmp_path / "b")
     assert _mod.corpus_digest([here]) == _mod.corpus_digest([there])
     (Path(there["dir"]) / "app.py").write_text("x = 2\n", encoding="utf-8")
-    assert _mod.corpus_digest([here]) != _mod.corpus_digest([there])
+    assert _mod.corpus_digest([here]) != _mod.corpus_digest([_held(there)])
+
+
+def test_the_corpus_digest_says_which_case_a_file_is_of(tmp_path):
+    """Two cases that change places are not the same corpus."""
+    one, other = _corpus_case(tmp_path, "c"), _corpus_case(tmp_path, "d", "x = 2\n")
+    swapped = [one | {"files": other["files"]}, other | {"files": one["files"]}]
+    assert _mod.corpus_digest(swapped) != _mod.corpus_digest([one, other])
 
 
 def test_every_repetition_reads_the_inputs_the_record_digests(tmp_path, monkeypatch):
@@ -1795,7 +1883,7 @@ def test_every_repetition_reads_the_inputs_the_record_digests(tmp_path, monkeypa
     (skill / ".git").mkdir(parents=True)
     (skill / "SKILL.md").write_text("# s\n", encoding="utf-8")
     (skill / "alias.md").symlink_to("SKILL.md")
-    started = _mod.corpus_digest(_mod.load_all_cases()), _mod.skill_digest(str(skill))
+    started = _mod.corpus_digest(_held_cases()), _mod.skill_digest(_mod._read_tree(skill))
     read = []
 
     def agent(argv, cwd, **_k):
@@ -1814,26 +1902,56 @@ def test_every_repetition_reads_the_inputs_the_record_digests(tmp_path, monkeypa
     assert (record["corpus_digest"], record["skill_digest"]) == started
 
 
-@pytest.mark.parametrize("edited", ["corpus/c/app.py", "skill/SKILL.md"])
-def test_a_run_stops_when_an_agent_changed_its_inputs(tmp_path, monkeypatch, capsys, edited):
-    """The digests were taken before the first agent. One that found the copies the run
-    takes its inputs from gave the later ones what the record does not name."""
+@pytest.mark.parametrize("how", ["edited", "added"])
+def test_nothing_an_agent_writes_reaches_a_later_one(tmp_path, monkeypatch, how):
+    """One that found the copies the run took its inputs from could change them between two
+    agents, or while the next copy was made. An edit that was seen in time ended the run,
+    and a file the digests skip was never seen."""
     _corpus_tree(tmp_path, monkeypatch)
-    skill, out, started = tmp_path / "skill", tmp_path / "x.json", []
+    skill, given = tmp_path / "skill", []
     skill.mkdir()
     (skill / "SKILL.md").write_text("# s\n", encoding="utf-8")
 
-    def act(copy: Path) -> None:
-        started.append(copy)
-        (inputs,) = tmp_path.glob("bench-recall-inputs-*")
-        (inputs / edited).write_text("x = 2\n", encoding="utf-8")
+    def agent(argv, cwd, **_k):
+        own = [p for d in (cwd, argv[-1]) for p in Path(d).rglob("*") if p.is_file()]
+        given.append({p.name: p.read_text(encoding="utf-8") for p in own})
+        for path in [*tmp_path.rglob("*")]:
+            if how == "edited" and path.is_file():
+                path.write_text("edited\n", encoding="utf-8")
+            if how == "added" and path.is_dir():
+                (path / "__pycache__").mkdir(exist_ok=True)
+                (path / "__pycache__" / "added.pyc").write_text("added\n", encoding="utf-8")
+        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
 
-    _agent_that_does(monkeypatch, tmp_path, act)
+    monkeypatch.setattr(_mod.subprocess, "run", agent)
+    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
     options = ["--repeat", "2", "--agent-cmd", "agent {skill_dir}", "--skill-dir", str(skill)]
-    assert _mod.main(["--run", *options, "--out", str(out)]) == 1
-    assert "an agent changed the inputs of this run" in capsys.readouterr().err
-    assert len(started) == 1
-    assert not out.exists()
+    assert _mod.main(["--run", *options]) == 0
+    assert given == [{"app.py": "x = 1\n", "SKILL.md": "# s\n"}] * 2
+
+
+def test_an_agent_can_execute_what_the_owner_could(tmp_path):
+    here, there = tmp_path / "here", tmp_path / "there"
+    here.mkdir()
+    for name, mode in (("run.sh", 0o755), ("notes.md", 0o640)):
+        (here / name).write_text("x\n", encoding="utf-8")
+        (here / name).chmod(mode)
+    _mod._write_tree(_mod._read_tree(here), there)
+    modes = {p.name: stat.S_IMODE(p.stat().st_mode) for p in there.iterdir()}
+    assert modes == {"run.sh": 0o755, "notes.md": 0o640}
+
+
+def test_an_empty_skill_is_still_one(tmp_path, monkeypatch):
+    """The template names a directory, so the agent is given one."""
+    seen = []
+
+    def agent(argv, **_k):
+        seen.append([*Path(argv[-1]).iterdir()])
+        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(_mod.subprocess, "run", agent)
+    _mod._run_all([_corpus_case(tmp_path)], "agent {skill_dir}", keep=False, skill={})
+    assert seen == [[]]
 
 
 def test_a_case_is_read_from_the_copy_its_digest_covers(tmp_path, monkeypatch):
@@ -1841,7 +1959,7 @@ def test_a_case_is_read_from_the_copy_its_digest_covers(tmp_path, monkeypatch):
     record the digest of a case that nothing in it was graded by."""
     _audited_run(tmp_path, monkeypatch)
     corpus = _mod._retrieval.CORPUS
-    started = _mod.corpus_digest(_mod.load_all_cases())
+    started = _mod.corpus_digest(_held_cases())
     load = _mod._retrieval.load_cases
 
     def edited_once_read(**options):
@@ -1887,7 +2005,7 @@ def test_what_one_agent_writes_to_the_skill_does_not_reach_the_next(tmp_path, mo
         return _mod.subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(_mod.subprocess, "run", agent)
-    _mod._run_all(cases, "agent {skill_dir}", keep=False, repeat=2, skill_dir=str(skill))
+    _mod._run_all(cases, "agent {skill_dir}", keep=False, repeat=2, skill=_mod._read_tree(skill))
     assert read == ["# s\n"] * 4
     assert not any(p.exists() for p in loaded)
     assert (skill / "SKILL.md").read_text(encoding="utf-8") == "# s\n"
@@ -1897,8 +2015,8 @@ def test_the_skill_copy_holds_what_its_links_named(tmp_path, monkeypatch):
     """Kept as links, a relative one out of the tree led nowhere from the copy, and
     an absolute one still read the live file."""
     _corpus_tree(tmp_path, monkeypatch)
-    skill, shared, into = tmp_path / "skill", tmp_path / "shared", tmp_path / "into"
-    for made in (skill / "docs", shared, into):
+    skill, shared = tmp_path / "skill", tmp_path / "shared"
+    for made in (skill / "docs", shared):
         made.mkdir(parents=True)
     (shared / "rules.md").write_text("before\n", encoding="utf-8")
     (skill / "SKILL.md").symlink_to("../shared/rules.md")
@@ -1906,27 +2024,23 @@ def test_the_skill_copy_holds_what_its_links_named(tmp_path, monkeypatch):
     (skill / "docs" / "linked").symlink_to(shared)
     (skill / "docs" / "loop").symlink_to("..")
     (skill / "dangling.md").symlink_to("nowhere.md")
-    _, copy = _mod._frozen("", str(skill), into)
-    (shared / "rules.md").write_text("after\n", encoding="utf-8")
-    copied = {p.relative_to(copy).as_posix(): p for p in Path(copy).rglob("*") if p.is_file()}
-    assert sorted(copied) == ["SKILL.md", "absolute.md", "docs/linked/rules.md"]
-    assert {p.read_text(encoding="utf-8") for p in copied.values()} == {"before\n"}
+    _, held = _mod._frozen("", str(skill))
+    assert sorted(held) == ["SKILL.md", "absolute.md", "docs/linked/rules.md"]
+    assert {data for data, _mode in held.values()} == {b"before\n"}
 
 
 def test_an_agent_gets_the_plugin_and_not_the_answers_in_its_checkout(tmp_path, monkeypatch):
     """The whole checkout was copied for it, the `expected.json` of every case
     included, so a finding could come from the answer and not from the source."""
     _corpus_tree(tmp_path, monkeypatch)
-    checkout, into = tmp_path / "checkout", tmp_path / "into"
-    into.mkdir()
+    checkout = tmp_path / "checkout"
     shipped = [".claude-plugin/plugin.json", "skills/nitpicker/SKILL.md"]
     answers = ["benchmarks/corpus/c/expected.json", "docs/plan.md", "tests/test_c.py", "notes.md"]
     for name in shipped + answers:
         (checkout / name).parent.mkdir(parents=True, exist_ok=True)
         (checkout / name).write_text("before\n", encoding="utf-8")
-    _, copy = _mod._frozen("", str(checkout), into)
-    copied = [p.relative_to(copy).as_posix() for p in Path(copy).rglob("*") if p.is_file()]
-    assert sorted(copied) == shipped
+    _, held = _mod._frozen("", str(checkout))
+    assert sorted(held) == shipped
 
 
 @pytest.mark.parametrize("option", ["--run", "--grade"])
@@ -1980,10 +2094,9 @@ def test_a_link_out_of_the_plugin_stops_the_run_before_any_agent(
 def test_a_link_from_one_part_of_the_plugin_to_the_other_is_followed(tmp_path, monkeypatch):
     _corpus_tree(tmp_path, monkeypatch)
     name = "skills/nitpicker/plugin.json"
-    checkout, into = _linking_checkout(tmp_path, name, ".claude-plugin/plugin.json"), tmp_path / "i"
-    _, copy = _mod._frozen("", str(checkout), into)
-    assert (Path(copy) / name).read_text(encoding="utf-8") == "{}\n"
-    assert not (Path(copy) / name).is_symlink()
+    checkout = _linking_checkout(tmp_path, name, ".claude-plugin/plugin.json")
+    _, held = _mod._frozen("", str(checkout))
+    assert held[name][0] == b"{}\n"
 
 
 @pytest.mark.parametrize("name", ["app.py", "notes.md"], ids=["declared", "undeclared"])
@@ -2018,8 +2131,9 @@ def test_a_loop_inside_a_case_is_left_out(tmp_path, monkeypatch):
     case = _corpus_tree(tmp_path, monkeypatch) / "c"
     (case / "sub").mkdir()
     (case / "sub" / "loop").symlink_to("..")
-    ((staged,), _) = _mod._frozen("", "", tmp_path / "into")
-    assert [p.name for p in staged["dir"].rglob("*") if p.is_dir()] == ["sub"]
+    (case / "sub" / "own.py").write_text("y = 1\n", encoding="utf-8")
+    ((held,), _) = _mod._frozen("", "")
+    assert sorted(held["files"]) == ["app.py", "expected.json", "sub/own.py"]
 
 
 @pytest.mark.parametrize("how", ["symlink", "hard-link", "copy", "in-the-skill"])
@@ -2047,9 +2161,8 @@ def test_a_link_inside_a_case_is_followed(tmp_path, monkeypatch):
     case = _corpus_tree(tmp_path, monkeypatch) / "c"
     (case / "app.py").rename(case / "real.py")
     (case / "app.py").symlink_to("real.py")
-    ((staged,), _) = _mod._frozen("", "", tmp_path / "into")
-    assert (staged["dir"] / "app.py").read_text(encoding="utf-8") == "x = 1\n"
-    assert not (staged["dir"] / "app.py").is_symlink()
+    ((held,), _) = _mod._frozen("", "")
+    assert held["files"]["app.py"][0] == b"x = 1\n"
 
 
 def test_a_plugin_without_skills_stops_the_run_before_any_agent(tmp_path, monkeypatch, capsys):
@@ -2075,22 +2188,24 @@ def test_the_skill_digest_follows_what_can_be_executed(tmp_path):
     script = tmp_path / "skill" / "run.py"
     script.parent.mkdir()
     script.write_text("print()\n", encoding="utf-8")
-    script.chmod(0o644)
-    case = [CASE | {"id": "c", "dir": script.parent}]
-    plain = _mod.skill_digest(str(script.parent)), _mod.corpus_digest(case)
+
+    def digests(mode: int) -> tuple:
+        script.chmod(mode)
+        case = _held(CASE | {"dir": script.parent})
+        return _mod.skill_digest(case["files"]), _mod.corpus_digest([case])
+
+    plain = digests(0o644)
     # An agent runs as the owner of its copy, and who else may execute a file is no
     # help to it: 0601 is refused where 0700 runs.
-    for mode in (0o600, 0o601):
-        script.chmod(mode)
-        assert (_mod.skill_digest(str(script.parent)), _mod.corpus_digest(case)) == plain
+    assert digests(0o600) == digests(0o601) == plain
     for mode in (0o755, 0o700):
-        script.chmod(mode)
-        assert _mod.skill_digest(str(script.parent)) != plain[0]
-        assert _mod.corpus_digest(case) == plain[1]
+        skill, corpus = digests(mode)
+        assert skill != plain[0]
+        assert corpus == plain[1]
 
 
 def test_no_skill_dir_means_no_skill_digest():
-    assert _mod.skill_digest("") is None
+    assert _mod.skill_digest(None) is None
 
 
 # ── the pre-registered comparison ────────────────────────────────────────────

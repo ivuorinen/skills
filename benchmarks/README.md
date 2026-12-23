@@ -178,12 +178,12 @@ uv run --quiet scripts/bench-recall.py --compare <base>.json <cand>.json \
   --acceptance benchmarks/acceptance.json
 ```
 
-`--run` copies the cases and the `--skill-dir` tree before anything else. The
-case files, the digests and every repetition are read from the copies, so an
-edit during a run changes nothing it measures. Links are followed, so a copy
-holds the files they named. One that leads out of its case, or out of the plugin,
-ends the run before any agent starts. `{skill_dir}` is a further copy made for each
-agent: what one writes there, the next does not read.
+`--run` reads the cases and the `--skill-dir` tree before anything else, and holds them
+in memory. The case files, the digests and the copies each agent gets come from there, so
+nothing that is written during a run changes what a later copy is made from. Links are
+followed, so a copy holds the files they named. One that leads out of its case, or out of
+the plugin, ends the run before any agent starts. `{skill_dir}` is a copy made for each
+agent.
 
 The run keeps the answers out of an agent's copies only as far as it recognises them.
 A case's `expected.json` stays behind. Any other file with exactly the bytes of one, a
@@ -194,8 +194,8 @@ plugin's checkout only `.claude-plugin/` and `skills/` are copied and digested: 
 no plugin's checkout is copied whole, with whatever its links lead to. An installed
 plugin is a whole checkout, so use `--skill-dir` for a run that will be compared. And
 nothing confines an agent to its copies: one that searches the machine can find this
-repository, and the copies that were kept. A run stops when an agent has changed the
-case files or the skill that the later ones would be given.
+repository, and the copies that were kept. A process that an agent leaves running is not
+ended, and can write to the copy of a later one once that is made. No check looks for it.
 
 `--grade` reads the case files and the audited directories where they are, so
 leave both alone while it runs. It takes no `--out`: it cannot tell which corpus
@@ -208,27 +208,27 @@ row holds the case's id, lens, class and severity floor, its grades, counts and
 model ids, and in `pressure_removed` the path and text of each `must_keep` entry the
 run removed, as the case file states them. The path must be a new file, so a run
 that fails cannot leave an older record to be read as its own, and a record another
-run wrote there meanwhile is not replaced. A path that cannot take a file is refused
-before any agent runs. A record that still cannot be written is printed to stdout.
-One appears at the path only when it is whole: a run killed before that leaves
-nothing there, and one killed after it leaves the whole record, so a rerun needs a
-new path.
+run wrote there meanwhile is not replaced. A path that cannot take a record is refused
+before any agent runs. A record that still cannot be written is printed to stdout, and
+so is one whose directory was moved or replaced during the run. A record appears at the
+path only when it is whole: a run killed before that leaves nothing there, and one killed
+after it leaves the whole record, so a rerun needs a new path.
 
 `--keep` leaves each copy where its agent had it, in a `bench-recall-agent-*`
-directory under the system's temporary directory. Once the agent has finished, the run
-puts a link to the copy in a `bench-recall-kept-*` directory that stderr names, a new
-one for each repetition. Grade the audits again from there with `--grade`: one directory
-at a time, and one `--case` at a time if the run stopped before the last case. A copy
-with a link is a finished audit. Its agent was not told of that directory. Leave the
-copies where they are, since a finding or a link in one can name a file by its full
-path. A link that cannot be made is a warning, and the row stays.
+directory under the system's temporary directory. When the last agent has ended, the run
+makes a `bench-recall-kept-*` directory for each repetition, with a link to every copy
+whose agent finished, and names it on stderr. Grade the audits again from there with
+`--grade`: one directory at a time, and one `--case` at a time if the run stopped before
+the last case. Leave the copies where they are, since a finding or a link in one can name
+a file by its full path. Links that cannot be made are a warning, which names the copies,
+and the rows stay.
 
 A run stops on a copy when its agent fails or times out, or when the run itself is
 stopped. That copy gets no link, and `--grade` refuses every `bench-recall-agent-*`
 directory: run that case again. The run names the directory on stderr, or removes it
-without `--keep`. One that was killed does neither. An audit made by hand is graded from
-any other directory that holds it as `<case-id>/`. A link there is refused unless a run
-made it.
+without `--keep`. One that was killed does neither, and links to no copy. An audit made
+by hand is graded from any other directory that holds it as `<case-id>/`. A link there is
+refused unless a run made it.
 
 The copies hold no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:
