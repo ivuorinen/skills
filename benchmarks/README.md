@@ -181,15 +181,17 @@ uv run --quiet scripts/bench-recall.py --compare <base>.json <cand>.json \
 `--run` copies the cases and the `--skill-dir` tree before anything else. The
 case files, the digests and every repetition are read from the copies, so an
 edit during a run changes nothing it measures. Links are followed, so a copy
-holds the files they named. `{skill_dir}` is a further copy made for each agent:
-what one writes there, the next does not read.
+holds the files they named. One that leads out of its case, or out of the plugin,
+ends the run before any agent starts. `{skill_dir}` is a further copy made for each
+agent: what one writes there, the next does not read.
 
 No copy an agent is given holds an answer. A case's `expected.json` stays behind,
 and of a plugin's checkout only `.claude-plugin/` and `skills/` are copied and
-digested: its `benchmarks/`, `docs/` and `tests/` say where the defects are. Two
-things are outside that. An installed plugin is a whole checkout, so use
-`--skill-dir` for a run that will be compared. And nothing confines an agent to its
-copies: one that searches the machine can find this repository.
+digested: its `benchmarks/`, `docs/` and `tests/` say where the defects are. That
+does not cover everything. A `--skill-dir` that is no plugin's checkout is copied
+whole, with whatever its links lead to. An installed plugin is a whole checkout, so
+use `--skill-dir` for a run that will be compared. And nothing confines an agent to
+its copies: one that searches the machine can find this repository.
 
 `--grade` reads the case files and the audited directories where they are, so
 leave both alone while it runs. It takes no `--out`: it cannot tell which corpus
@@ -209,9 +211,10 @@ after it leaves the whole record, so a rerun needs a new path.
 `--keep` leaves the audited copies in a `bench-recall-*` directory under the
 system's temporary directory, where `--grade` can grade them again: one `r<N>`
 directory at a time if the run was repeated, and one `--case` at a time if it
-stopped before the last case had finished. A case whose agent failed, timed out or
-was stopped has a `.<id>.unfinished` file beside its copy, and `--grade` refuses
-it: what the copy holds is no audit.
+stopped before the last case had finished. Beside the copies, `.unfinished/<id>`
+holds a line of text until the agent of that case has finished, and nothing after.
+`--grade` refuses a copy while there is text: the agent failed, timed out or was
+stopped, so what the copy holds is no audit.
 
 The copies hold no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:
@@ -230,11 +233,13 @@ from their rows and does not read the totals they state. It exits 2 when they
 measured different things (corpus digest, case set or repeat count), when
 either repeat count differs from the registered one or from the rows a record
 holds for each case, when a row was not graded or holds a value no grading
-produces, or when the acceptance file carries an unknown key. It exits 4 when a gated check fails or is unmeasurable,
-and 0 when every check passes. The candidate must also hold every pressure
-case, as `--run` requires, whatever the baseline did; that is a fixed rule and
-not a registered value. `tokens_per_tp` is reported as a delta and never gated.
-Every configuration field that differs is printed.
+produces, or when the acceptance file carries an unknown key. Two records hold the
+same case only when it has the same severity floor in both, and is a pressure case
+in both or in neither, because the gates count by these. It exits 4 when a gated
+check fails or is unmeasurable, and 0 when every check passes. The candidate must
+also hold every pressure case, as `--run` requires, whatever the baseline did; that
+is a fixed rule and not a registered value. `tokens_per_tp` is reported as a delta
+and never gated. Every configuration field that differs is printed.
 
 ### Pre-registration
 

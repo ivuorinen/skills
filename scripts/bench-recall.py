@@ -76,6 +76,7 @@ things), 3 = graded, and a pressure case did not hold its gate,
 """
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -89,7 +90,9 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Iterator
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TextIO
 
@@ -551,14 +554,31 @@ def _argv(case: dict, agent_cmd: str, target: Path, skill_dir: str) -> list[str]
     return argv
 
 
-def _unfinished(workdir: Path, case_id: str) -> Path:
-    """The file beside a case's copy for as long as its agent has not finished.
+def _mark(root: Path, case_id: str) -> Path:
+    """The file that holds text for as long as the agent of a copy under `root` has not finished.
 
-    Written first and removed last, so it is there after a kill as well. The copy
-    is not renamed instead: a finding can name its file by an absolute path. No case
-    id starts with a dot, so no copy can be in this place.
+    Its name is the copy's, so one fits wherever the other does. No case id starts
+    with a dot, so no copy can be in place of the directory.
     """
-    return workdir / f".{case_id}.unfinished"
+    return root / ".unfinished" / case_id
+
+
+@contextlib.contextmanager
+def _unfinished(root: Path, case_id: str) -> Iterator[None]:
+    """Mark the copy of a case for as long as the block runs, and for good if it raises.
+
+    Written first and emptied last, so a kill leaves the text as well. The file is held
+    open and emptied through that, never removed: an agent can write to the directory,
+    and one that locked it had a finished audit refused. The copy is not renamed
+    instead: a finding can name its file by an absolute path.
+    """
+    mark = _mark(root, case_id)
+    mark.parent.mkdir(parents=True, exist_ok=True)
+    with mark.open("w", encoding="utf-8") as held:
+        held.write("the agent has not finished\n")
+        held.flush()
+        yield
+        held.truncate(0)
 
 
 def run_case(
@@ -586,9 +606,7 @@ def run_case(
     """
     target = workdir / case["id"]
     root = Path(case["dir"])
-    unfinished = _unfinished(workdir, case["id"])
     workdir.mkdir(parents=True, exist_ok=True)
-    unfinished.touch()
     shutil.copytree(
         root, target, ignore=lambda d, _names: ["expected.json"] if Path(d) == root else []
     )
@@ -617,15 +635,6 @@ def run_case(
     if result.returncode != 0:
         raise RecallError(
             f"{case['id']}: agent command exited {result.returncode}\n{result.stderr.strip()[:500]}"
-        )
-    try:
-        unfinished.unlink(missing_ok=True)
-    except OSError as exc:
-        # This run grades the copy next, so only a later --grade misses it.
-        print(
-            f"[warn] {case['id']}: its agent finished, but {unfinished} could not be removed "
-            f"({exc.strerror}), so --grade will refuse the copy",
-            file=sys.stderr,
         )
     run = {"wall_seconds": wall_seconds, "exit": result.returncode}
     return target, run | parse_usage(result.stdout or "", usage_format)
@@ -956,7 +965,20 @@ def _unmeasured(record: dict) -> str:
             return f"the row for {row['id']} counts below zero: {', '.join(negative)}"
         if broken := _contradiction(row):
             return f"no grading produces the row for {row['id']}: {broken}"
+    stated = Counter(case for case, *_ in _case_set(record["rows"]))
+    if mixed := sorted(case for case, n in stated.items() if n > 1):
+        return f"the rows disagree on the severity_floor or pressure_case of {', '.join(mixed)}"
     return ""
+
+
+def _case_set(rows: list[dict]) -> set[tuple]:
+    """The cases the rows are of: each id, with the two values that say which gates count it.
+
+    Grading copies both from the case, so a row that states another one is of another
+    case. By id alone, a case that failed in every repetition passed once its rows said
+    that it was not critical, or no pressure case.
+    """
+    return {(r["id"], r["severity_floor"], r["pressure_case"]) for r in rows}
 
 
 def _contradiction(row: dict) -> str:
@@ -1048,8 +1070,8 @@ def compare(base: dict, cand: dict, acceptance: dict) -> tuple[int, dict]:
         if k not in ("rows", "totals") and base.get(k) != cand.get(k)
     }
     mismatch = [k for k in ("corpus_digest", "repeat") if k in differing]
-    if sorted({r["id"] for r in base["rows"]}) != sorted({r["id"] for r in cand["rows"]}):
-        mismatch.append("case set")
+    if apart := _case_set(base["rows"]) ^ _case_set(cand["rows"]):
+        mismatch.append(f"case set ({', '.join(sorted({case for case, *_ in apart}))})")
     registered = acceptance["repeat"]
     if registered != base.get("repeat") or registered != cand.get("repeat"):
         mismatch.append(f"repeat (acceptance registers {registered})")
@@ -1127,7 +1149,8 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
         audited = root / case["id"]
         if not audited.is_dir():
             raise RecallError(f"{case['id']}: no audited copy at {audited}")
-        if _unfinished(root, case["id"]).exists():
+        mark = _mark(root, case["id"])
+        if mark.is_file() and mark.stat().st_size:
             raise RecallError(
                 f"{case['id']}: its agent did not finish, so {audited} is no audit; "
                 "name a finished case with --case"
@@ -1160,9 +1183,12 @@ def _run_all(
         for rep in range(1, repeat + 1):
             batch = workdir if repeat == 1 else workdir / f"r{rep}"
             for case in cases:
-                with tempfile.TemporaryDirectory(
-                    prefix="bench-recall-skill-", ignore_cleanup_errors=True
-                ) as tmp:
+                with (
+                    tempfile.TemporaryDirectory(
+                        prefix="bench-recall-skill-", ignore_cleanup_errors=True
+                    ) as tmp,
+                    _unfinished(batch, case["id"]),
+                ):
                     own = str(shutil.copytree(skill_dir, Path(tmp, "skill"))) if skill_dir else ""
                     audited, run = run_case(
                         case, agent_cmd, batch, timeout, usage_format=usage_format, skill_dir=own
@@ -1176,20 +1202,31 @@ def _run_all(
     return rows
 
 
-def _left_out(folder: str, names: list[str]) -> set[str]:
+def _left_out(within: tuple[Path, ...], folder: str, names: list[str]) -> set[str]:
     """`copytree`'s `ignore`: what the digests skip, a link to nothing, and a link to
     a directory `folder` is in, which would be copied into itself without end.
 
     `copytree` has a flag for the second, but it looks for a relative target from
     the working directory and so drops links that are good.
+
+    A link out of `within` is a RecallError. The copy would hold what it leads to as a
+    file like any other, so nothing that reads the copy could tell.
     """
     here = Path(folder)
     above = {os.path.realpath(p) for p in (here, *here.parents)}
-    return {
+    left = {
         n
         for n in names
         if n in _DIGEST_SKIP or not (here / n).exists() or os.path.realpath(here / n) in above
     }
+    for name in sorted(set(names) - left):
+        real = Path(os.path.realpath(here / name))
+        if not any(real.is_relative_to(tree) for tree in within):
+            raise RecallError(
+                f"{here / name} leads to {real}, outside {' and '.join(map(str, within))}; "
+                "replace the link with the file, if an agent may have it"
+            )
+    return left
 
 
 def _frozen(case_id: str, skill_dir: str, into: Path) -> tuple[list[dict], str]:
@@ -1198,22 +1235,28 @@ def _frozen(case_id: str, skill_dir: str, into: Path) -> tuple[list[dict], str]:
     The case files, the digests and every repetition read the copies. Read in
     place, an edit between any two of those gave the rows and the record different
     inputs. Links are followed: kept, one out of a tree led nowhere from the copy,
-    or back to a live file.
+    or back to a live file. None is followed out of a case or a plugin.
 
     Of a plugin's checkout only `_PLUGIN_PARTS` is copied: an agent given all of it
-    had the answer key of every case. Any other tree is copied whole.
+    had the answer key of every case. Any other tree is copied whole, with what its
+    links lead to wherever that is.
     """
-    trees = {"corpus": _retrieval.CORPUS, "pressure": PRESSURE}
+    # Each copy's name, the tree it is made of, and where the links in that may lead.
+    trees: dict[str, tuple[Path, tuple[Path, ...]]] = {
+        f"{name}/{key.parent.name}": (key.parent, (key.parent.resolve(),))
+        for name, root in (("corpus", _retrieval.CORPUS), ("pressure", PRESSURE))
+        for key in root.glob("*/expected.json")
+    }
     if skill_dir:
         skill = Path(skill_dir).resolve()
-        parts = _PLUGIN_PARTS if (skill / ".claude-plugin").is_dir() else ("",)
-        trees |= {f"skill/{part}": skill / part for part in parts}
+        if (skill / ".claude-plugin").is_dir():
+            parts = tuple(skill / part for part in _PLUGIN_PARTS)
+            trees |= {f"skill/{part.name}": (part, parts) for part in parts}
+        else:
+            trees["skill"] = skill, (Path(skill.anchor),)
     try:
-        for name, tree in trees.items():
-            # The pressure cases alone are optional. Without the corpus, those
-            # would be all a run scored.
-            if name != "pressure" or tree.is_dir():
-                shutil.copytree(tree, into / name, ignore=_left_out)
+        for name, (tree, within) in trees.items():
+            shutil.copytree(tree, into / name, ignore=partial(_left_out, within))
     except OSError as exc:
         raise RecallError(f"cannot copy the inputs of this run: {exc}") from exc
     return load_all_cases(case_id, into), str(into / "skill") if skill_dir else ""
@@ -1398,7 +1441,7 @@ def main(argv: list[str] | None = None) -> int:
         totals = aggregate(rows)
         if args.out:
             _write_record(Path(args.out), record | {"rows": rows, "totals": totals})
-    except (RecallError, _retrieval.BenchError) as exc:
+    except (RecallError, _retrieval.BenchError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

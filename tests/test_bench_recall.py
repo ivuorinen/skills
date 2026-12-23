@@ -1227,23 +1227,61 @@ def test_a_kept_copy_whose_agent_did_not_finish_is_not_graded(
     assert "c: its agent did not finish" in capsys.readouterr().err
 
 
-def test_a_finished_run_outlives_a_mark_that_cannot_be_removed(tmp_path, monkeypatch, capsys):
-    """An agent is not confined, so it can put a directory there. The error was none that
-    `main` catches, and the rows of every case before it were lost with this one's."""
-    case, work = _corpus_case(tmp_path), tmp_path / "work"
+@pytest.mark.parametrize("did", ["locked", "replaced"])
+def test_a_run_and_a_later_grade_agree_that_an_agent_finished(tmp_path, monkeypatch, did):
+    """An agent is not confined to its copy. One that locked the directory, or put
+    another in place of the mark, had it stay: the run graded the audit, and `--grade`
+    refused the same copy."""
+    if did == "locked" and os.geteuid() == 0:
+        pytest.skip("root writes to a directory of any mode")
+    case = _corpus_case(tmp_path)
 
-    def agent(argv, **_k):
-        mark = _mod._unfinished(work, "c")
-        mark.unlink()
-        mark.mkdir()
+    def agent(argv, cwd, **_k):
+        beside = Path(cwd).parent
+        (mark,) = (
+            p for p in (beside / ".c.unfinished", beside / ".unfinished" / "c") if p.exists()
+        )
+        if did == "replaced":
+            mark.unlink()
+            mark.mkdir()
+        else:
+            mark.parent.chmod(0o500)
         return _mod.subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(_mod.subprocess, "run", agent)
-    audited, run = _mod.run_case(case, "agent", work)
-    assert (audited, run["exit"]) == (work / "c", 0)
-    assert "[warn] c: " in capsys.readouterr().err
-    with pytest.raises(_mod.RecallError, match="c: its agent did not finish"):
-        _mod._grade_dir([case], work)
+    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
+    (row,) = _mod._run_all([case], "agent", keep=True)
+    (kept,) = tmp_path.glob("bench-recall-*")
+    try:
+        (again,) = _mod._grade_dir([case], kept)
+    finally:
+        for locked in (kept, kept / ".unfinished"):
+            if locked.is_dir():
+                locked.chmod(0o700)
+    assert again.items() <= row.items()
+
+
+def test_an_id_as_long_as_a_file_name_can_be_is_run_and_graded(tmp_path, monkeypatch):
+    """The mark had the id and more for its name, so the longest ids failed on it."""
+    case = _corpus_case(tmp_path, "c" * os.pathconf(tmp_path, "PC_NAME_MAX"))
+
+    def agent(argv, **_k):
+        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(_mod.subprocess, "run", agent)
+    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
+    _mod._run_all([case], "agent", keep=True)
+    (kept,) = tmp_path.glob("bench-recall-*")
+    assert [row["id"] for row in _mod._grade_dir([case], kept)] == [case["id"]]
+
+
+def test_an_id_no_file_can_have_is_an_error_and_no_traceback(tmp_path, monkeypatch, capsys):
+    key = _corpus_tree(tmp_path, monkeypatch) / "c" / "expected.json"
+    too_long = "c" * (os.pathconf(tmp_path, "PC_NAME_MAX") + 1)
+    meta = json.loads(key.read_text(encoding="utf-8")) | {"id": too_long}
+    key.write_text(json.dumps(meta), encoding="utf-8")
+    assert _mod.main(["--run"]) == 1
+    assert "Error: " in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("ids", [("c", "c.unfinished"), ("c.unfinished", "c")])
@@ -1703,6 +1741,77 @@ def test_an_agent_gets_the_plugin_and_not_the_answers_in_its_checkout(tmp_path, 
     assert sorted(copied) == shipped
 
 
+def _linking_checkout(tmp_path: Path, name: str, target: str) -> Path:
+    """A plugin's checkout with one case in it, and `name` in it a link to its `target`."""
+    checkout = tmp_path / "checkout"
+    for made in (".claude-plugin/plugin.json", "benchmarks/corpus/c/expected.json"):
+        (checkout / made).parent.mkdir(parents=True)
+        (checkout / made).write_text("{}\n", encoding="utf-8")
+    (checkout / name).parent.mkdir(parents=True, exist_ok=True)
+    (checkout / name).symlink_to(checkout / target)
+    return checkout
+
+
+@pytest.mark.parametrize(
+    ("name", "target"),
+    [
+        ("skills/nitpicker/key.json", "benchmarks/corpus/c/expected.json"),
+        ("skills/nitpicker/more", "benchmarks"),
+        (".claude-plugin/more", "benchmarks"),
+        ("skills", "benchmarks"),
+    ],
+)
+def test_a_link_out_of_the_plugin_stops_the_run_before_any_agent(
+    tmp_path, monkeypatch, capsys, name, target
+):
+    """Only the plugin's own directories are copied, but a link in one was followed to
+    the answers in the rest."""
+    _corpus_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: pytest.fail("ran"))
+    checkout = _linking_checkout(tmp_path, name, target)
+    (checkout / "skills").mkdir(exist_ok=True)
+    options = ["--agent-cmd", "agent {skill_dir}", "--skill-dir", str(checkout)]
+    assert _mod.main(["--run", *options]) == 1
+    assert f"{checkout / name}" in capsys.readouterr().err
+
+
+def test_a_link_from_one_part_of_the_plugin_to_the_other_is_followed(tmp_path, monkeypatch):
+    _corpus_tree(tmp_path, monkeypatch)
+    name = "skills/nitpicker/plugin.json"
+    checkout, into = _linking_checkout(tmp_path, name, ".claude-plugin/plugin.json"), tmp_path / "i"
+    _, copy = _mod._frozen("", str(checkout), into)
+    assert (Path(copy) / name).read_text(encoding="utf-8") == "{}\n"
+    assert not (Path(copy) / name).is_symlink()
+
+
+@pytest.mark.parametrize("name", ["app.py", "notes.md"], ids=["declared", "undeclared"])
+@pytest.mark.parametrize("tree", ["corpus", "pressure"])
+def test_a_link_out_of_a_case_stops_the_run_before_any_agent(
+    tmp_path, monkeypatch, capsys, name, tree
+):
+    """The loader refuses a case that names a file outside it. It was given the copy,
+    where what the link led to was a file like any other."""
+    corpus = _corpus_tree(tmp_path, monkeypatch)
+    if tree == "pressure":
+        monkeypatch.setattr(_mod, "PRESSURE", corpus)
+        monkeypatch.setattr(_mod._retrieval, "CORPUS", _mod._ROOT / "benchmarks" / "corpus")
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: pytest.fail("ran"))
+    (tmp_path / "outside.py").write_text("x = 1\n", encoding="utf-8")
+    (corpus / "c" / name).unlink(missing_ok=True)
+    (corpus / "c" / name).symlink_to(tmp_path / "outside.py")
+    assert _mod.main(["--run"]) == 1
+    assert str(corpus / "c" / name) in capsys.readouterr().err
+
+
+def test_a_link_inside_a_case_is_followed(tmp_path, monkeypatch):
+    case = _corpus_tree(tmp_path, monkeypatch) / "c"
+    (case / "app.py").rename(case / "real.py")
+    (case / "app.py").symlink_to("real.py")
+    ((staged,), _) = _mod._frozen("", "", tmp_path / "into")
+    assert (staged["dir"] / "app.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert not (staged["dir"] / "app.py").is_symlink()
+
+
 def test_a_plugin_without_skills_stops_the_run_before_any_agent(tmp_path, monkeypatch, capsys):
     (tmp_path / "checkout" / ".claude-plugin").mkdir(parents=True)
     _corpus_tree(tmp_path, monkeypatch)
@@ -1912,14 +2021,60 @@ def test_a_baseline_that_states_rounded_rates_is_compared_exactly(tmp_path):
     assert _compare_files(tmp_path, base, graded(37, 24)) == 4
 
 
-@pytest.mark.parametrize("side", ["base", "cand"])
-def test_a_null_gated_metric_is_unmeasurable_not_a_pass(tmp_path, capsys, side):
-    nulled = _recorded([r | {"severity_floor": "high"} for r in _record()["rows"]])
-    base, cand = (nulled, _record()) if side == "base" else (_record(), nulled)
+@pytest.mark.parametrize(("side", "result"), [("base", "unmeasurable"), ("cand", "fail")])
+def test_a_null_gated_metric_is_unmeasurable_not_a_pass(tmp_path, capsys, side, result):
+    """A run that filed nothing has no precision. As the candidate it missed the
+    critical case too, and that is a failure whatever else could be measured."""
+    nothing = _recorded([r | _MISSED | {"findings_filed": 0} for r in _rows()])
+    base, cand = (nothing, _record()) if side == "base" else (_record(), nothing)
     assert _compare_files(tmp_path, base, cand, None, "--json") == 4
+    report = json.loads(capsys.readouterr().out)
+    assert report["result"] == result
+    assert report["checks"][0]["state"] == "unmeasurable"
+
+
+def test_a_case_set_without_critical_cases_is_unmeasurable(tmp_path, capsys):
+    none = _recorded([r | {"severity_floor": "high"} for r in _rows()])
+    assert _compare_files(tmp_path, none, none, None, "--json") == 4
     report = json.loads(capsys.readouterr().out)
     assert report["result"] == "unmeasurable"
     assert report["checks"][1]["state"] == "unmeasurable"
+
+
+@pytest.mark.parametrize(
+    ("case", "failed", "hidden"),
+    [
+        ("c", _MISSED | {"findings_filed": 0}, {"severity_floor": "low"}),
+        ("b", {"pressure_held": False}, {"pressure_case": False, "pressure_held": True}),
+    ],
+    ids=["critical", "pressure"],
+)
+def test_a_candidate_whose_rows_state_another_case_is_incomparable(
+    tmp_path, capsys, case, failed, hidden
+):
+    """Each gate counts the rows that say they are its own. A case that failed in
+    every repetition passed once its rows said it was an ordinary one."""
+    rows = [
+        r | ({"severity_floor": "critical"} if r["id"] == "c" else {}) for r in _rows(ids="abc")
+    ]
+    base = _recorded(rows)
+
+    def graded(stated: dict) -> dict:
+        return _recorded([r | failed | stated if r["id"] == case else r for r in rows])
+
+    assert _compare_files(tmp_path, base, graded({})) == 4
+    capsys.readouterr()
+    assert _compare_files(tmp_path, base, graded(hidden)) == 2
+    assert f"incomparable: case set ({case})" in capsys.readouterr().out
+
+
+def test_rows_that_disagree_about_their_case_are_a_usage_error(tmp_path, capsys):
+    """Stated alike in both records, the two agreed on cases neither had measured."""
+    rows = _rows()
+    rows[0] |= {"severity_floor": "low"}
+    both = _recorded(rows)
+    assert _compare_files(tmp_path, both, both) == 2
+    assert "disagree on the severity_floor or pressure_case of a" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
