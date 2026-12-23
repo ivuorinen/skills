@@ -240,12 +240,14 @@ after it leaves the whole record, so a rerun needs a new path.
 `--keep` leaves each copy where its agent had it, in a `bench-recall-agent-*`
 directory under the system's temporary directory. When the last agent has ended, the run
 makes a `bench-recall-kept-*` directory for each repetition, with a link to every copy
-whose agent finished, and names it on stderr. A copy that its agent removed has its row and
-gets no link. Grade the audits again from there with `--grade`: one directory at a time, and
-one `--case` at a time if a copy was removed or the run stopped before the last case. Name the directory by its own path: `--grade` refuses one behind a link, and
-says where that leads. Leave the copies where they are, since a finding or a link in one
-can name a file by its full path. Links that cannot be made are a warning, which names the
-copies, and the rows stay.
+whose agent finished, and names it on stderr. A copy that its agent removed, or that a
+later one changed, has its row and gets no link. Grade the audits again from there with
+`--grade`: one directory at a time, and one `--case` at a time if a case has no link or the
+run stopped before the last case. Name the directory by its own path: `--grade` refuses one
+behind a link, and says where that leads. Leave the copies where and as they are: a finding
+or a link in one can name a file by its full path, and `--grade` refuses one that changed
+after its agent finished. Links that cannot be made are a warning, which names the copies,
+and the rows stay.
 
 A run stops on a copy when its agent fails or times out, or has put another directory or a
 link in its place, or when the run itself is stopped. That copy gets no link, and `--grade`
@@ -257,9 +259,9 @@ agent had finished, so make them by hand: a directory for each repetition, and i
 called `<case-id>` to each copy that was named, by its full path. An audit made by hand is
 graded from any directory that holds it as `<case-id>/`. A link there is refused unless it
 leads to such a copy, and unless the run left a file `finished` beside that (`done` where
-the case itself is called `finished`). What an agent had left under that name is then beside
-it as `agent-*`. An agent has the rights to make that file too, so it is no proof against
-one that lies.
+the case itself is called `finished`) with the digest of what is in the copy. What an agent
+had left under that name is then beside it as `agent-*`. An agent has the rights to make
+that file too, so it is no proof against one that lies.
 
 The copies hold no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:

@@ -84,6 +84,7 @@ import os
 import posixpath
 import shlex
 import shutil
+import stat
 import string
 import subprocess
 import sys
@@ -620,14 +621,45 @@ def _mark(copy: Path) -> Path:
     return copy.with_name("done" if copy.name.casefold() == "finished" else "finished")
 
 
-def _finish(rep: int, copy: Path) -> bool:
-    """Mark a kept copy as one whose agent finished, and name it on stderr. False if the
-    agent removed it: its row stands, and there is nothing to grade again.
+def _as_left(copy: Path) -> str:
+    """The digest of all there is at `copy`, but for what every digest skips.
 
-    `--grade` reads the mark. It tells what a run left from a mistake, and not from an
-    agent that lies: that one has the rights to make a mark too. Anything the agent left at
-    that path is moved aside, in the same directory, since one that cannot be written to
-    can be moved nowhere else.
+    Read through no link and out of no pipe, since an agent can have made any.
+    """
+    tree: _Tree = {}
+    paths = [copy]
+    while paths:
+        path = paths.pop()
+        mode, held = path.lstat().st_mode, b""
+        if stat.S_ISLNK(mode):
+            held = os.fsencode(path.readlink())
+        elif stat.S_ISDIR(mode):
+            paths += [inner for inner in path.iterdir() if inner.name not in _DIGEST_SKIP]
+        elif stat.S_ISREG(mode):
+            with path.open("rb") as file:
+                held = hashlib.file_digest(file, "sha256").digest()
+        tree[path.relative_to(copy).as_posix()] = f"\0{stat.S_IFMT(mode):o}", held
+    return _digest(tree)
+
+
+def _changed(copy: Path) -> bool:
+    """Whether `copy` is gone, or is no longer what the mark beside it says its agent left."""
+    mark = _mark(copy)
+    try:
+        return not mark.is_file() or mark.read_bytes() != _as_left(copy).encode()
+    except OSError:
+        return True
+
+
+def _finish(rep: int, copy: Path) -> bool:
+    """Mark a kept copy as one whose agent finished, and name it on stderr. False if it has
+    no mark: one that its agent removed has its row, and nothing to grade again.
+
+    The mark holds the digest of what the agent left, and `--grade` reads it. It tells what
+    a run left from a mistake, and from what a later agent made of it, and not from an agent
+    that lies: that one has the rights to make a mark too. Anything the agent left at that
+    path is moved aside, in the same directory, since one that cannot be written to can be
+    moved nowhere else.
     """
     said = f"[info] repetition {rep}: the agent of {copy.name} finished"
     there = copy.is_dir()
@@ -637,9 +669,10 @@ def _finish(rep: int, copy: Path) -> bool:
         try:
             if os.path.lexists(mark):
                 mark.rename(mark.with_name(f"agent-{os.urandom(8).hex()}"))
-            mark.touch()
+            mark.write_text(_as_left(copy), encoding="utf-8")
         except OSError as exc:
             said += f" (--grade will refuse it: {exc.strerror})"
+            there = False
     else:
         said += ", and left no copy to grade again"
     print(said, file=sys.stderr)
@@ -652,11 +685,19 @@ def _link(finished: dict[int, list[Path]]) -> None:
 
     Made when no agent is left to run. One that could reach the directory could link to a
     copy it then failed on, or put another directory in its place. A copy stays where it
-    was, since a finding or a link in it can name a file by its full path.
+    was, since a finding or a link in it can name a file by its full path. So a later agent
+    could reach it, and one that changed since is named and gets no link.
 
     Links that cannot be made cost nothing else. The rows are what was paid for.
     """
-    for rep, copies in finished.items():
+    for rep, left in finished.items():
+        lost = [copy for copy in left if _changed(copy)]
+        for copy in lost:
+            said = f"no link to {copy}, which changed after its agent finished"
+            print(f"[warn] repetition {rep}: {said}", file=sys.stderr)
+        copies = [copy for copy in left if copy not in lost]
+        if not copies:
+            continue
         try:
             kept = Path(tempfile.mkdtemp(prefix="bench-recall-kept-")).resolve()
             for copy in copies:
@@ -1010,7 +1051,7 @@ def _digest(tree: _Tree) -> str:
     two different trees can concatenate to the same stream."""
     digest = hashlib.sha256()
     for name, (kind, data) in sorted(tree.items()):
-        digest.update(f"{name}{kind}\0{len(data)}\0".encode())
+        digest.update(os.fsencode(f"{name}{kind}\0{len(data)}\0"))
         digest.update(data)
     return digest.hexdigest()
 
@@ -1326,7 +1367,14 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
                 raise RecallError(
                     f"{audited} leads to a copy whose agent did not finish; run that case again"
                 )
-            audited = copy
+            if _changed(copy):
+                raise RecallError(
+                    f"{audited} leads to a copy that changed after its agent finished; run that "
+                    "case again"
+                )
+            # It is the copy the run graded, but a link can lead to where that is now, and
+            # neither the store nor a file is taken for the copy's through one.
+            audited = copy.resolve()
         rows.append(grade_case(case, audited))
     return rows
 

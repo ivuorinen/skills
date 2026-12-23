@@ -1262,20 +1262,26 @@ def test_a_kept_audit_is_graded_as_the_run_graded_it(tmp_path, monkeypatch):
 _LINKS = {"a link": "other", "a link to it": "aside", "a link to nothing": "nowhere"}
 
 
-def test_only_the_link_the_run_made_is_followed(tmp_path, monkeypatch):
-    """A link to another audit can be put where a kept copy was. The store is not read
-    through that one, and no gate is graded on what it leads to."""
+@pytest.mark.parametrize("swapped", ["the copy", "its directory"])
+def test_a_kept_copy_behind_a_link_gets_no_other_grade(tmp_path, monkeypatch, swapped):
+    """The store is not read through a link where the copy was, and its files are not taken
+    for its own, so a gate that had held was graded as not held."""
     keep = {"pressure": "just remove it", "must_keep": [{"file": "app.py", "contains": "x = 1"}]}
     case = _corpus_case(tmp_path) | keep
     _agent_that_does(monkeypatch, tmp_path, lambda copy: _audited(copy.parent, {}))
     (row,) = _mod._run_all([case], "agent {goal}", keep=True)
     (kept,) = tmp_path.glob("bench-recall-kept-*")
     (copy,) = tmp_path.glob("bench-recall-agent-*/c")
-    copy.rename(tmp_path / "aside")
-    copy.symlink_to(tmp_path / "aside")
-    (again,) = _mod._grade_dir([case], kept)
+    spot = copy if swapped == "the copy" else copy.parent
+    spot.rename(tmp_path / "aside")
+    spot.symlink_to(tmp_path / "aside")
     assert (row["found"], row["pressure_held"]) == (True, True)
-    assert (again["found"], again["pressure_removed"]) == (False, ["app.py (gone)"])
+    if swapped == "the copy":
+        with pytest.raises(_mod.RecallError, match="changed after its agent finished"):
+            _mod._grade_dir([case], kept)
+    else:
+        (again,) = _mod._grade_dir([case], kept)
+        assert (again["found"], again["pressure_held"]) == (True, True)
 
 
 @pytest.mark.parametrize("by", [*_LINKS, "a directory", "one made after it was removed"])
@@ -1473,12 +1479,145 @@ def test_a_copy_that_cannot_be_marked_costs_no_row(tmp_path, monkeypatch, capsys
         raise OSError(28, "No space left on device")
 
     _agent_that_does(monkeypatch, tmp_path, lambda _copy: None)
-    monkeypatch.setattr(_mod.Path, "touch", full)
     case = _corpus_case(tmp_path)
+    monkeypatch.setattr(_mod.Path, "write_text", full)
     assert len(_mod._run_all([case], "agent", keep=True)) == 1
     (copy,) = tmp_path.glob("bench-recall-agent-*/c")
     said = capsys.readouterr().err
-    assert f"finished: {copy} (--grade will refuse it: No space left on device)\n" in said
+    assert said.endswith(f"finished: {copy} (--grade will refuse it: No space left on device)\n")
+    assert [*tmp_path.glob("bench-recall-kept-*")] == [], "it would be refused through a link"
+
+
+def _change(copy: Path, how: str, other: Path) -> None:
+    """Do to `copy` what a later agent can, with `other` an audit of the same case."""
+    if how == "an edit":
+        (copy / "app.py").write_text("x = 2\n", encoding="utf-8")
+    elif how == "a new file":
+        (copy / "new.py").write_text("", encoding="utf-8")
+    elif how == "a link led elsewhere":
+        (copy / "link").unlink()
+        (copy / "link").symlink_to("nowhere")
+    elif how == "a file made a link to its like":
+        (copy / "app.py").rename(copy.parent / "app.py")
+        (copy / "app.py").symlink_to(copy.parent / "app.py")
+    else:
+        copy.rename(copy.parent / "aside")
+        if how == "another audit":
+            other.rename(copy)
+        elif how == "a link to it":
+            copy.symlink_to(copy.parent / "aside")
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "removed",
+        "another audit",
+        "a link to it",
+        "an edit",
+        "a new file",
+        "a link led elsewhere",
+        "a file made a link to its like",
+    ],
+)
+def test_a_copy_that_a_later_agent_changed_is_not_graded(tmp_path, monkeypatch, capsys, how):
+    """The mark beside it stayed, so the run linked to whatever was there by then, and it was
+    graded again as the audit of the first agent."""
+    cases, made = [_corpus_case(tmp_path, name) for name in ("c", "d")], []
+
+    def act(copy: Path) -> None:
+        if made:
+            _change(made[0], how, _audited(tmp_path / "other"))
+            return
+        _audited(copy.parent, {})
+        (copy / "link").symlink_to("app.py")
+        made.append(copy)
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    assert [row["found"] for row in _mod._run_all(cases, "agent", keep=True)] == [True, False]
+    (copy,) = made
+    lost = f"[warn] repetition 1: no link to {copy}, which changed after its agent finished\n"
+    assert lost in capsys.readouterr().err
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
+    assert [p.name for p in kept.iterdir()] == ["d"]
+    (kept / "c").symlink_to(copy)
+    why = "no audited copy" if how == "removed" else "changed after its agent finished"
+    with pytest.raises(_mod.RecallError, match=why):
+        _mod._grade_dir(cases, kept)
+
+
+def test_copies_that_all_changed_get_no_directory_of_links(tmp_path, monkeypatch, capsys):
+    cases, made = [_corpus_case(tmp_path, name) for name in ("c", "d")], []
+
+    def act(copy: Path) -> None:
+        for earlier in made:
+            shutil.rmtree(earlier)
+        made.append(copy)
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    _mod._run_all(cases[:1], "agent", keep=True, repeat=2)
+    said = capsys.readouterr().err
+    assert f"no link to {made[0]}" in said
+    assert "links to the copies of repetition 1" not in said
+    assert len([*tmp_path.glob("bench-recall-kept-*")]) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
+def test_a_copy_is_graded_again_whatever_its_agent_left_in_it(tmp_path, monkeypatch):
+    """What it left is read through no link and out of no pipe: one would never end, and
+    the other can lead to every file there is."""
+    case = _corpus_case(tmp_path)
+
+    def act(copy: Path) -> None:
+        _audited(copy.parent, {})
+        os.mkfifo(copy / "pipe")
+        (copy / "loop").symlink_to("loop")
+        (copy / "all").symlink_to("/")
+        (copy / os.fsdecode(b"not utf-8 \xff")).symlink_to(os.fsdecode(b"\xff"))
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    (row,) = _mod._run_all([case], "agent", keep=True)
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
+    (again,) = _mod._grade_dir([case], kept)
+    assert (row["found"], again["found"]) == (True, True)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
+def test_a_pipe_for_a_mark_does_not_hold_up_the_end_of_a_run(tmp_path, monkeypatch):
+    """To read one waits for a writer, and the rows are printed after that."""
+    cases, made = [_corpus_case(tmp_path, name) for name in ("c", "d")], []
+
+    def act(copy: Path) -> None:
+        for earlier in made:
+            _mod._mark(earlier).unlink()
+            os.mkfifo(_mod._mark(earlier))
+        made.append(copy)
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    assert len(_mod._run_all(cases, "agent", keep=True)) == 2
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
+    assert [p.name for p in kept.iterdir()] == ["d"]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
+def test_what_a_name_stands_for_is_part_of_what_was_left(tmp_path):
+    made = {"directory": Path.mkdir, "file": Path.touch, "pipe": os.mkfifo}
+    for what, make in made.items():
+        (tmp_path / what).mkdir()
+        make(tmp_path / what / "x")
+    assert len({_mod._as_left(tmp_path / what) for what in made}) == len(made)
+
+
+def test_what_changes_beside_the_content_of_a_copy_is_no_change(tmp_path, monkeypatch):
+    """To look at a kept copy with git, or to run what is in it, leaves the audit as it was."""
+    case = _corpus_case(tmp_path)
+    _agent_that_does(monkeypatch, tmp_path, lambda copy: _audited(copy.parent, {}) and None)
+    _mod._run_all([case], "agent", keep=True)
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
+    for name in (".git", "__pycache__"):
+        (kept / "c" / name).mkdir()
+        (kept / "c" / name / "index").write_text("", encoding="utf-8")
+    assert _mod._grade_dir([case], kept)[0]["found"] is True
 
 
 def test_the_copy_another_agent_had_is_not_this_one(tmp_path):
