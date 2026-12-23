@@ -97,32 +97,42 @@ class _Session:
 
     A run is `{server, command, tasks, resuming}`; `status` maps a task key —
     (server, epoch, task id) — to the task's last known status, and a run's `tasks`
-    hold those keys. A task that was in the list before this session has no status
-    until a run opens it: it is inherited, and a run that read or opened one is
-    `resuming`. A step that closed and that a later run took over is None in the run
-    it closed in. One handler per nitpicker tool that moves any of them.
+    hold those keys. A task that is not in `made` was in the list before this
+    session: it is inherited, and a run that read or opened one is `resuming`. A step
+    that closed and that a later run took over is None in the run it closed in. One
+    handler per nitpicker tool that moves any of them.
 
     The epoch exists because every task list counts its ids from 1, and a server
     that restarts mid-session can come back with another list while the transcript
     still holds the runs from before. Keyed by (server, id) alone, the two lists'
     ids collided — a closed run read as open again, and a later run closing a
     reused id closed an earlier run's never-finished step (audit-ccbbc6bf). It is
-    the `list_id` the answers carry. An older server sends none, and there a
-    restart is read from the ids it issues.
+    the `list_id` the answers carry. An older server sends none, and there it is a
+    number: a restart is read from the ids it issues, and from a `list_id` missing
+    where the answer before had one.
     """
 
     def __init__(self) -> None:
         """Start with no runs and no tasks."""
         self.runs: list[dict] = []
         self.status: dict[_Key, str] = {}
+        self.made: set[_Key] = set()
         self.epoch: dict[str, int | str] = {}
         self.top: dict[str, int] = {}
+        self.restarts = 0
 
     def heard(self, server: str, result: Any) -> None:
         """Take the list an answer names as the one `server` is on."""
         list_id = _field(result, "list_id")
         if isinstance(list_id, str):
             self.epoch[server] = list_id
+        elif isinstance(result, dict) and isinstance(self.epoch.get(server), str):
+            self._restarted(server)
+
+    def _restarted(self, server: str) -> None:
+        """Put `server` in an epoch no key is in yet, with no id issued."""
+        self.restarts += 1
+        self.epoch[server], self.top[server] = self.restarts, 0
 
     def _key(self, server: str, task_id: Any) -> _Key:
         """The key for an id in the server's current lifetime."""
@@ -137,15 +147,13 @@ class _Session:
         and opens no epoch.
         """
         tid = str(task_id)
-        epoch = self.epoch.get(server, 0)
-        if tid.isdigit() and isinstance(epoch, int):
-            n = int(tid)
-            if n <= self.top.get(server, 0):
-                self.epoch[server] = epoch + 1
-                self.top[server] = n
-            else:
-                self.top[server] = n
-        return self._key(server, tid)
+        if tid.isdigit() and isinstance(self.epoch.get(server, 0), int):
+            if int(tid) <= self.top.get(server, 0):
+                self._restarted(server)
+            self.top[server] = int(tid)
+        key = self._key(server, tid)
+        self.made.add(key)
+        return key
 
     def _latest(self, server: str) -> dict | None:
         """The most recent run loaded through `server`, if any."""
@@ -182,7 +190,7 @@ class _Session:
         run, holder = self._latest(server), self._holder(key)
         if run is None or self._keeps(holder, run):
             return
-        inherited = holder is not None or key not in self.status
+        inherited = holder is not None or key not in self.made
         if self._closed(run) and not (run["resuming"] and inherited):
             return
         if holder is not None:
@@ -231,8 +239,8 @@ class _Session:
         The server has a task read before it is updated, so this is the first sign of
         it: the run may close steps of its own before it takes an inherited one up.
         """
-        run = self._taking(server)
-        if run is not None and self._key(server, args.get("task_id", "")) not in self.status:
+        run, key = self._taking(server), self._key(server, args.get("task_id", ""))
+        if run is not None and key not in self.made:
             run["resuming"] = True
 
     def task_update(self, server: str, args: dict, _result: Any) -> None:

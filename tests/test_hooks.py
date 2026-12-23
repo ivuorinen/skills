@@ -5821,6 +5821,51 @@ def test_closure_a_run_that_read_an_inherited_task_takes_it_after_its_own(
     assert "execute-plan: 1 of 2 steps still open (task ids 6)" in text
 
 
+def _reading(t, task_id):
+    """np_task_get of an open task."""
+    return t.call(
+        f"{_NP}np_task_get", {"task_id": task_id}, {"task": {"id": task_id, "status": "pending"}}
+    )
+
+
+@pytest.mark.parametrize("read", [True, False], ids=["read-first", "opened-at-once"])
+def test_closure_a_task_np_todo_write_listed_is_still_an_inherited_one(
+    tmp_path, monkeypatch, capsys, read
+):
+    """Its answer lists what earlier sessions left. A task counted as inherited while it had
+    no status, so with one from there the run took no other after closing its first."""
+    t = _todos_beside(_Transcript(), {"5": "pending", "7": "pending"}, {"8": "completed"})
+    t.read("execute-plan")
+    if read:
+        _reading(_reading(t, "5"), "7")
+    t.update("5", "in_progress").update("5", "completed").update("7", "in_progress")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "execute-plan: 1 of 2 steps still open (task ids 7)" in text
+
+
+def test_closure_a_task_np_todo_write_listed_is_taken_after_the_runs_own(
+    tmp_path, monkeypatch, capsys
+):
+    t = _todos_beside(_Transcript(), {"5": "pending"}, {"8": "completed"}).read("execute-plan")
+    _reading(t.create("9"), "5").update("9", "completed").update("5", "in_progress")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "execute-plan: 1 of 2 steps still open (task ids 5)" in text
+
+
+@pytest.mark.parametrize("how", ["np_task_create", "np_todo_write"])
+def test_closure_a_task_this_session_made_is_not_inherited(tmp_path, monkeypatch, capsys, how):
+    """It is the agent's own, and reading it does not make the run a resumed one."""
+    t = _Transcript()
+    if how == "np_task_create":
+        t.create("1")
+    else:
+        _todos_beside(t, {}, {"1": "pending"})
+    _reading(t.read("cr").create("2"), "1").update("2", "completed").update("1", "in_progress")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
 def test_closure_a_task_made_after_a_resumed_run_closed_joins_none(tmp_path, monkeypatch, capsys):
     """Only an inherited task can be a step the run had yet to reach."""
     t = _Transcript().read("execute-plan").update("5", "in_progress").update("5", "completed")
@@ -5976,6 +6021,69 @@ def test_closure_a_listing_speaks_for_its_own_list_only(tmp_path, monkeypatch, c
     else:
         assert code == "remind"
         assert "cr: 1 of 1 steps still open (task ids 1)" in text
+
+
+def _named(t, status, list_id="0a1b2c3d", made=False):
+    """Task 1 created, or updated, on a server that names its list."""
+    tool = "np_task_create" if made else "np_task_update"
+    args = {"subject": "s"} if made else {"task_id": "1", "status": status}
+    return t.call(f"{_NP}{tool}", args, {"task": {"id": "1"}, "list_id": list_id})
+
+
+def test_closure_an_older_servers_task_is_not_the_one_of_a_named_list(
+    tmp_path, monkeypatch, capsys
+):
+    """A server from before the upgrade names no list, and its ids count from 1 too. Its
+    task 1 was taken for the one before it, so a finished run was reported open."""
+    t = _named(_named(_Transcript().read("audit"), "", made=True), "completed")
+    t.read("security").create("1")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "security: 1 of 1 steps still open (task ids 1)" in text
+    assert "audit" not in text
+
+
+@pytest.mark.parametrize("how", ["closes-its-own", "lists-none"])
+def test_closure_an_older_server_closes_no_step_of_a_named_list(tmp_path, monkeypatch, capsys, how):
+    t = _named(_Transcript().read("audit"), "", made=True)
+    if how == "lists-none":
+        t.listing({})
+    else:
+        t.read("security").create("1").update("1", "completed")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "audit: 1 of 1 steps still open (task ids 1)" in text
+    assert "security" not in text
+    # The step is closed where it is, once the named list is back.
+    assert _closure_err(tmp_path, monkeypatch, capsys, _named(t, "completed")) == (None, "")
+
+
+def test_closure_each_return_to_an_older_server_counts_anew(tmp_path, monkeypatch, capsys):
+    """Its list is in memory, so the one it comes back with is another."""
+    t = _named(_Transcript(), "", made=True).read("audit").create("1")
+    _named(t, "completed").read("security").create("1").update("1", "completed")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "audit: 1 of 1 steps still open (task ids 1)" in text
+    assert "security" not in text
+
+
+def test_closure_an_answer_that_was_cut_short_is_from_the_same_server(
+    tmp_path, monkeypatch, capsys
+):
+    """It names no list either, but only since the harness kept a part of it."""
+    t = _named(_Transcript().read("cr"), "", made=True)
+    t.call(f"{_NP}np_task_update", {"task_id": "1", "status": "completed"}, '{"task": {"id": "1')
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_an_older_server_that_came_back_has_issued_no_id(tmp_path, monkeypatch, capsys):
+    """Task 3 was taken for a sign of another restart, as the list before had one, and the
+    step taken over meanwhile could not be closed any more."""
+    t = _Transcript().read("audit").create("3").update("3", "completed")
+    _named(t, "completed").read("security").update("1", "in_progress").create("3")
+    t.update("1", "completed").update("3", "completed")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
 
 
 def test_closure_a_restart_does_not_reopen_a_closed_run(tmp_path, monkeypatch, capsys):
