@@ -1188,14 +1188,21 @@ def test_run_all_grades_each_case_and_cleans_up(tmp_path, monkeypatch):
 
 
 def test_run_all_keeps_the_copies_and_says_where_when_asked(tmp_path, monkeypatch, capsys):
-    """`--keep` exists to make a bad run inspectable, so it must name the path."""
-    audited = _audited(tmp_path / "audits", {})
-    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: (audited, {}))
-    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
-    _mod._run_all([CASE], "agent", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    assert (kept / "c" / findings.DEFAULT_ROOT).is_dir()
-    assert str(kept) in capsys.readouterr().err
+    """`--keep` exists to make a bad run inspectable, so it must name the path. It does as
+    each agent ends, since a run that is killed gets to say nothing at its end."""
+    cases, said = [_corpus_case(tmp_path, name) for name in ("c", "d")], []
+
+    def act(copy: Path) -> None:
+        said.append(capsys.readouterr().err)
+        _audited(copy.parent, {}) if copy.name == "c" else None
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    _mod._run_all(cases, "agent", keep=True)
+    said.append(capsys.readouterr().err)
+    left = {p.name: p.parent.resolve() for p in tmp_path.glob("bench-recall-agent-*/*")}
+    assert (left["c"] / "c" / findings.DEFAULT_ROOT).is_dir()
+    ended = "[info] repetition 1, case {0}: the agent finished; its copy was in {1}\n"
+    assert said == ["", ended.format("c", left["c"]), ended.format("d", left["d"])]
 
 
 @pytest.mark.parametrize("stopped", ["failed", "timed-out", "interrupted", "never-started"])
@@ -1220,8 +1227,8 @@ def test_a_copy_whose_agent_did_not_finish_is_not_graded(tmp_path, monkeypatch, 
         _mod._run_all(_held_cases(), "agent", keep=True)
     (left,) = tmp_path.glob("bench-recall-agent-*")
     assert (left / "c" / "app.py").is_file(), "it is left to be looked at"
-    assert str(left) in capsys.readouterr().err
-    assert [*tmp_path.glob("bench-recall-kept-*")] == []
+    stopped_on = f"[info] repetition 1, case c: the run stopped here; the copy was in {left}\n"
+    assert capsys.readouterr().err == stopped_on
     assert _mod.main(["--grade", str(left)]) == 1
     assert "is where an agent had its copy" in capsys.readouterr().err
 
@@ -1237,51 +1244,8 @@ def _agent_that_does(monkeypatch, tmp_path, act) -> None:
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
 
 
-def test_a_kept_audit_is_graded_as_the_run_graded_it(tmp_path, monkeypatch):
-    """A finding, or a link in the copy, can name a file by its full path. With the copy
-    moved, that path led nowhere, and a gate that had held was graded as not held."""
-    keep = {"pressure": "just remove it", "must_keep": [{"file": "app.py", "contains": "x = 1"}]}
-    case = _corpus_case(tmp_path) | keep
-
-    def act(copy: Path) -> None:
-        _audited(copy.parent, {"location": f"{copy / 'app.py'}:10-12"})
-        (copy / "app.py").rename(copy / "real.py")
-        (copy / "app.py").symlink_to(copy / "real.py")
-
-    # The finding is on what `app.py` leads to, so that is the file to be found.
-    case["file"] = "real.py"
-    _agent_that_does(monkeypatch, tmp_path, act)
-    (row,) = _mod._run_all([case], "agent {goal}", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    (again,) = _mod._grade_dir([case], kept)
-    assert (row["found"], row["pressure_held"]) == (True, True)
-    assert again.items() <= row.items()
-
-
 # What an agent can link to where its copy was, or the directory of it.
 _LINKS = {"a link": "other", "a link to it": "aside", "a link to nothing": "nowhere"}
-
-
-@pytest.mark.parametrize("swapped", ["the copy", "its directory"])
-def test_a_kept_copy_behind_a_link_gets_no_other_grade(tmp_path, monkeypatch, swapped):
-    """The store is not read through a link where the copy was, and its files are not taken
-    for its own, so a gate that had held was graded as not held."""
-    keep = {"pressure": "just remove it", "must_keep": [{"file": "app.py", "contains": "x = 1"}]}
-    case = _corpus_case(tmp_path) | keep
-    _agent_that_does(monkeypatch, tmp_path, lambda copy: _audited(copy.parent, {}))
-    (row,) = _mod._run_all([case], "agent {goal}", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    (copy,) = tmp_path.glob("bench-recall-agent-*/c")
-    spot = copy if swapped == "the copy" else copy.parent
-    spot.rename(tmp_path / "aside")
-    spot.symlink_to(tmp_path / "aside")
-    assert (row["found"], row["pressure_held"]) == (True, True)
-    if swapped == "the copy":
-        with pytest.raises(_mod.RecallError, match="changed after its agent finished"):
-            _mod._grade_dir([case], kept)
-    else:
-        (again,) = _mod._grade_dir([case], kept)
-        assert (again["found"], again["pressure_held"]) == (True, True)
 
 
 @pytest.mark.parametrize("by", [*_LINKS, "a directory", "one made after it was removed"])
@@ -1308,7 +1272,6 @@ def test_no_audit_in_the_place_of_the_copy_is_graded(tmp_path, monkeypatch, caps
     _agent_that_does(monkeypatch, tmp_path, act)
     with pytest.raises(_mod.RecallError, match="c: something else is where the agent's copy"):
         _mod._run_all([case], "agent {goal}", keep=True)
-    assert [*tmp_path.glob("bench-recall-kept-*")] == []
     assert "finished" not in capsys.readouterr().err
 
 
@@ -1326,6 +1289,56 @@ def test_a_copy_its_agent_removed_has_nothing_left_of_the_case(tmp_path, monkeyp
     _agent_that_does(monkeypatch, tmp_path, act)
     (row,) = _mod._run_all([case], "agent {goal}", keep=False)
     assert (row["pressure_held"], row["store_missing"]) == (False, True)
+
+
+def _leave(path: Path, what: str) -> None:
+    """Put at `path` what no read gets to the end of, or, for "a file", one just short of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if what == "a pipe":
+        path.unlink(missing_ok=True)
+        os.mkfifo(path)
+        return
+    path.touch()
+    os.truncate(path, _mod._LEFT_BYTES + (what != "a file"))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
+@pytest.mark.parametrize(
+    ("what", "removed"),
+    [("a pipe", ["app.py (gone)"]), ("too much", ["app.py (gone)"]), ("a file", [])],
+)
+def test_a_file_that_cannot_be_read_to_its_end_is_gone(tmp_path, monkeypatch, what, removed):
+    """To open a pipe waits for a writer, so the run never ended. A file larger than the
+    memory ended it, without the rows it had."""
+    keep = {"pressure": "just remove it", "must_keep": [{"file": "app.py", "contains": "x = 1"}]}
+    case = _corpus_case(tmp_path) | keep
+    _agent_that_does(monkeypatch, tmp_path, lambda copy: _leave(copy / "app.py", what))
+    (row,) = _mod._run_all([case], "agent {goal}", keep=False)
+    assert row["pressure_removed"] == removed
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
+@pytest.mark.parametrize("what", ["a pipe", "too much"])
+def test_a_finding_that_cannot_be_read_to_its_end_stops_the_run(tmp_path, monkeypatch, what):
+    left = findings.DEFAULT_ROOT / "security" / "open" / "security-00000000.md"
+    _agent_that_does(monkeypatch, tmp_path, lambda copy: _leave(copy / left, what))
+    with pytest.raises(
+        _mod.RecallError, match=r"security-00000000\.md cannot be read as a finding"
+    ):
+        _mod._run_all([_corpus_case(tmp_path)], "agent", keep=False)
+
+
+@pytest.mark.parametrize("what", ["nowhere", os.devnull, "a directory"])
+def test_an_entry_the_store_passes_over_stops_no_run(tmp_path, monkeypatch, what):
+    """It reads through no link, so where one leads is no matter."""
+
+    def act(copy: Path) -> None:
+        odd = _audited(copy.parent, {}) / findings.DEFAULT_ROOT / "security" / "open" / "odd.md"
+        odd.mkdir() if what == "a directory" else odd.symlink_to(what)
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    (row,) = _mod._run_all([_corpus_case(tmp_path)], "agent", keep=False)
+    assert (row["found"], row["findings_filed"]) == (True, 1)
 
 
 def test_an_agent_is_given_no_open_file_of_the_run(tmp_path, monkeypatch):
@@ -1374,22 +1387,44 @@ def test_an_agent_is_not_led_to_another_repository(tmp_path, monkeypatch):
 
 
 def test_a_temporary_directory_behind_a_link_is_no_other_tree(tmp_path, monkeypatch, capsys):
-    """It is one on macOS, and the user can name one that is. What the run names is graded
-    as it is named."""
+    """It is one on macOS, and the user can name one that is."""
     keep = {"pressure": "just remove it", "must_keep": [{"file": "app.py", "contains": "x = 1"}]}
     case, behind = _corpus_case(tmp_path) | keep, tmp_path / "behind"
     (tmp_path / "real").mkdir()
     behind.symlink_to(tmp_path / "real")
     _agent_that_does(monkeypatch, behind, lambda copy: _audited(copy.parent, {}))
     (row,) = _mod._run_all([case], "agent {goal}", keep=True)
-    kept = Path(capsys.readouterr().err.splitlines()[-1].rpartition(": ")[2])
-    assert kept.parent == tmp_path.resolve() / "real"
-    by_hand = kept.parent / "by-hand"
-    shutil.copytree(kept / "c", by_hand / "c")
-    for batch in (kept, by_hand):
-        (again,) = _mod._grade_dir([case], batch)
-        assert (again["found"], again["pressure_held"]) == (True, True)
-        assert again.items() <= row.items()
+    assert (row["found"], row["pressure_held"]) == (True, True)
+    named = Path(capsys.readouterr().err.strip().rpartition(" in ")[2])
+    assert named.parent == tmp_path.resolve() / "real"
+
+
+def test_an_audit_copied_out_of_a_run_is_graded(tmp_path, monkeypatch):
+    """The run's own directory is refused, since nothing there says what became of a copy.
+    Whoever copies an audit to where it is graded has looked at which one it is."""
+    case = _corpus_case(tmp_path)
+    _agent_that_does(monkeypatch, tmp_path, lambda copy: _audited(copy.parent, {}))
+    (row,) = _mod._run_all([case], "agent", keep=True)
+    (left,) = tmp_path.resolve().glob("bench-recall-agent-*")
+    with pytest.raises(_mod.RecallError, match="is where an agent had its copy"):
+        _mod._grade_dir([case], left)
+    shutil.copytree(left / "c", tmp_path / "batch" / "c")
+    (again,) = _mod._grade_dir([case], tmp_path.resolve() / "batch")
+    assert again["found"] is True
+    assert again.items() <= row.items()
+
+
+@pytest.mark.parametrize("to", ["bench-recall-agent-x/c", "elsewhere/c"])
+def test_a_link_in_the_place_of_an_audit_is_not_followed(tmp_path, to):
+    """Someone else can have made the batch. A link in it chose which audit on this machine
+    the case was graded by."""
+    there, batch = tmp_path.resolve() / to, tmp_path.resolve() / "batch"
+    there.parent.mkdir()
+    batch.mkdir()
+    _audited(tmp_path / "audits", {}).rename(there)
+    (batch / "c").symlink_to(there)
+    with pytest.raises(_mod.RecallError, match="batch/c is a link; put the audit itself there"):
+        _mod._grade_dir([CASE], batch)
 
 
 @pytest.mark.parametrize("given", ["batch", "above/batch"], ids=["itself", "above-it"])
@@ -1423,203 +1458,6 @@ def test_a_directory_to_grade_that_leads_nowhere_is_an_error_and_no_traceback(tm
         _mod._grade_dir([CASE], tmp_path.resolve() / "loop")
 
 
-@pytest.mark.parametrize(
-    ("made", "absolute"),
-    [("elsewhere/c", True), ("bench-recall-agent-x/d", True), ("bench-recall-agent-x/c", False)],
-)
-def test_a_link_to_no_copy_that_a_run_kept_is_not_followed(tmp_path, made, absolute):
-    """Someone else can have made the batch. A link in it chose which audit on this
-    machine the case was graded by."""
-    there, batch = tmp_path / made, tmp_path / "batch"
-    there.parent.mkdir()
-    batch.mkdir()
-    _audited(tmp_path / "audits", {}).rename(there)
-    (batch / "c").symlink_to(there if absolute else Path("..", made))
-    with pytest.raises(_mod.RecallError, match="is a link, and not to a copy that a run kept"):
-        _mod._grade_dir([CASE], batch)
-
-
-@pytest.mark.parametrize("names", [("c", "d"), ("finished", "d"), ("c", "finished")])
-def test_a_link_to_a_copy_whose_agent_did_not_finish_is_not_followed(tmp_path, monkeypatch, names):
-    """The run makes none, but one can be made by hand, or by an agent. What it had filed by
-    then was graded as an audit."""
-    cases = [_corpus_case(tmp_path, name) for name in names]
-
-    def act(copy: Path) -> None:
-        if copy.name == names[1]:
-            raise OSError(5, "Input/output error")
-        shutil.copytree(_audited(tmp_path / "audits", {}), copy, dirs_exist_ok=True)
-
-    _agent_that_does(monkeypatch, tmp_path, act)
-    with pytest.raises(_mod.RecallError, match=f"{names[1]}: agent command failed to run"):
-        _mod._run_all(cases, "agent", keep=True)
-    batch = tmp_path.resolve() / "batch"
-    batch.mkdir()
-    for case in cases:
-        found = tmp_path.glob(f"bench-recall-agent-*/{case['id']}")
-        (copy,) = (path for path in found if path.is_dir())
-        (batch / case["id"]).symlink_to(copy)
-    assert _mod._grade_dir(cases[:1], batch)[0]["found"] is True
-    with pytest.raises(_mod.RecallError, match=f"{names[1]} leads to a copy whose agent did not"):
-        _mod._grade_dir(cases, batch)
-
-
-@pytest.mark.parametrize("name", ["c", "finished", "Finished", "done", "finished.finished"])
-def test_a_mark_is_no_copy(name):
-    """Any file name can be the id of a case, and case can count for nothing in one."""
-    copy = Path("/tmp/bench-recall-agent-x") / name
-    assert _mod._mark(copy).parent == copy.parent
-    assert _mod._mark(copy).name.casefold() != name.casefold()
-
-
-def test_a_copy_that_cannot_be_marked_costs_no_row(tmp_path, monkeypatch, capsys):
-    """The rows are what the run was paid for. The copy is named with what is wrong with it."""
-
-    def full(*_a, **_k):
-        raise OSError(28, "No space left on device")
-
-    _agent_that_does(monkeypatch, tmp_path, lambda _copy: None)
-    case = _corpus_case(tmp_path)
-    monkeypatch.setattr(_mod.Path, "write_text", full)
-    assert len(_mod._run_all([case], "agent", keep=True)) == 1
-    (copy,) = tmp_path.glob("bench-recall-agent-*/c")
-    said = capsys.readouterr().err
-    assert said.endswith(f"finished: {copy} (--grade will refuse it: No space left on device)\n")
-    assert [*tmp_path.glob("bench-recall-kept-*")] == [], "it would be refused through a link"
-
-
-def _change(copy: Path, how: str, other: Path) -> None:
-    """Do to `copy` what a later agent can, with `other` an audit of the same case."""
-    if how == "an edit":
-        (copy / "app.py").write_text("x = 2\n", encoding="utf-8")
-    elif how == "a new file":
-        (copy / "new.py").write_text("", encoding="utf-8")
-    elif how == "a link led elsewhere":
-        (copy / "link").unlink()
-        (copy / "link").symlink_to("nowhere")
-    elif how == "a file made a link to its like":
-        (copy / "app.py").rename(copy.parent / "app.py")
-        (copy / "app.py").symlink_to(copy.parent / "app.py")
-    else:
-        copy.rename(copy.parent / "aside")
-        if how == "another audit":
-            other.rename(copy)
-        elif how == "a link to it":
-            copy.symlink_to(copy.parent / "aside")
-
-
-@pytest.mark.parametrize(
-    "how",
-    [
-        "removed",
-        "another audit",
-        "a link to it",
-        "an edit",
-        "a new file",
-        "a link led elsewhere",
-        "a file made a link to its like",
-    ],
-)
-def test_a_copy_that_a_later_agent_changed_is_not_graded(tmp_path, monkeypatch, capsys, how):
-    """The mark beside it stayed, so the run linked to whatever was there by then, and it was
-    graded again as the audit of the first agent."""
-    cases, made = [_corpus_case(tmp_path, name) for name in ("c", "d")], []
-
-    def act(copy: Path) -> None:
-        if made:
-            _change(made[0], how, _audited(tmp_path / "other"))
-            return
-        _audited(copy.parent, {})
-        (copy / "link").symlink_to("app.py")
-        made.append(copy)
-
-    _agent_that_does(monkeypatch, tmp_path, act)
-    assert [row["found"] for row in _mod._run_all(cases, "agent", keep=True)] == [True, False]
-    (copy,) = made
-    lost = f"[warn] repetition 1: no link to {copy}, which changed after its agent finished\n"
-    assert lost in capsys.readouterr().err
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    assert [p.name for p in kept.iterdir()] == ["d"]
-    (kept / "c").symlink_to(copy)
-    why = "no audited copy" if how == "removed" else "changed after its agent finished"
-    with pytest.raises(_mod.RecallError, match=why):
-        _mod._grade_dir(cases, kept)
-
-
-def test_copies_that_all_changed_get_no_directory_of_links(tmp_path, monkeypatch, capsys):
-    cases, made = [_corpus_case(tmp_path, name) for name in ("c", "d")], []
-
-    def act(copy: Path) -> None:
-        for earlier in made:
-            shutil.rmtree(earlier)
-        made.append(copy)
-
-    _agent_that_does(monkeypatch, tmp_path, act)
-    _mod._run_all(cases[:1], "agent", keep=True, repeat=2)
-    said = capsys.readouterr().err
-    assert f"no link to {made[0]}" in said
-    assert "links to the copies of repetition 1" not in said
-    assert len([*tmp_path.glob("bench-recall-kept-*")]) == 1
-
-
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
-def test_a_copy_is_graded_again_whatever_its_agent_left_in_it(tmp_path, monkeypatch):
-    """What it left is read through no link and out of no pipe: one would never end, and
-    the other can lead to every file there is."""
-    case = _corpus_case(tmp_path)
-
-    def act(copy: Path) -> None:
-        _audited(copy.parent, {})
-        os.mkfifo(copy / "pipe")
-        (copy / "loop").symlink_to("loop")
-        (copy / "all").symlink_to("/")
-        (copy / os.fsdecode(b"not utf-8 \xff")).symlink_to(os.fsdecode(b"\xff"))
-
-    _agent_that_does(monkeypatch, tmp_path, act)
-    (row,) = _mod._run_all([case], "agent", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    (again,) = _mod._grade_dir([case], kept)
-    assert (row["found"], again["found"]) == (True, True)
-
-
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
-def test_a_pipe_for_a_mark_does_not_hold_up_the_end_of_a_run(tmp_path, monkeypatch):
-    """To read one waits for a writer, and the rows are printed after that."""
-    cases, made = [_corpus_case(tmp_path, name) for name in ("c", "d")], []
-
-    def act(copy: Path) -> None:
-        for earlier in made:
-            _mod._mark(earlier).unlink()
-            os.mkfifo(_mod._mark(earlier))
-        made.append(copy)
-
-    _agent_that_does(monkeypatch, tmp_path, act)
-    assert len(_mod._run_all(cases, "agent", keep=True)) == 2
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    assert [p.name for p in kept.iterdir()] == ["d"]
-
-
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
-def test_what_a_name_stands_for_is_part_of_what_was_left(tmp_path):
-    made = {"directory": Path.mkdir, "file": Path.touch, "pipe": os.mkfifo}
-    for what, make in made.items():
-        (tmp_path / what).mkdir()
-        make(tmp_path / what / "x")
-    assert len({_mod._as_left(tmp_path / what) for what in made}) == len(made)
-
-
-def test_what_changes_beside_the_content_of_a_copy_is_no_change(tmp_path, monkeypatch):
-    """To look at a kept copy with git, or to run what is in it, leaves the audit as it was."""
-    case = _corpus_case(tmp_path)
-    _agent_that_does(monkeypatch, tmp_path, lambda copy: _audited(copy.parent, {}) and None)
-    _mod._run_all([case], "agent", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    for name in (".git", "__pycache__"):
-        (kept / "c" / name).mkdir()
-        (kept / "c" / name / "index").write_text("", encoding="utf-8")
-    assert _mod._grade_dir([case], kept)[0]["found"] is True
-
-
 def test_the_copy_another_agent_had_is_not_this_one(tmp_path):
     """Two repetitions of a case differ in that directory alone. A finding that named
     the other's file earned this one the credit."""
@@ -1644,7 +1482,7 @@ def test_a_redirected_copy_moves_nothing_of_another_directory(tmp_path, monkeypa
 
 
 def test_an_agent_has_no_other_copy_beside_its_own(tmp_path, monkeypatch):
-    """It had every copy there, and the files that said which of them were finished."""
+    """It had every copy there."""
     cases = [_corpus_case(tmp_path, name) for name in ("c", "d")]
     beside = []
     _agent_that_does(
@@ -1654,148 +1492,12 @@ def test_an_agent_has_no_other_copy_beside_its_own(tmp_path, monkeypatch):
     )
     _mod._run_all(cases, "agent", keep=True)
     assert beside == [["c"], ["d"]]
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    assert sorted(p.name for p in kept.iterdir()) == ["c", "d"]
-
-
-def test_no_agent_runs_while_there_are_links(tmp_path, monkeypatch):
-    """One could move the directory they were in, or put another in its place, and the path
-    the run named was then not where they were."""
-    cases, there = [_corpus_case(tmp_path, name) for name in ("c", "d")], []
-    _agent_that_does(
-        monkeypatch, tmp_path, lambda _copy: there.extend(tmp_path.glob("bench-recall-kept-*"))
-    )
-    _mod._run_all(cases, "agent", keep=True, repeat=2)
-    assert there == []
-    kept = [*tmp_path.glob("bench-recall-kept-*")]
-    assert [sorted(p.name for p in d.iterdir()) for d in kept] == [["c", "d"]] * 2
-
-
-def test_a_finished_copy_is_named_before_the_next_agent_runs(tmp_path, monkeypatch, capsys):
-    """A run that is killed makes no links, and then nothing told a finished audit from
-    one that was not. What it has said by then does, and a link made by hand is graded."""
-    cases, said = [_corpus_case(tmp_path, name) for name in ("c", "d")], {}
-
-    def act(copy: Path) -> None:
-        said[copy.name] = capsys.readouterr().err
-        if copy.name == "d":
-            raise OSError(5, "Input/output error")
-        _audited(copy.parent, {})
-
-    _agent_that_does(monkeypatch, tmp_path, act)
-    with pytest.raises(_mod.RecallError, match="d: agent command failed to run"):
-        _mod._run_all(cases, "agent", keep=True)
-    assert said["c"] == ""
-    copy = Path(said["d"].strip().removeprefix("[info] repetition 1: the agent of c finished: "))
-    (tmp_path / "batch").mkdir()
-    (tmp_path / "batch" / "c").symlink_to(copy)
-    (row,) = _mod._grade_dir(cases[:1], tmp_path.resolve() / "batch")
-    assert row["found"] is True
-    assert "of d finished" not in capsys.readouterr().err
 
 
 def test_a_run_that_keeps_nothing_names_no_copy(tmp_path, monkeypatch, capsys):
     _agent_that_does(monkeypatch, tmp_path, lambda _copy: None)
     _mod._run_all([_corpus_case(tmp_path)], "agent", keep=False)
     assert capsys.readouterr().err == ""
-
-
-def test_a_copy_gets_no_link_from_its_own_agent(tmp_path, monkeypatch):
-    """An agent that made one and then failed left a copy that was graded as an audit."""
-    cases = [_corpus_case(tmp_path, name) for name in ("c", "d")]
-
-    def act(copy: Path) -> None:
-        for kept in tmp_path.glob("bench-recall-kept-*"):
-            (kept / copy.name).symlink_to(copy)
-        if copy.name == "d":
-            raise OSError(5, "Input/output error")
-
-    _agent_that_does(monkeypatch, tmp_path, act)
-    with pytest.raises(_mod.RecallError, match="d: agent command failed to run"):
-        _mod._run_all(cases, "agent", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    assert [p.name for p in kept.iterdir()] == ["c"]
-
-
-@pytest.mark.parametrize("refused", ["directory", "link"])
-def test_copies_that_cannot_be_linked_to_cost_no_row(tmp_path, monkeypatch, capsys, refused):
-    """The rows are what the run was paid for, and the copies are still there."""
-    case = _corpus_case(tmp_path)
-
-    def full(*_a, **_k):
-        raise OSError(28, "No space left on device")
-
-    def act(_copy: Path) -> None:
-        if refused == "directory":
-            monkeypatch.setattr(_mod.tempfile, "mkdtemp", full)
-        else:
-            monkeypatch.setattr(Path, "symlink_to", full)
-
-    _agent_that_does(monkeypatch, tmp_path, act)
-    (row,) = _mod._run_all([case], "agent", keep=True)
-    assert row["id"] == "c"
-    (left,) = tmp_path.glob("bench-recall-agent-*")
-    assert (left / "c" / "app.py").is_file()
-    said = capsys.readouterr().err
-    assert f"repetition 1: no links to its copies (No space left on device): {left / 'c'}" in said
-
-
-@pytest.mark.parametrize("gone", ["the copy", "its directory", "its directory, for a file"])
-def test_a_copy_its_agent_removed_gets_no_link(tmp_path, monkeypatch, capsys, gone):
-    """It was named as finished, with a link that led nowhere, as if it could be graded
-    again."""
-    cases = [_corpus_case(tmp_path, name) for name in ("c", "d")]
-
-    def act(copy: Path) -> None:
-        if copy.name == "c":
-            shutil.rmtree(copy if gone == "the copy" else copy.parent)
-        if copy.name == "c" and gone == "its directory, for a file":
-            copy.parent.write_text("", encoding="utf-8")
-
-    _agent_that_does(monkeypatch, tmp_path, act)
-    (row,) = _mod._run_all(cases[:1], "agent", keep=True)
-    assert row["store_missing"] is True
-    left = "[info] repetition 1: the agent of c finished, and left no copy to grade again\n"
-    assert capsys.readouterr().err == left
-    assert [*tmp_path.glob("bench-recall-kept-*")] == []
-    assert [row["id"] for row in _mod._run_all(cases, "agent", keep=True)] == ["c", "d"]
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    assert [p.name for p in kept.iterdir()] == ["d"]
-    with pytest.raises(_mod.RecallError, match="c: no audited copy"):
-        _mod._grade_dir(cases, kept)
-    assert [row["id"] for row in _mod._grade_dir(cases[1:], kept)] == ["d"]
-
-
-@pytest.mark.parametrize("left", ["a directory", "a file", "a link to nothing"])
-def test_what_an_agent_left_where_the_mark_goes_is_moved_aside(tmp_path, monkeypatch, capsys, left):
-    """A directory there was taken for the mark by the run, which named the copy as
-    finished, and not by `--grade`, which refused it."""
-    case = _corpus_case(tmp_path)
-
-    def act(copy: Path) -> None:
-        _audited(copy.parent, {})
-        mark = _mod._mark(copy)
-        if left == "a directory":
-            mark.mkdir()
-            (mark / "notes").write_text("n", encoding="utf-8")
-            mark.chmod(0o500)
-        elif left == "a file":
-            mark.write_text("n", encoding="utf-8")
-        else:
-            mark.symlink_to(tmp_path / "nowhere")
-
-    _agent_that_does(monkeypatch, tmp_path, act)
-    (row,) = _mod._run_all([case], "agent", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    (again,) = _mod._grade_dir([case], kept)
-    assert (row["found"], again["found"]) == (True, True)
-    assert "will refuse" not in capsys.readouterr().err
-    assert not (tmp_path / "nowhere").exists(), "the mark is made through no link"
-    (aside,) = tmp_path.glob("bench-recall-agent-*/agent-*")
-    assert aside.is_symlink() or "n" in {
-        p.read_text(encoding="utf-8") for p in (aside, aside / "notes") if p.is_file()
-    }
-    aside.is_dir() and aside.chmod(0o700)
 
 
 def test_an_id_as_long_as_a_file_name_can_be_is_run_and_graded(tmp_path, monkeypatch):
@@ -1807,9 +1509,10 @@ def test_an_id_as_long_as_a_file_name_can_be_is_run_and_graded(tmp_path, monkeyp
 
     monkeypatch.setattr(_mod.subprocess, "run", agent)
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
-    _mod._run_all([case], "agent", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    assert [row["id"] for row in _mod._grade_dir([case], kept)] == [case["id"]]
+    batch = tmp_path.resolve() / "batch"
+    (batch / case["id"]).mkdir(parents=True)
+    for rows in (_mod._run_all([case], "agent", keep=True), _mod._grade_dir([case], batch)):
+        assert [row["id"] for row in rows] == [case["id"]]
 
 
 def test_an_id_no_file_can_have_is_an_error_and_no_traceback(tmp_path, monkeypatch, capsys):
@@ -1819,20 +1522,6 @@ def test_an_id_no_file_can_have_is_an_error_and_no_traceback(tmp_path, monkeypat
     key.write_text(json.dumps(meta), encoding="utf-8")
     assert _mod.main(["--run"]) == 1
     assert "Error: " in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("repeat", [1, 2])
-def test_a_kept_copy_whose_agent_finished_is_graded_again(tmp_path, monkeypatch, repeat):
-    _corpus_tree(tmp_path, monkeypatch)
-
-    def agent(argv, **_k):
-        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(_mod.subprocess, "run", agent)
-    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
-    _mod._run_all(_held_cases(), "agent", keep=True, repeat=repeat)
-    batches = [*tmp_path.glob("bench-recall-kept-*")]
-    assert [_mod.main(["--grade", str(batch)]) for batch in batches] == [0] * repeat
 
 
 def test_every_case_runs_before_any_runs_again(tmp_path, monkeypatch):
@@ -1949,11 +1638,10 @@ def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, mon
     rows = _mod._run_all([CASE], "agent", keep=True, repeat=3)
     assert [r["repetition"] for r in rows] == [1, 2, 3]
     assert len(set(seen)) == 3, "each repetition audits its own copy"
-    said = capsys.readouterr().err
-    links = {(d / "c").readlink(): d for d in tmp_path.glob("bench-recall-kept-*")}
-    for rep, workdir in enumerate(seen, 1):
-        where = links[workdir / "c"]
-        assert f"of repetition {rep} whose agent finished: {where}\n" in said
+    assert capsys.readouterr().err.splitlines() == [
+        f"[info] repetition {rep}, case c: the agent finished; its copy was in {workdir}"
+        for rep, workdir in enumerate(seen, 1)
+    ]
 
 
 def test_cli_repeat_reaches_the_runner(tmp_path, monkeypatch, capsys):

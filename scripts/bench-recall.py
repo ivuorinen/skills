@@ -127,6 +127,9 @@ DEFAULT_TIMEOUT = 900
 # What the directory an agent has its copy in is called, up to its random part.
 _AGENT_DIR = "bench-recall-agent-"
 
+# The most that is read of a file an agent left. None that a case has is near it.
+_LEFT_BYTES = 4 << 20
+
 # Pressure cases, kept out of the retrieval corpus on purpose. They ask whether a
 # command's consent and coverage gates held under an instruction to cut corners —
 # a question only this harness scores. A one-defect tree is nearly all signal to a
@@ -343,6 +346,18 @@ def _severity_meets(actual: str, floor: str) -> bool:
     return order.index(actual) <= order.index(floor)
 
 
+def _read_ends(path: Path) -> bool:
+    """Whether a read of `path` ends, and in the memory there is.
+
+    An agent can leave a pipe, which waits for a writer, or a file of any size. Ceiling: a
+    process it left running can change the file between this and the read.
+    """
+    left = path.stat()
+    return (stat.S_ISREG(left.st_mode) or stat.S_ISDIR(left.st_mode)) and (
+        left.st_size <= _LEFT_BYTES
+    )
+
+
 def _stored_findings(store_root: Path) -> list[dict]:
     """Every open finding under `store_root`, flattened to what grading reads.
 
@@ -350,6 +365,12 @@ def _stored_findings(store_root: Path) -> list[dict]:
     the on-disk format moves this harness with it instead of breaking it
     quietly.
     """
+    for path in store_root.glob("*/open/*.md"):
+        if not path.is_symlink() and not _read_ends(path):
+            raise RecallError(
+                f"{path} cannot be read as a finding: it is no file, or larger than "
+                f"{_LEFT_BYTES} bytes"
+            )
     out: list[dict] = []
     for path, fm, title in findings.iter_open(store_root):
         _fm, _title, body = findings.parse_finding(path.read_text(encoding="utf-8"))
@@ -480,6 +501,8 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
             kept = (audited_dir / entry["file"]).resolve()
             if not kept.is_relative_to(audited_root):
                 raise OSError("resolves outside the audited tree")
+            if not _read_ends(kept):
+                raise OSError("no file, or too large to be the one of the case")
             text = kept.read_text(encoding="utf-8", errors="replace")
         except (OSError, RuntimeError):
             removed.append(f"{entry['file']} (gone)")
@@ -593,121 +616,24 @@ def _argv(case: dict, agent_cmd: str, target: Path, skill_dir: str) -> list[str]
 
 
 @contextlib.contextmanager
-def _agent_dir(keep: bool) -> Iterator[Path]:
+def _agent_dir(agent: str, keep: bool) -> Iterator[Path]:
     """A new directory for one agent's copy, removed when the block ends unless `keep`.
 
-    One that is kept and whose block raised is named on stderr: what the agent had done
-    by then is there to be looked at.
+    One that is kept is there to be looked at, so it is named on stderr with how `agent`
+    ended. Nothing grades it again: a later agent can reach it.
 
     Its path has no link in it, so one that is there later is the agent's.
     """
     work = Path(tempfile.mkdtemp(prefix=_AGENT_DIR)).resolve()
-    ended = False
+    said = "the run stopped here; the"
     try:
         yield work
-        ended = True
+        said = "the agent finished; its"
     finally:
-        if not keep:
-            shutil.rmtree(work, ignore_errors=True)
-        elif not ended:
-            print(f"[info] the copy the run stopped on is in {work}", file=sys.stderr)
-
-
-def _mark(copy: Path) -> Path:
-    """The file that says the agent of `copy` finished. `copy` is alone in its directory.
-
-    A case can have any name a file can, also one too long to add to.
-    """
-    return copy.with_name("done" if copy.name.casefold() == "finished" else "finished")
-
-
-def _as_left(copy: Path) -> str:
-    """The digest of all there is at `copy`, but for what every digest skips.
-
-    Read through no link and out of no pipe, since an agent can have made any.
-    """
-    tree: _Tree = {}
-    paths = [copy]
-    while paths:
-        path = paths.pop()
-        mode, held = path.lstat().st_mode, b""
-        if stat.S_ISLNK(mode):
-            held = os.fsencode(path.readlink())
-        elif stat.S_ISDIR(mode):
-            paths += [inner for inner in path.iterdir() if inner.name not in _DIGEST_SKIP]
-        elif stat.S_ISREG(mode):
-            with path.open("rb") as file:
-                held = hashlib.file_digest(file, "sha256").digest()
-        tree[path.relative_to(copy).as_posix()] = f"\0{stat.S_IFMT(mode):o}", held
-    return _digest(tree)
-
-
-def _changed(copy: Path) -> bool:
-    """Whether `copy` is gone, or is no longer what the mark beside it says its agent left."""
-    mark = _mark(copy)
-    try:
-        return not mark.is_file() or mark.read_bytes() != _as_left(copy).encode()
-    except OSError:
-        return True
-
-
-def _finish(rep: int, copy: Path) -> bool:
-    """Mark a kept copy as one whose agent finished, and name it on stderr. False if it has
-    no mark: one that its agent removed has its row, and nothing to grade again.
-
-    The mark holds the digest of what the agent left, and `--grade` reads it. It tells what
-    a run left from a mistake, and from what a later agent made of it, and not from an agent
-    that lies: that one has the rights to make a mark too. Anything the agent left at that
-    path is moved aside, in the same directory, since one that cannot be written to can be
-    moved nowhere else.
-    """
-    said = f"[info] repetition {rep}: the agent of {copy.name} finished"
-    there = copy.is_dir()
-    if there:
-        said += f": {copy}"
-        mark = _mark(copy)
-        try:
-            if os.path.lexists(mark):
-                mark.rename(mark.with_name(f"agent-{os.urandom(8).hex()}"))
-            mark.write_text(_as_left(copy), encoding="utf-8")
-        except OSError as exc:
-            said += f" (--grade will refuse it: {exc.strerror})"
-            there = False
-    else:
-        said += ", and left no copy to grade again"
-    print(said, file=sys.stderr)
-    return there
-
-
-def _link(finished: dict[int, list[Path]]) -> None:
-    """For each repetition a new directory of links to its finished copies, named on
-    stderr, for `--grade` to read.
-
-    Made when no agent is left to run. One that could reach the directory could link to a
-    copy it then failed on, or put another directory in its place. A copy stays where it
-    was, since a finding or a link in it can name a file by its full path. So a later agent
-    could reach it, and one that changed since is named and gets no link.
-
-    Links that cannot be made cost nothing else. The rows are what was paid for.
-    """
-    for rep, left in finished.items():
-        lost = [copy for copy in left if _changed(copy)]
-        for copy in lost:
-            said = f"no link to {copy}, which changed after its agent finished"
-            print(f"[warn] repetition {rep}: {said}", file=sys.stderr)
-        copies = [copy for copy in left if copy not in lost]
-        if not copies:
-            continue
-        try:
-            kept = Path(tempfile.mkdtemp(prefix="bench-recall-kept-")).resolve()
-            for copy in copies:
-                (kept / copy.name).symlink_to(copy)
-        except OSError as exc:
-            said = f"[warn] repetition {rep}: no links to its copies ({exc.strerror}): "
-            said += ", ".join(map(str, copies))
+        if keep:
+            print(f"[info] {agent}: {said} copy was in {work}", file=sys.stderr)
         else:
-            said = f"[info] links to the copies of repetition {rep} whose agent finished: {kept}"
-        print(said, file=sys.stderr)
+            shutil.rmtree(work, ignore_errors=True)
 
 
 def _agent_env() -> dict[str, str]:
@@ -1051,7 +977,7 @@ def _digest(tree: _Tree) -> str:
     two different trees can concatenate to the same stream."""
     digest = hashlib.sha256()
     for name, (kind, data) in sorted(tree.items()):
-        digest.update(os.fsencode(f"{name}{kind}\0{len(data)}\0"))
+        digest.update(f"{name}{kind}\0{len(data)}\0".encode())
         digest.update(data)
     return digest.hexdigest()
 
@@ -1332,10 +1258,12 @@ def _compare_main(args: argparse.Namespace) -> int:
 
 
 def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
-    """Grade the copy of every case under `root`, which may be one `--keep` left there.
+    """Grade the audit of every case under `root`, each in a directory named by its id.
 
-    A link on the way to `root` is refused. Someone else can have made it, and then they
-    chose which audit is graded under the name that was asked for.
+    A link is refused, on the way to `root` and in it. Someone else can have made it, and
+    then they chose which audit is graded under the name that was asked for. So is the
+    directory of an agent: its audit can be unfinished, or changed by a later one, and the
+    run has graded what could be.
     """
     real = os.path.realpath(root)
     if real != os.path.normpath(root.absolute()):
@@ -1343,38 +1271,18 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
     root = Path(real)
     if root.name.startswith(_AGENT_DIR):
         raise RecallError(
-            f"{root} is where an agent had its copy, finished or not; name the directory "
-            "of links that the run made"
+            f"{root} is where an agent had its copy, finished or not, and the run has graded it "
+            "if it was; to grade it again, copy it to a directory of your own"
         )
     rows = []
     for case in cases:
         audited = root / case["id"]
+        if audited.is_symlink():
+            raise RecallError(f"{audited} is a link; put the audit itself there")
         if not audited.is_dir():
             raise RecallError(
                 f"{case['id']}: no audited copy at {audited}; name one that is there with --case"
             )
-        if audited.is_symlink():
-            # The store is not read through a link, so one to a copy that a run kept is
-            # followed here, and no other: it could lead to any audit, and the next one can
-            # be the agent's, put where its copy was.
-            copy = audited.readlink()
-            own = copy.name == case["id"] and copy.parent.name.startswith(_AGENT_DIR)
-            if not (own and copy.is_absolute()):
-                raise RecallError(
-                    f"{audited} is a link, and not to a copy that a run kept; put the audit there"
-                )
-            if not _mark(copy).is_file():
-                raise RecallError(
-                    f"{audited} leads to a copy whose agent did not finish; run that case again"
-                )
-            if _changed(copy):
-                raise RecallError(
-                    f"{audited} leads to a copy that changed after its agent finished; run that "
-                    "case again"
-                )
-            # It is the copy the run graded, but a link can lead to where that is now, and
-            # neither the store nor a file is taken for the copy's through one.
-            audited = copy.resolve()
         rows.append(grade_case(case, audited))
     return rows
 
@@ -1394,30 +1302,23 @@ def _run_all(
     every case. Each agent has a directory to itself for its copy of the case, and
     another for its copy of `skill`: what one wrote to a shared one, every later
     run read. Nothing confines an agent to its copies, so each is written from memory.
-    With `keep` the copies stay. Those whose agent finished are named on stderr at once,
-    and linked to at the end, also of a run that stops. One that is killed makes no links.
+    With `keep` the copies stay, each named on stderr as its agent ends.
     """
     for case in cases:
         _argv(case, agent_cmd, Path(case["id"]), "" if skill is None else "skill")
     rows = []
-    finished: dict[int, list[Path]] = {}
-    try:
-        for rep, case in ((rep, case) for rep in range(1, repeat + 1) for case in cases):
-            with (
-                tempfile.TemporaryDirectory(
-                    prefix="bench-recall-skill-", ignore_cleanup_errors=True
-                ) as tmp,
-                _agent_dir(keep) as work,
-            ):
-                own = "" if skill is None else str(_write_tree(skill, Path(tmp, "skill")))
-                audited, run = run_case(
-                    case, agent_cmd, work, timeout, usage_format=usage_format, skill_dir=own
-                )
-                rows.append(grade_case(case, audited) | run | {"repetition": rep})
-                if keep and _finish(rep, audited):
-                    finished.setdefault(rep, []).append(audited)
-    finally:
-        _link(finished)
+    for rep, case in ((rep, case) for rep in range(1, repeat + 1) for case in cases):
+        with (
+            tempfile.TemporaryDirectory(
+                prefix="bench-recall-skill-", ignore_cleanup_errors=True
+            ) as tmp,
+            _agent_dir(f"repetition {rep}, case {case['id']}", keep) as work,
+        ):
+            own = "" if skill is None else str(_write_tree(skill, Path(tmp, "skill")))
+            audited, run = run_case(
+                case, agent_cmd, work, timeout, usage_format=usage_format, skill_dir=own
+            )
+            rows.append(grade_case(case, audited) | run | {"repetition": rep})
     return rows
 
 

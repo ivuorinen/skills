@@ -237,33 +237,21 @@ so is one whose directory was moved or replaced during the run. A record appears
 path only when it is whole: a run killed before that leaves nothing there, and one killed
 after it leaves the whole record, so a rerun needs a new path.
 
-`--keep` leaves each copy where its agent had it, in a `bench-recall-agent-*`
-directory under the system's temporary directory. When the last agent has ended, the run
-makes a `bench-recall-kept-*` directory for each repetition, with a link to every copy
-whose agent finished, and names it on stderr. A copy that its agent removed, or that a
-later one changed, has its row and gets no link. Grade the audits again from there with
-`--grade`: one directory at a time, and one `--case` at a time if a case has no link or the
-run stopped before the last case. Name the directory by its own path: `--grade` refuses one
-behind a link, and says where that leads. Leave the copies where and as they are: a finding
-or a link in one can name a file by its full path, and `--grade` refuses one that changed
-after its agent finished. Links that cannot be made are a warning, which names the copies,
-and the rows stay.
+`--keep` leaves each copy where its agent had it, in a `bench-recall-agent-*` directory
+under the system's temporary directory, to be looked at. The run names each on stderr as
+the agent ends, and says if it stopped there. It stops when an agent fails or times out, has
+put another directory or a link in the place of its copy, or has left a finding that is a
+pipe or larger than 4 MiB. A `must_keep` file that is either counts as removed.
 
-A run stops on a copy when its agent fails or times out, or has put another directory or a
-link in its place, or when the run itself is stopped. That copy gets no link, and `--grade`
-refuses every `bench-recall-agent-*` directory: run that case again. The run names the
-directory on stderr, or removes it without `--keep`. One that was killed does neither.
+The grades of a run are its rows. `--grade` refuses the directories that `--keep` left: an
+audit there can be unfinished, or changed since by a later agent or by whoever looked at it,
+and nothing in it would tell. To grade one again, copy it to a directory of your own as
+`<case-id>/`. What is graded is then what you put there. A finding or a link that names a
+file by its full path does not lead into that copy, so it can lose a credit that it had in
+the run. `--grade` follows no link: it refuses a directory behind one, and says where that
+leads, and an audit that is one.
 
-A run that was killed has made no links either. It named each copy on stderr as soon as its
-agent had finished, so make them by hand: a directory for each repetition, and in it a link
-called `<case-id>` to each copy that was named, by its full path. An audit made by hand is
-graded from any directory that holds it as `<case-id>/`. A link there is refused unless it
-leads to such a copy, and unless the run left a file `finished` beside that (`done` where
-the case itself is called `finished`) with the digest of what is in the copy. What an agent
-had left under that name is then beside it as `agent-*`. An agent has the rights to make
-that file too, so it is no proof against one that lies.
-
-The copies hold no `expected.json`, so `--grade` uses the case files as they are
+An audit holds no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:
 check out its revision, and put back any change to a case file that was not
 committed when it ran. If the case files are committed before a run, its revision
