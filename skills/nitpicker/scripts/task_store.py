@@ -152,6 +152,7 @@ def _taken(path: Path) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return path.parent.is_symlink()
     except OSError:
+        # Not known to be absent, so it counts as there.
         pass
     return True
 
