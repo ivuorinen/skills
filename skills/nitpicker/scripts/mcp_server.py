@@ -72,7 +72,7 @@ import re
 import secrets
 import sys
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -1518,8 +1518,10 @@ def _rows(store: task_store.Store, state: task_store.State, root: Path | None) -
     "task is in progress ('Applying the security lens'). `anchors` names the files the "
     "step works on, as `path` or `path:START-END` relative to the project root, without "
     "`..`; each is fingerprinted, so a later read can say whether the tree moved under the "
-    "task. `metadata` is any object; the commands record there how a task closed "
-    "(`closed`), what a resumed run found (`resumed`) and the plan it is from (`plan`).",
+    "task. Send all of them, or none where the step has more than `anchors` takes. "
+    "`metadata` is any object; the commands record there how a task closed "
+    "(`closed`), what a resumed run found (`resumed`), the plan it is from (`plan`) and "
+    "the command and target it is a step of (`run`).",
     {
         "type": "object",
         "properties": {
@@ -1615,6 +1617,16 @@ def _task_list(args: dict) -> dict:
     return _rows(store, store.read(), root)
 
 
+def _require_seen(store: task_store.Store, rows: Iterable[dict]) -> None:
+    """A ValueError for the first of `rows` this session has not read as it now is."""
+    for row in rows:
+        if not store.seen(row):
+            raise ValueError(
+                f"task {row['id']!r} holds a change by another session that this one "
+                "has not read; read it with np_task_get, then send this call again"
+            )
+
+
 @tool(
     "np_task_update",
     "Update a task: set `status` (pending, in_progress, completed, or deleted — which "
@@ -1667,9 +1679,9 @@ def _task_update(args: dict) -> dict:
     it by, which reopened audit-3db25f1e through update (audit-c82b6ccf).
 
     A task another session made or changed is refused until np_task_get has
-    returned it as it now is; `Store.seen` says why. So is one only linked to: the
-    link is written to its row too. The listing does not count: it leaves the
-    description and the anchors out.
+    returned it as it now is; `Store.seen` says why. So is one only linked to, or
+    linked to a task that is deleted: its row gains or loses the link. The listing
+    does not count: it leaves the description and the anchors out.
     """
     tid = args["task_id"]
     store, root = _tasks()
@@ -1682,12 +1694,7 @@ def _task_update(args: dict) -> dict:
         # refuses the whole call.
         blocks = [task_store.find(state, i) for i in args.get("add_blocks", [])]
         blocked_by = [task_store.find(state, i) for i in args.get("add_blocked_by", [])]
-        for row in (task, *blocks, *blocked_by):
-            if not store.seen(row):
-                raise ValueError(
-                    f"task {row['id']!r} holds a change by another session that this one "
-                    "has not read; read it with np_task_get, then update it"
-                )
+        _require_seen(store, (task, *blocks, *blocked_by))
         if tid in args.get("add_blocks", []) or tid in args.get("add_blocked_by", []):
             raise ValueError(f"task {tid!r} cannot block itself")
         if "subject" in args and not args["subject"].strip():
@@ -1696,6 +1703,7 @@ def _task_update(args: dict) -> dict:
         if args.get("status") == "deleted" and extra:
             raise ValueError(f"status 'deleted' cannot be sent with: {', '.join(extra)}")
         if args.get("status") == "deleted":
+            _require_seen(store, task_store.linked(state, task))
             task_store.delete(state, task)
             gone = {**_shown(task, root, ("id", "subject")), "status": "deleted"}
             return {"task": gone, "list_id": state["list_id"]}
@@ -1714,8 +1722,10 @@ def _task_update(args: dict) -> dict:
     "Replace the entries this session made with np_todo_write by `todos` — each with "
     "`content`, `status` (pending, in_progress, completed) and `active_form` — the way "
     "Claude Code's TodoWrite replaces its list. Every other task is kept: one made with "
-    "np_task_create, and an entry another session made or changed, unless np_task_get has "
-    "returned it here since. Returns the whole list, as np_task_list does; to change one "
+    "np_task_create, and an entry another session made or changed, which only "
+    "np_task_update removes. While an entry to replace is linked to a task that another "
+    "session made or changed since np_task_get last returned it here, the call is an error "
+    "and nothing is replaced. Returns the whole list, as np_task_list does; to change one "
     "item, use np_task_create and np_task_update.",
     {
         "type": "object",
@@ -1739,11 +1749,12 @@ def _todo_write(args: dict) -> dict:
     (audit-3db25f1e), and the check runs first so a rejected call leaves the
     existing list intact rather than half-replaced.
 
-    Only entries with `origin: "todo"` that this session has `seen` are replaced.
-    The list now outlives the session and both servers share it, so clearing
+    Only entries with `origin: "todo"` that no other session has written to are
+    replaced. The list now outlives the session and both servers share it, so clearing
     everything erased the steps a run tracked with np_task_create — including the
     open tasks of an earlier session that the resume protocol exists to pick up —
-    and clearing every todo entry erased another session's. Ceiling: one server
+    and clearing every todo entry erased another session's. That this session has
+    `seen` one is not enough: a run reads an entry to learn whose it is. Ceiling: one server
     process has one todo list, as TodoWrite has one per session, so a second run in
     this session replaces the first run's entries.
     """
@@ -1752,9 +1763,10 @@ def _todo_write(args: dict) -> dict:
             raise ValueError(f"todos[{i}]: content must not be blank")
     store, root = _tasks()
     with store.transaction() as state:
-        # Chosen before any is deleted: that drops links from the rows left, and a
-        # row it changed would no longer be one this session has seen.
-        todos = [t for t in state["tasks"].values() if t["origin"] == "todo" and store.seen(t)]
+        rows = state["tasks"].values()
+        todos = [t for t in rows if t["origin"] == "todo" and t["session"] == _SESSION]
+        # Before any is deleted: a row that lost a link here no longer reads as seen.
+        _require_seen(store, [row for t in todos for row in task_store.linked(state, t)])
         for task in todos:
             task_store.delete(state, task)
         for todo in args["todos"]:

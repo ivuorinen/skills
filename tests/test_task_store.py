@@ -133,6 +133,52 @@ def test_without_git_there_is_no_file(tmp_path, monkeypatch):
     assert task_store.locate(repo) is None
 
 
+needs_permissions = pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root opens a file of any mode"
+)
+
+
+@needs_permissions
+def test_where_no_list_can_be_started_there_is_no_file(tmp_path):
+    """A sandbox can leave the git dir readable only. The listing then said the list was
+    kept, and the first task to be stored was an error."""
+    git_dir = _repo(tmp_path / "repo") / ".git"
+    folder = git_dir / "nitpicker"
+    git_dir.chmod(0o555)
+    try:
+        assert task_store.locate(git_dir.parent) is None
+        git_dir.chmod(0o755)
+        folder.mkdir()
+        folder.chmod(0o555)
+        assert task_store.locate(git_dir.parent) is None
+        # One that cannot be searched may hold a list, and only an error says so.
+        folder.chmod(0o400)
+        assert task_store.locate(git_dir.parent) is not None
+    finally:
+        git_dir.chmod(0o755)
+        if folder.exists():
+            folder.chmod(0o755)
+    assert task_store.locate(git_dir.parent) is not None
+
+
+@needs_permissions
+def test_a_list_that_cannot_be_written_is_still_the_list(tmp_path):
+    """Its tasks can be read. One in memory in its place would hide them."""
+    repo = _repo(tmp_path / "repo")
+    path = task_store.locate(repo)
+    assert path is not None
+    _write(path, [_record()])
+    path.parent.chmod(0o555)
+    try:
+        assert task_store.locate(repo) == path
+        store = task_store.Store(path, "s")
+        assert [*store.read()["tasks"]] == ["1"]
+        with pytest.raises((OSError, task_store.findings.FindingError)), store.transaction():
+            pass
+    finally:
+        path.parent.chmod(0o755)
+
+
 def test_without_a_file_lock_there_is_no_file(tmp_path, monkeypatch):
     """Windows has no `fcntl`: `store_lock` locks nothing there, so two servers
     sharing one file would lose each other's tasks."""
@@ -514,11 +560,6 @@ def test_text_is_redacted_before_it_is_stored(tmp_path):
 
 
 # ── anchors ───────────────────────────────────────────────────────────────────
-
-
-needs_permissions = pytest.mark.skipif(
-    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root opens a file of any mode"
-)
 
 
 def test_a_file_swapped_for_a_link_out_of_the_project_reads_as_changed(tmp_path):

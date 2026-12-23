@@ -139,6 +139,21 @@ def _rev_parse(root: Path, question: str) -> bytes | None:
     return proc.stdout.removesuffix(b"\n") if proc.returncode == 0 else None
 
 
+def _cannot_start(path: Path) -> bool:
+    """Whether there is no list at `path` and none can be made.
+
+    Told apart from a list that is there and cannot be written: its tasks can still be
+    read, and a change to one is an error, where a list in memory would hide them. A
+    folder that cannot be searched may hold one, so that is left to be an error too.
+    Ceiling: `os.access` reads modes and mounts. A sandbox that refuses the write by
+    other means is found by the first one.
+    """
+    folder = path.parent if path.parent.is_dir() else path.parent.parent
+    if os.access(folder, os.W_OK) or not os.access(folder, os.X_OK):
+        return False
+    return not os.path.lexists(path)
+
+
 def locate(root: Path) -> Path | None:
     """`<git dir>/nitpicker/tasks.json` for `root`, or None outside git.
 
@@ -146,10 +161,10 @@ def locate(root: Path) -> Path | None:
     path there. Sharing one let a server confined to a nested project change the
     wider project's tasks, and check their anchors against the wrong files.
 
-    None also when git is missing or does not answer in `GIT_TIMEOUT`, and on a
-    platform without `fcntl` (Windows), where nothing would lock the shared file:
-    the caller then keeps the list in memory and reports `persistent: false`,
-    which is the honest answer either way.
+    None also when git is missing or does not answer in `GIT_TIMEOUT`, on a
+    platform without `fcntl` (Windows), where nothing would lock the shared file, and
+    where a list `_cannot_start`: the caller then keeps the list in memory and reports
+    `persistent: false`, which is the honest answer each time.
     """
     if findings.fcntl is None:
         return None
@@ -158,7 +173,8 @@ def locate(root: Path) -> Path | None:
         return None
     # Empty at the top of the worktree.
     name = f"tasks-{hashlib.sha256(prefix).hexdigest()[:16]}.json" if prefix else FILE_NAME
-    return Path(os.fsdecode(git_dir)) / "nitpicker" / name
+    path = Path(os.fsdecode(git_dir)) / "nitpicker" / name
+    return None if _cannot_start(path) else path
 
 
 def now() -> str:
@@ -614,10 +630,16 @@ def link(blocker: dict, blocked: dict) -> None:
         blocked["blocked_by"].append(blocker["id"])
 
 
+def linked(state: State, task: dict) -> list[dict]:
+    """The tasks with a link to `task`, whose rows `delete` changes too."""
+    tid = task["id"]
+    return [t for t in state["tasks"].values() if tid in t["blocks"] or tid in t["blocked_by"]]
+
+
 def delete(state: State, task: dict) -> None:
     """Remove a task and every link to it, so no task stays blocked by a ghost."""
     del state["tasks"][task["id"]]
-    for other in state["tasks"].values():
+    for other in linked(state, task):
         for key in ("blocks", "blocked_by"):
             if task["id"] in other[key]:
                 other[key].remove(task["id"])

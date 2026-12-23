@@ -2221,17 +2221,12 @@ def test_a_link_another_server_adds_ends_current(tmp_path):
     assert _validation(mine, step) == "unverified"
 
 
-@pytest.mark.parametrize("removed", ["deleted", "todo-replaced", "expired"])
+@pytest.mark.parametrize("removed", ["deleted", "expired"])
 def test_a_link_another_server_removes_ends_current(tmp_path, removed):
     """Removing a task changes each row linked to it, which no update names."""
     tasks_file = _git_repo(tmp_path)
     mine, other = _load(), _load()
-    if removed == "todo-replaced":
-        blocker = _structured(_call(other, "np_todo_write", _todos("theirs")))["tasks"][0]["id"]
-        _structured(_call(mine, "np_task_get", {"task_id": blocker}))
-    else:
-        blocker = _create(mine, "first")
-    step = _create(mine, "second")
+    blocker, step = _create(mine, "first"), _create(mine, "second")
     link = {"task_id": blocker, "add_blocks": [step], "status": "completed"}
     _structured(_call(mine, "np_task_update", link))
     assert _validation(mine, step) == "current"
@@ -2241,11 +2236,9 @@ def test_a_link_another_server_removes_ends_current(tmp_path, removed):
         tasks_file.write_text(json.dumps(stored), encoding="utf-8")
         _create(other, "unrelated")
     else:
-        _structured(_call(other, "np_task_get", {"task_id": blocker}))
-        delete = ("np_task_update", {"task_id": blocker, "status": "deleted"})
-        _structured(
-            _call(other, *(delete if removed == "deleted" else ("np_todo_write", _todos("again"))))
-        )
+        for tid in (blocker, step):
+            _structured(_call(other, "np_task_get", {"task_id": tid}))
+        _structured(_call(other, "np_task_update", {"task_id": blocker, "status": "deleted"}))
     task = _structured(_call(mine, "np_task_get", {"task_id": step}))["task"]
     assert (task["blocked_by"], task["validation"]) == ([], "unverified")
 
@@ -2273,6 +2266,32 @@ def test_a_task_another_session_changed_is_read_before_it_is_updated(tmp_path):
     _structured(_call(mine, "np_task_get", {"task_id": tid}))
     done = _structured(_call(mine, "np_task_update", {"task_id": tid, "status": "completed"}))
     assert done["task"]["status"] == "completed"
+
+
+@pytest.mark.parametrize("tool", ["np_task_update", "np_todo_write"])
+def test_a_task_linked_to_a_removed_one_is_read_first(tmp_path, tool):
+    """Its row loses the link, and only the removed one was checked: a dependency went
+    from a task that another session had changed since this one read it."""
+    tasks_file = _git_repo(tmp_path)
+    mine, other = _load(), _load()
+    step = _create(other, "theirs")
+    entry = _structured(_call(mine, "np_todo_write", _todos("mine")))["tasks"][-1]["id"]
+    _structured(_call(mine, "np_task_get", {"task_id": step}))
+    _structured(_call(mine, "np_task_update", {"task_id": entry, "add_blocks": [step]}))
+    _structured(_call(other, "np_task_get", {"task_id": step}))
+    _structured(_call(other, "np_task_update", {"task_id": step, "status": "in_progress"}))
+
+    deletion = {"task_id": entry, "status": "deleted"}
+    remove = deletion if tool == "np_task_update" else _todos("again")
+    before = tasks_file.read_bytes()
+    refused = _call(mine, tool, remove)
+    assert refused["isError"] is True
+    assert f"task '{step}' holds a change by another session" in refused["content"][0]["text"]
+    assert tasks_file.read_bytes() == before
+
+    _structured(_call(mine, "np_task_get", {"task_id": step}))
+    _structured(_call(mine, tool, remove))
+    assert _structured(_call(mine, "np_task_get", {"task_id": step}))["task"]["blocked_by"] == []
 
 
 def test_a_link_another_session_made_or_removed_is_a_change(tmp_path):
@@ -2744,9 +2763,9 @@ def test_todo_write_replaces_only_its_own_entries():
     assert _structured(_call(mod, "np_task_get", {"task_id": created}))["task"]["origin"] == "task"
 
 
-def test_todo_write_keeps_an_entry_another_session_wrote_until_it_is_read(tmp_path):
+def test_todo_write_keeps_an_entry_another_session_wrote(tmp_path):
     """One session's list erased another's, open entries included, and git holds no
-    copy. np_task_update already refused to delete a task its caller had not read."""
+    copy. An entry that had been read, if only to look at it, was still erased."""
     _git_repo(tmp_path)
     mine, other = _load(), _load()
     theirs = _structured(_call(other, "np_todo_write", _todos("theirs")))["tasks"][0]["id"]
@@ -2754,11 +2773,20 @@ def test_todo_write_keeps_an_entry_another_session_wrote_until_it_is_read(tmp_pa
     # Removing the first of two linked entries changes the second one's row.
     link = {"task_id": first[1]["id"], "add_blocks": [first[2]["id"]]}
     _structured(_call(mine, "np_task_update", link))
+    _structured(_call(mine, "np_task_get", {"task_id": theirs}))
     kept, own = _structured(_call(mine, "np_todo_write", _todos("mine 3")))["tasks"]
     assert (kept["id"], own["subject"]) == (theirs, "mine 3")
-    _structured(_call(mine, "np_task_get", {"task_id": theirs}))
-    (row,) = _structured(_call(mine, "np_todo_write", _todos("mine 4")))["tasks"]
-    assert row["subject"] == "mine 4"
+    # One of its own that another session has worked on since is no longer its own.
+    _structured(_call(other, "np_task_get", {"task_id": own["id"]}))
+    _structured(_call(other, "np_task_update", {"task_id": own["id"], "owner": "other"}))
+    _structured(_call(mine, "np_task_get", {"task_id": own["id"]}))
+    rows = _structured(_call(mine, "np_todo_write", _todos("mine 4")))["tasks"]
+    assert [t["id"] for t in rows[:-1]] == [theirs, own["id"]]
+    # To remove one of those takes a call that names it.
+    for tid in (theirs, own["id"]):
+        _structured(_call(mine, "np_task_update", {"task_id": tid, "status": "deleted"}))
+    (row,) = _structured(_call(mine, "np_todo_write", _todos("mine 5")))["tasks"]
+    assert row["subject"] == "mine 5"
 
 
 def test_todo_write_answers_with_the_list_it_stored(tmp_path):
