@@ -171,7 +171,7 @@ passes.
 ```bash
 uv run --quiet scripts/bench-recall.py --run --repeat 5 \
   --usage-format claude-stream-json --skill-dir <checkout> \
-  --agent-cmd "claude -p '/nitpicker {lens} {goal}' --plugin-dir {skill_dir} \
+  --agent-cmd "claude -p '/ivuorinen-skills:nitpicker {lens} {goal}' --plugin-dir {skill_dir} \
     --output-format stream-json --verbose --permission-mode acceptEdits" \
   --out benchmarks/baselines/<date>-<config>.json
 uv run --quiet scripts/bench-recall.py --compare <base>.json <cand>.json \
@@ -184,6 +184,15 @@ nothing that is written during a run changes what a later copy is made from. Lin
 followed, so a copy holds the files they named. One that leads out of its case, or out of
 the plugin, ends the run before any agent starts. `{skill_dir}` is a copy made for each
 agent.
+
+The record names the skill the agents were given, so they have to run that one. With
+`--usage-format claude-stream-json` the run ends at the first agent that did not load its
+copy as a plugin. Claude Code leaves the copy out, and runs the installed plugin, where
+managed settings name the plugin in `enabledPlugins` or a settings file sets
+`<name>@inline` to `false`. With `none` nothing looks for that, so a run that will be
+compared needs the other format. Give the skill its plugin's name, as above. `/nitpicker`
+alone runs a personal skill of that name where there is one, and nothing looks for that
+either.
 
 The run keeps the answers out of an agent's copies only as far as it recognises them.
 A case's `expected.json` stays behind. Any other file with exactly the bytes of one, a
@@ -225,16 +234,18 @@ says where that leads. Leave the copies where they are, since a finding or a lin
 can name a file by its full path. Links that cannot be made are a warning, which names the
 copies, and the rows stay.
 
-A run stops on a copy when its agent fails or times out, or when the run itself is
-stopped. That copy gets no link, and `--grade` refuses every `bench-recall-agent-*`
-directory: run that case again. The run names the directory on stderr, or removes it
-without `--keep`. One that was killed does neither.
+A run stops on a copy when its agent fails or times out, or has put another directory or a
+link in its place, or when the run itself is stopped. That copy gets no link, and `--grade`
+refuses every `bench-recall-agent-*` directory: run that case again. The run names the
+directory on stderr, or removes it without `--keep`. One that was killed does neither.
 
 A run that was killed has made no links either. It named each copy on stderr as soon as its
 agent had finished, so make them by hand: a directory for each repetition, and in it a link
 called `<case-id>` to each copy that was named, by its full path. An audit made by hand is
 graded from any directory that holds it as `<case-id>/`. A link there is refused unless it
-leads to such a copy.
+leads to such a copy, and unless the run left a file `finished` beside that (`done` where
+the case itself is called `finished`). An agent has the rights to make that file too, so it
+is no proof against one that lies.
 
 The copies hold no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:

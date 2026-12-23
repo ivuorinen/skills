@@ -252,6 +252,47 @@ def _models(results: list[dict]) -> list[str] | None:
     return sorted(models) or None
 
 
+def _events(stdout: str) -> tuple[list[dict], int]:
+    """The JSON objects in `stdout`, one a line, and how many of its lines are none."""
+    events: list[dict] = []
+    errors = 0
+    # LF only: JSON leaves U+2028 and U+0085 raw inside a string, and
+    # `splitlines()` cut the event there, losing the whole result's counts.
+    for line in stdout.split("\n"):
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            event = None
+        if isinstance(event, dict):
+            events.append(event)
+        else:
+            errors += 1
+    return events, errors
+
+
+def _check_loaded(case_id: str, stdout: str, skill_dir: str) -> None:
+    """Refuse a Claude Code run that did not load the plugin at `skill_dir`.
+
+    Managed settings that name a plugin keep the copy `--plugin-dir` gives from loading,
+    and a settings file can turn it off. The installed one then runs, and the record would
+    give the digest of the copy. The event a stream starts with lists what was loaded.
+    """
+    loaded = [
+        plugin.get("path")
+        for event in _events(stdout)[0]
+        if event.get("subtype") == "init" and isinstance(event.get("plugins"), list)
+        for plugin in event["plugins"]
+        if isinstance(plugin, dict)
+    ]
+    if skill_dir not in loaded and os.path.realpath(skill_dir) not in loaded:
+        raise RecallError(
+            f"{case_id}: the agent did not load its copy of --skill-dir as a plugin, so another "
+            "skill may have run; settings can keep it from loading (benchmarks/README.md)"
+        )
+
+
 def parse_usage(stdout: str, usage_format: str) -> dict:
     """What the agent's stdout says the run cost, keyed by `USAGE_FIELDS`.
 
@@ -272,21 +313,7 @@ def parse_usage(stdout: str, usage_format: str) -> dict:
     usage["usage_parse_errors"] = None
     if usage_format == "none":
         return usage
-    events: list[dict] = []
-    errors = 0
-    # LF only: JSON leaves U+2028 and U+0085 raw inside a string, and
-    # `splitlines()` cut the event there, losing the whole result's counts.
-    for line in stdout.split("\n"):
-        if not line.strip():
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            event = None
-        if isinstance(event, dict):
-            events.append(event)
-        else:
-            errors += 1
+    events, errors = _events(stdout)
     usage["usage_parse_errors"] = errors
     if errors:
         return usage
@@ -585,6 +612,28 @@ def _agent_dir(keep: bool) -> Iterator[Path]:
             print(f"[info] the copy the run stopped on is in {work}", file=sys.stderr)
 
 
+def _mark(copy: Path) -> Path:
+    """The file that says the agent of `copy` finished. `copy` is alone in its directory.
+
+    A case can have any name a file can, also one too long to add to.
+    """
+    return copy.with_name("done" if copy.name.casefold() == "finished" else "finished")
+
+
+def _finish(rep: int, copy: Path) -> None:
+    """Mark a kept copy as one whose agent finished, and name it on stderr.
+
+    `--grade` reads the mark. It tells what a run left from a mistake, and not from an
+    agent that lies: that one has the rights to make a mark too.
+    """
+    said = f"[info] repetition {rep}: the agent of {copy.name} finished: {copy}"
+    try:
+        _mark(copy).touch()
+    except OSError as exc:
+        said += f" (--grade will refuse it: {exc.strerror})"
+    print(said, file=sys.stderr)
+
+
 def _link(finished: dict[int, list[Path]]) -> None:
     """For each repetition a new directory of links to its finished copies, named on
     stderr, for `--grade` to read.
@@ -606,6 +655,32 @@ def _link(finished: dict[int, list[Path]]) -> None:
         else:
             said = f"[info] links to the copies of repetition {rep} whose agent finished: {kept}"
         print(said, file=sys.stderr)
+
+
+@contextlib.contextmanager
+def _in_place(copy: Path, case_id: str) -> Iterator[None]:
+    """Refuse the audit if the path of `copy` leads to anything else when the block ends.
+
+    An agent can put another directory there, and it would be graded, and recorded, as if
+    the case had been audited in it. A link is refused wherever it leads. A copy that is
+    gone is graded: nothing of the case is left.
+
+    `copy` is held open meanwhile, since the number of a directory that is removed can go
+    to the next one that is made.
+    """
+    real, held = os.path.realpath(copy), os.open(copy, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield
+        same = os.path.realpath(copy) == real
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+            same = same and os.path.samestat(os.fstat(held), copy.stat())
+        if not same:
+            raise RecallError(
+                f"{case_id}: something else is where the agent's copy was, so there is no "
+                "audit to grade"
+            )
+    finally:
+        os.close(held)
 
 
 def run_case(
@@ -638,14 +713,15 @@ def run_case(
     try:
         # argv is a list and no shell is involved; its interpolated parts are the
         # lens and goal from a corpus case `load_cases` already validated.
-        # nosemgrep: dangerous-subprocess-use-audit
-        result = subprocess.run(
-            argv,
-            cwd=str(target),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        with _in_place(target, case["id"]):
+            # nosemgrep: dangerous-subprocess-use-audit
+            result = subprocess.run(
+                argv,
+                cwd=str(target),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
     except subprocess.TimeoutExpired as exc:
         # Never `str(exc)`, here or below: it quotes the argv, and redaction only
         # knows the credential formats it lists.
@@ -659,6 +735,8 @@ def run_case(
         raise RecallError(
             f"{case['id']}: agent command exited {result.returncode}\n{result.stderr.strip()[:500]}"
         )
+    if skill_dir and usage_format != "none":
+        _check_loaded(case["id"], result.stdout or "", skill_dir)
     run = {"wall_seconds": wall_seconds, "exit": result.returncode}
     return target, run | parse_usage(result.stdout or "", usage_format)
 
@@ -1218,6 +1296,10 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
                 raise RecallError(
                     f"{audited} is a link, and not to a copy that a run kept; put the audit there"
                 )
+            if not _mark(copy).is_file():
+                raise RecallError(
+                    f"{audited} leads to a copy whose agent did not finish; run that case again"
+                )
             audited = copy
         rows.append(grade_case(case, audited))
     return rows
@@ -1260,10 +1342,7 @@ def _run_all(
                 rows.append(grade_case(case, audited) | run | {"repetition": rep})
                 finished.setdefault(rep, []).append(audited)
                 if keep:
-                    print(
-                        f"[info] repetition {rep}: the agent of {case['id']} finished: {audited}",
-                        file=sys.stderr,
-                    )
+                    _finish(rep, audited)
     finally:
         if keep:
             _link(finished)
