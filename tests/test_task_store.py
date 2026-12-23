@@ -162,6 +162,39 @@ def test_where_no_list_can_be_started_there_is_no_file(tmp_path):
 
 
 @needs_permissions
+def test_a_refused_write_is_found_whatever_the_modes_say(tmp_path, monkeypatch):
+    """A sandbox refuses it with modes that allow it. The list was still said to be
+    kept, and no task could be stored."""
+    git_dir = _repo(tmp_path / "repo") / ".git"
+    monkeypatch.setattr(os, "access", lambda *_a, **_k: True)
+    git_dir.chmod(0o555)
+    try:
+        assert task_store.locate(git_dir.parent) is None
+    finally:
+        git_dir.chmod(0o755)
+
+
+def test_looking_for_the_list_leaves_nothing_behind(tmp_path):
+    git_dir = _repo(tmp_path / "repo") / ".git"
+    before = sorted(p.name for p in git_dir.iterdir())
+    assert task_store.locate(git_dir.parent) is not None
+    assert sorted(p.name for p in git_dir.iterdir()) == before
+
+
+@needs_permissions
+def test_a_link_in_place_of_the_folder_is_an_error_and_not_a_list_in_memory(tmp_path):
+    """git makes none there, so someone planted it. Where it leads is not looked at."""
+    folder, elsewhere = _path(tmp_path).parent, tmp_path / "elsewhere"
+    _repo(tmp_path)
+    elsewhere.mkdir(mode=0o555)
+    folder.symlink_to(elsewhere)
+    path = task_store.locate(tmp_path)
+    assert path is not None
+    with pytest.raises(task_store.TaskStoreError, match="symlink"):
+        task_store.Store(path, "s").read()
+
+
+@needs_permissions
 def test_a_list_that_cannot_be_written_is_still_the_list(tmp_path):
     """Its tasks can be read. One in memory in its place would hide them."""
     repo = _repo(tmp_path / "repo")
@@ -495,18 +528,15 @@ def test_retention_drops_an_old_completed_task_and_keeps_an_old_open_one(tmp_pat
     _write(
         path,
         [
-            _record("1", status="completed", updated=old, blocks=["2"]),
-            _record("2", status="pending", updated=old, blocked_by=["1"]),
+            _record("1", status="completed", updated=old),
+            _record("2", status="pending", updated=old),
             _record("3", status="completed", updated=recent),
         ],
     )
     store = task_store.Store(path, "s")
     with store.transaction():
         pass
-    tasks = store.read()["tasks"]
-    assert [*tasks] == ["2", "3"]
-    # The dropped task's links go with it, so nothing stays blocked by a ghost.
-    assert tasks["2"]["blocked_by"] == []
+    assert [*store.read()["tasks"]] == ["2", "3"]
 
 
 def test_an_update_that_repeats_what_is_there_is_an_update(tmp_path, monkeypatch):
@@ -524,17 +554,31 @@ def test_an_update_that_repeats_what_is_there_is_an_update(tmp_path, monkeypatch
     assert not mine.seen(task)
 
 
-def test_a_link_dropped_with_an_expired_task_is_a_change(tmp_path):
+def test_retention_changes_no_task_it_keeps(tmp_path):
+    """Dropping a task takes its links out of the other's row. Any write did that to
+    another session's open task, which that session could then not update."""
     path = _path(tmp_path)
     old = (datetime.now(UTC) - task_store.RETENTION - timedelta(hours=1)).isoformat()
-    expired = _record("1", status="completed", updated=old, blocks=["2"])
-    _write(path, [expired, _record("2", blocked_by=["1"])])
+    done = {"status": "completed", "updated": old}
+    _write(
+        path,
+        [
+            # 1 and 2 are held by 3, which is open. 4 and 5 have only each other.
+            _record("1", **done, blocks=["2"]),
+            _record("2", **done, blocked_by=["1"], blocks=["3"]),
+            _record("3", blocked_by=["2"]),
+            _record("4", **done, blocks=["5"]),
+            _record("5", **done, blocked_by=["4"]),
+        ],
+    )
     mine, other = task_store.Store(path, "s"), task_store.Store(path, "s")
-    mine.saw(mine.read()["tasks"]["2"])
-    assert mine.seen(mine.read()["tasks"]["2"])
+    before = mine.read()["tasks"]
+    mine.saw(before["3"])
     with other.transaction():
         pass
-    assert not mine.seen(mine.read()["tasks"]["2"])
+    after = mine.read()["tasks"]
+    assert after == {tid: before[tid] for tid in ("1", "2", "3")}
+    assert mine.seen(after["3"])
 
 
 def test_text_is_redacted_before_it_is_stored(tmp_path):

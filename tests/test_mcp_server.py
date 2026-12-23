@@ -2221,24 +2221,17 @@ def test_a_link_another_server_adds_ends_current(tmp_path):
     assert _validation(mine, step) == "unverified"
 
 
-@pytest.mark.parametrize("removed", ["deleted", "expired"])
-def test_a_link_another_server_removes_ends_current(tmp_path, removed):
+def test_a_link_another_server_removes_ends_current(tmp_path):
     """Removing a task changes each row linked to it, which no update names."""
-    tasks_file = _git_repo(tmp_path)
+    _git_repo(tmp_path)
     mine, other = _load(), _load()
     blocker, step = _create(mine, "first"), _create(mine, "second")
     link = {"task_id": blocker, "add_blocks": [step], "status": "completed"}
     _structured(_call(mine, "np_task_update", link))
     assert _validation(mine, step) == "current"
-    if removed == "expired":
-        stored = json.loads(tasks_file.read_text(encoding="utf-8"))
-        stored["tasks"][0]["updated"] = "2020-01-01T00:00:00+00:00"
-        tasks_file.write_text(json.dumps(stored), encoding="utf-8")
-        _create(other, "unrelated")
-    else:
-        for tid in (blocker, step):
-            _structured(_call(other, "np_task_get", {"task_id": tid}))
-        _structured(_call(other, "np_task_update", {"task_id": blocker, "status": "deleted"}))
+    for tid in (blocker, step):
+        _structured(_call(other, "np_task_get", {"task_id": tid}))
+    _structured(_call(other, "np_task_update", {"task_id": blocker, "status": "deleted"}))
     task = _structured(_call(mine, "np_task_get", {"task_id": step}))["task"]
     assert (task["blocked_by"], task["validation"]) == ([], "unverified")
 

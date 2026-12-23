@@ -32,6 +32,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -45,7 +46,8 @@ SCHEMA = 1
 STATUSES = ("pending", "in_progress", "completed")
 FILE_NAME = "tasks.json"
 # A completed task older than this is dropped on the next write. An open one is
-# kept however old it is: it is the record of unfinished work.
+# kept however old it is: it is the record of unfinished work. So is a completed one
+# with a link to a task that is kept.
 RETENTION = timedelta(days=7)
 GIT_TIMEOUT = 10
 # A larger file is not read. Each listing reads every file an open task is anchored to,
@@ -144,14 +146,29 @@ def _cannot_start(path: Path) -> bool:
 
     Told apart from a list that is there and cannot be written: its tasks can still be
     read, and a change to one is an error, where a list in memory would hide them. A
-    folder that cannot be searched may hold one, so that is left to be an error too.
-    Ceiling: `os.access` reads modes and mounts. A sandbox that refuses the write by
-    other means is found by the first one.
+    folder that cannot be searched may hold one, so that is left to be an error too, and
+    so is a link in place of the folder.
+
+    Found by making a file, as `_atomic_write` makes its own, and removing it: modes and
+    mounts say nothing of a sandbox. Only where there is no list, so a read of one that
+    is there writes nothing.
     """
-    folder = path.parent if path.parent.is_dir() else path.parent.parent
-    if os.access(folder, os.W_OK) or not os.access(folder, os.X_OK):
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
         return False
-    return not os.path.lexists(path)
+    else:
+        return False
+    if path.parent.is_symlink():
+        return False
+    folder = path.parent if path.parent.is_dir() else path.parent.parent
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder):
+            return False
+    except OSError:
+        return True
 
 
 def locate(root: Path) -> Path | None:
@@ -312,10 +329,25 @@ def _version(task: dict) -> str:
 
 
 def _prune(state: State) -> None:
+    """Drop the completed tasks past `RETENTION`, and change no row that stays.
+
+    `delete` takes a task's links out of the rows at their other end. Those can be
+    another session's, which has not read the change and did not ask for one, so a task
+    linked to one that stays does too.
+    """
     cutoff = datetime.now(UTC) - RETENTION
-    for task in [*state["tasks"].values()]:
-        if task["status"] == "completed" and datetime.fromisoformat(task["updated"]) < cutoff:
-            delete(state, task)
+    old = {
+        tid: task
+        for tid, task in state["tasks"].items()
+        if task["status"] == "completed" and datetime.fromisoformat(task["updated"]) < cutoff
+    }
+    while held := [
+        t for t, task in old.items() if any(o["id"] not in old for o in linked(state, task))
+    ]:
+        for tid in held:
+            del old[tid]
+    for task in old.values():
+        delete(state, task)
 
 
 class Store:
@@ -380,7 +412,7 @@ class Store:
 
         Every row that changed here and that another session made or updated loses its
         `session`. `edit` sees to the one it is given. The others are found by comparing,
-        since a link, a deletion and `_prune` all write to rows no caller named.
+        since a link and a deletion both write to rows no caller named.
         """
         with findings.store_lock(self.path.parent) if self.path else contextlib.nullcontext():
             state = self.read()

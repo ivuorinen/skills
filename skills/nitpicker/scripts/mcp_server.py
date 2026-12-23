@@ -1518,10 +1518,10 @@ def _rows(store: task_store.Store, state: task_store.State, root: Path | None) -
     "task is in progress ('Applying the security lens'). `anchors` names the files the "
     "step works on, as `path` or `path:START-END` relative to the project root, without "
     "`..`; each is fingerprinted, so a later read can say whether the tree moved under the "
-    "task. Send all of them, or none where the step has more than `anchors` takes. "
+    "task. Send all of them, or none where one is refused. "
     "`metadata` is any object; the commands record there how a task closed "
     "(`closed`), what a resumed run found (`resumed`), the plan it is from (`plan`) and "
-    "the command and target it is a step of (`run`).",
+    "the run it is a step of (`run`: its command, target and start).",
     {
         "type": "object",
         "properties": {

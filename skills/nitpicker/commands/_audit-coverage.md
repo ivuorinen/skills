@@ -42,8 +42,8 @@ review surface the skill offers.
      purpose: N/A says there was nothing to look at, this says there was and
      the user chose not to. Reading them as one hides the second.
 
-  Record the state on the task itself, as `metadata.closed` through
-  `np_task_update`, so the readback `_conventions.md` requires before reporting
+  Record the state on the task itself, as `closed` beside `run` in its `metadata`,
+  through `np_task_update`, so the readback `_conventions.md` requires before reporting
   shows every lens's state in one call. A lens closed before a server restart has
   its state in the text under `metadata.inherited`: report it from there, so that
   one left out of scope is not read back as clean.
