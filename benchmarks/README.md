@@ -212,18 +212,20 @@ record that cannot be written is printed to stdout. One appears at the path only
 when it is whole: a run killed before that leaves nothing there, and one killed
 after it leaves the whole record, so a rerun needs a new path.
 
-`--keep` moves each copy whose agent has finished to a `bench-recall-*` directory
-under the system's temporary directory, where `--grade` can grade it again: one
-`r<N>` directory at a time if the run was repeated, and one `--case` at a time if it
-stopped before the last case. A copy that is there is a finished audit. Its agent
-worked on it elsewhere, and was not told of that directory. One that cannot be moved
-is lost with a warning, and its row stays.
+`--keep` leaves each copy where its agent had it, in a `bench-recall-agent-*`
+directory under the system's temporary directory. Once the agent has finished, the run
+puts a link to the copy in a `bench-recall-kept-*` directory that stderr names. Grade
+the audits again from there with `--grade`: one `r<N>` directory at a time if the run
+was repeated, and one `--case` at a time if it stopped before the last case. A copy with
+a link is a finished audit. Its agent was not told of that directory. Leave the copies
+where they are, since a finding or a link in one can name a file by its full path. A
+link that cannot be made is a warning, and the row stays.
 
 A run stops on a copy when its agent fails or times out, or when the run itself is
-stopped. That copy stays where its agent had it, in a `bench-recall-agent-*` directory,
-and `--grade` refuses it: run that case again. The run names the directory on stderr,
-or removes it without `--keep`. One that was killed does neither. An audit made by hand
-is graded from any other directory that holds it as `<case-id>/`.
+stopped. That copy gets no link, and `--grade` refuses every `bench-recall-agent-*`
+directory: run that case again. The run names the directory on stderr, or removes it
+without `--keep`. One that was killed does neither. An audit made by hand is graded from
+any other directory that holds it as `<case-id>/`.
 
 The copies hold no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:

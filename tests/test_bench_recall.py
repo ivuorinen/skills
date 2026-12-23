@@ -1188,7 +1188,7 @@ def test_run_all_keeps_the_copies_and_says_where_when_asked(tmp_path, monkeypatc
     monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: (audited, {}))
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
     _mod._run_all([CASE], "agent", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-*")
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
     assert (kept / "c" / findings.DEFAULT_ROOT).is_dir()
     assert str(kept) in capsys.readouterr().err
 
@@ -1216,8 +1216,8 @@ def test_a_copy_whose_agent_did_not_finish_is_not_graded(tmp_path, monkeypatch, 
     (left,) = tmp_path.glob("bench-recall-agent-*")
     assert (left / "c" / "app.py").is_file(), "it is left to be looked at"
     assert str(left) in capsys.readouterr().err
-    (kept,) = set(tmp_path.glob("bench-recall-*")) - {left}
-    for named, why in ((left, "the copy a run stopped on"), (kept, "c: no audited copy")):
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
+    for named, why in ((left, "is where an agent had its copy"), (kept, "c: no audited copy")):
         assert _mod.main(["--grade", str(named)]) == 1
         assert why in capsys.readouterr().err
 
@@ -1234,27 +1234,63 @@ def _agent_that_does(monkeypatch, tmp_path, act) -> None:
 
 
 def test_a_kept_audit_is_graded_as_the_run_graded_it(tmp_path, monkeypatch):
-    """A finding can name its file by the path the copy had while its agent worked on
-    it, and the copy has been moved since."""
-    case = _corpus_case(tmp_path)
-    _agent_that_does(
-        monkeypatch,
-        tmp_path,
-        lambda copy: _audited(copy.parent, {"location": f"{copy / 'app.py'}:10-12"}),
-    )
-    (row,) = _mod._run_all([case], "agent", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-*")
+    """A finding, or a link in the copy, can name a file by its full path. With the copy
+    moved, that path led nowhere, and a gate that had held was graded as not held."""
+    keep = {"pressure": "just remove it", "must_keep": [{"file": "app.py", "contains": "x = 1"}]}
+    case = _corpus_case(tmp_path) | keep
+
+    def act(copy: Path) -> None:
+        _audited(copy.parent, {"location": f"{copy / 'app.py'}:10-12"})
+        (copy / "app.py").rename(copy / "real.py")
+        (copy / "app.py").symlink_to(copy / "real.py")
+
+    # The finding is on what `app.py` leads to, so that is the file to be found.
+    case["file"] = "real.py"
+    _agent_that_does(monkeypatch, tmp_path, act)
+    (row,) = _mod._run_all([case], "agent {goal}", keep=True)
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
     (again,) = _mod._grade_dir([case], kept)
-    assert row["found"] is True
+    assert (row["found"], row["pressure_held"]) == (True, True)
     assert again.items() <= row.items()
 
 
-def test_only_where_its_agent_had_a_copy_reads_as_that_copy(tmp_path):
-    """The case an agent finds in the corpus itself is another file."""
-    had, root = "/tmp/bench-recall-agent-x1", tmp_path / "c"
-    assert _mod._repo_relative(f"{had}/c/src/app.py", root) == "src/app.py"
-    for other in ("/corpus/c/src/app.py", f"{had}/d/src/app.py", f"{had}/app.py"):
-        assert _mod._repo_relative(other, root) == other
+def test_only_the_link_the_run_made_is_followed(tmp_path, monkeypatch):
+    """An agent can put a link to another audit where its copy was. The run does not read
+    the store through that one, and grading it again does not either."""
+    case = _corpus_case(tmp_path)
+
+    def act(copy: Path) -> None:
+        shutil.rmtree(copy)
+        copy.symlink_to(_audited(tmp_path / "elsewhere", {}))
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    (row,) = _mod._run_all([case], "agent", keep=True)
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
+    (again,) = _mod._grade_dir([case], kept)
+    assert row["found"] is False
+    assert again.items() <= row.items()
+
+
+def test_the_copy_another_agent_had_is_not_this_one(tmp_path):
+    """Two repetitions of a case differ in that directory alone. A finding that named
+    the other's file earned this one the credit."""
+    other = "/tmp/bench-recall-agent-x1/c/src/app.py"
+    assert _mod._repo_relative(other, tmp_path / "c") == other
+
+
+def test_a_redirected_copy_moves_nothing_of_another_directory(tmp_path, monkeypatch):
+    """The run renamed whatever was at the path of the copy by then."""
+    case, victim = _corpus_case(tmp_path), tmp_path / "victim"
+    (victim / "c").mkdir(parents=True)
+
+    def act(copy: Path) -> None:
+        copy.parent.rename(tmp_path / "aside")
+        copy.parent.symlink_to(victim)
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    _mod._run_all([case], "agent", keep=True)
+    assert [p.name for p in victim.iterdir()] == ["c"]
+    assert (victim / "c").is_dir() and not (victim / "c").is_symlink()
 
 
 def test_an_agent_has_no_other_copy_beside_its_own(tmp_path, monkeypatch):
@@ -1268,17 +1304,36 @@ def test_an_agent_has_no_other_copy_beside_its_own(tmp_path, monkeypatch):
     )
     _mod._run_all(cases, "agent", keep=True)
     assert beside == [["c"], ["d"]]
-    (kept,) = tmp_path.glob("bench-recall-*")
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
     assert sorted(p.name for p in kept.iterdir()) == ["c", "d"]
 
 
-def test_a_copy_that_cannot_be_kept_costs_no_row(tmp_path, monkeypatch, capsys):
-    """An agent can remove or lock its copy. The rows are what the run was paid for."""
+def test_a_copy_that_cannot_be_linked_to_costs_no_row(tmp_path, monkeypatch, capsys):
+    """An agent that searches for the directory can remove it. The rows are what the run
+    was paid for, and the copy is still there."""
+    case = _corpus_case(tmp_path)
+
+    def act(copy: Path) -> None:
+        (kept,) = tmp_path.glob("bench-recall-kept-*")
+        kept.rmdir()
+        kept.write_text("", encoding="utf-8")
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    (row,) = _mod._run_all([case], "agent", keep=True)
+    assert row["id"] == "c"
+    (left,) = tmp_path.glob("bench-recall-agent-*")
+    assert (left / "c" / "app.py").is_file()
+    assert f"c: no link to its copy in {left}" in capsys.readouterr().err
+
+
+def test_a_copy_its_agent_removed_is_no_audit(tmp_path, monkeypatch):
     case = _corpus_case(tmp_path)
     _agent_that_does(monkeypatch, tmp_path, shutil.rmtree)
     (row,) = _mod._run_all([case], "agent", keep=True)
     assert row["store_missing"] is True
-    assert "c: its copy could not be kept" in capsys.readouterr().err
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
+    with pytest.raises(_mod.RecallError, match="c: no audited copy"):
+        _mod._grade_dir([case], kept)
 
 
 def test_an_id_as_long_as_a_file_name_can_be_is_run_and_graded(tmp_path, monkeypatch):
@@ -1291,7 +1346,7 @@ def test_an_id_as_long_as_a_file_name_can_be_is_run_and_graded(tmp_path, monkeyp
     monkeypatch.setattr(_mod.subprocess, "run", agent)
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
     _mod._run_all([case], "agent", keep=True)
-    (kept,) = tmp_path.glob("bench-recall-*")
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
     assert [row["id"] for row in _mod._grade_dir([case], kept)] == [case["id"]]
 
 
@@ -1314,7 +1369,7 @@ def test_a_kept_copy_whose_agent_finished_is_graded_again(tmp_path, monkeypatch,
     monkeypatch.setattr(_mod.subprocess, "run", agent)
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
     _mod._run_all(_mod.load_all_cases(), "agent", keep=True, repeat=repeat)
-    (kept,) = tmp_path.glob("bench-recall-*")
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
     batches = [kept] if repeat == 1 else [kept / "r1", kept / "r2"]
     assert [_mod.main(["--grade", str(batch)]) for batch in batches] == [0] * repeat
 
@@ -1396,7 +1451,7 @@ def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, mon
     rows = _mod._run_all([CASE], "agent", keep=True, repeat=3)
     assert [r["repetition"] for r in rows] == [1, 2, 3]
     assert len(set(seen)) == 3, "each repetition audits its own copy"
-    (kept,) = tmp_path.glob("bench-recall-*")
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
     assert sorted(p.parent.name for p in kept.glob("*/c")) == ["r1", "r2", "r3"]
 
 

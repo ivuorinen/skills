@@ -82,7 +82,6 @@ import importlib.util
 import json
 import os
 import posixpath
-import re
 import shlex
 import shutil
 import string
@@ -355,16 +354,14 @@ def _repo_relative(path: str, audited_dir: Path) -> str:
     credit for `src/reports.py` (audit-db7f7720). Normalising both sides — `./`,
     `a/../b`, backslashes, and an absolute path inside the tree — keeps the
     comparison exact without failing a lens over how it spelled the same file.
-    An absolute path outside the tree stays absolute, so it matches nothing, unless
-    it names this copy where its agent had it: `_keep` has moved it since.
+    An absolute path outside the tree stays absolute, so it matches nothing.
     """
     p = path.replace("\\", "/")
     if posixpath.isabs(p):
         try:
             p = Path(p).resolve().relative_to(audited_dir.resolve()).as_posix()
         except ValueError:
-            had = re.search(rf"/{_AGENT_DIR}[^/]+/{re.escape(audited_dir.name)}/(.+)", p)
-            return posixpath.normpath(had[1] if had else p)
+            return posixpath.normpath(p)
     return posixpath.normpath(p)
 
 
@@ -562,10 +559,10 @@ def _argv(case: dict, agent_cmd: str, target: Path, skill_dir: str) -> list[str]
 
 @contextlib.contextmanager
 def _agent_dir(keep: bool) -> Iterator[Path]:
-    """A new directory for one agent's copy, removed when the block ends.
+    """A new directory for one agent's copy, removed when the block ends unless `keep`.
 
-    With `keep`, one whose block raised is left and named on stderr: what the agent had
-    done by then is there to be looked at. `--grade` refuses it by its name.
+    One that is kept and whose block raised is named on stderr: what the agent had done
+    by then is there to be looked at.
     """
     work = Path(tempfile.mkdtemp(prefix=_AGENT_DIR))
     ended = False
@@ -573,29 +570,30 @@ def _agent_dir(keep: bool) -> Iterator[Path]:
         yield work
         ended = True
     finally:
-        if ended or not keep:
+        if not keep:
             shutil.rmtree(work, ignore_errors=True)
-        else:
+        elif not ended:
             print(f"[info] the copy the run stopped on is in {work}", file=sys.stderr)
 
 
 def _keep(audited: Path, into: Path) -> None:
-    """Move a copy whose agent has finished to `into`, where `--grade` can find it.
+    """Link from `into` to a copy whose agent has finished, for `--grade` to find.
 
-    So a copy that is there is an audit, and nothing beside it has to say so. A file
-    that did was the agent's to change, and each way it could be missing or wrong had
-    `--grade` take a failed audit or refuse a finished one. An agent is not told of
-    `into`. Both are in the temporary directory, so a copy is moved whole or not at all.
+    So a copy with a link is an audit, and nothing beside it has to say so: what did was
+    the agent's to change, and an agent is not told of `into`. The copy stays where it
+    was, since a finding or a link in it can name a file by its full path, and since a
+    path the agent could redirect is none to rename.
 
-    One that cannot be moved costs the copy and not the run: its agent may have removed
-    or locked it, and the rows are what was paid for.
+    A link that cannot be made costs nothing else. The rows are what was paid for.
     """
     try:
         into.mkdir(exist_ok=True)
-        audited.rename(into / audited.name)
+        (into / audited.name).symlink_to(audited)
     except OSError as exc:
         print(
-            f"[warn] {audited.name}: its copy could not be kept ({exc.strerror})", file=sys.stderr
+            f"[warn] {audited.name}: no link to its copy in {audited.parent} could be made "
+            f"({exc.strerror})",
+            file=sys.stderr,
         )
 
 
@@ -1175,7 +1173,10 @@ def _compare_main(args: argparse.Namespace) -> int:
 def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
     """Grade the copy of every case under `root`, which may be one `--keep` left there."""
     if root.resolve().name.startswith(_AGENT_DIR):
-        raise RecallError(f"{root} holds the copy a run stopped on, which is no finished audit")
+        raise RecallError(
+            f"{root} is where an agent had its copy, finished or not; name the directory "
+            "of links that the run made"
+        )
     rows = []
     for case in cases:
         audited = root / case["id"]
@@ -1183,6 +1184,10 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
             raise RecallError(
                 f"{case['id']}: no audited copy at {audited}; name one that is there with --case"
             )
+        if audited.is_symlink():
+            # The store is not read through a link. This one is the run's, and no other
+            # is followed: the next can be one that the agent put where its copy was.
+            audited = audited.parent / audited.readlink()
         rows.append(grade_case(case, audited))
     return rows
 
@@ -1201,12 +1206,12 @@ def _run_all(
     One run of a nondeterministic agent is an anecdote, so a comparison repeats
     every case. Each agent has a directory to itself for its copy of the case, and
     another for its copy of `skill_dir`: what one wrote to a shared one, every later
-    run read. With `keep`, the finished copies go to one directory, or to one for each
-    repetition in it.
+    run read. With `keep`, links to the finished copies go to one directory, or to one
+    for each repetition in it.
     """
     for case in cases:
         _argv(case, agent_cmd, Path(case["dir"]), skill_dir)
-    kept = Path(tempfile.mkdtemp(prefix="bench-recall-")) if keep else None
+    kept = Path(tempfile.mkdtemp(prefix="bench-recall-kept-")) if keep else None
     rows = []
     try:
         for rep in range(1, repeat + 1):
@@ -1226,7 +1231,7 @@ def _run_all(
                         _keep(audited, kept if repeat == 1 else kept / f"r{rep}")
     finally:
         if kept:
-            print(f"[info] copies whose agent finished are kept in {kept}", file=sys.stderr)
+            print(f"[info] links to the copies whose agent finished: {kept}", file=sys.stderr)
     return rows
 
 
