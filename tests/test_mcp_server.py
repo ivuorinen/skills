@@ -2512,6 +2512,18 @@ def test_a_task_takes_a_limited_number_of_anchors(tmp_path):
     assert refused["isError"] is True
 
 
+def test_a_task_a_listing_did_not_reach_is_checked_when_it_is_read(tmp_path, monkeypatch):
+    """`unverified` sends a run to look for itself, and np_task_get looks at every anchor."""
+    mod = _load()
+    first, plain = _create(mod, "s", anchors=["a.py", "b.py"]), _create(mod, "no anchors")
+    monkeypatch.setattr(mod.task_store, "_LISTING_BYTES", 1)
+    rows = _structured(_call(mod, "np_task_list", {}))["tasks"]
+    assert [(t["id"], t["validation"]) for t in rows] == [(first, "unverified"), (plain, "current")]
+    assert _validation(mod, first) == "current"
+    (tmp_path / "b.py").write_text("x\n", encoding="utf-8")
+    assert _validation(mod, first) == "stale"
+
+
 def test_the_anchored_files_are_read_before_the_list_is_locked(tmp_path, monkeypatch):
     """Read under the lock, a slow one held up every other session's write."""
     tasks_file = _git_repo(tmp_path)

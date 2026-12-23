@@ -25,6 +25,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -48,9 +49,12 @@ FILE_NAME = "tasks.json"
 # with a link to a task that is kept.
 RETENTION = timedelta(days=7)
 GIT_TIMEOUT = 10
-# No more than this is read of a file, and a larger one has no fingerprint. Each listing
-# reads every file an open task is anchored to, for every session on the project.
+# No more than this is read of a file, and a larger one has no fingerprint.
 _MAX_BYTES = 4 * 2**20
+# A listing reads no further file once it has read this much: it looks at what every session
+# on the project has left open. Finding a file counts as `_LOOK_BYTES`, about the time it takes.
+_LISTING_BYTES = 64 * 2**20
+_LOOK_BYTES = 2**15
 # Inherited from a parent git process (a hook, `git rebase -x`), these point
 # discovery at that process's repository instead of the project root.
 _DISCOVERY_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")
@@ -409,6 +413,20 @@ class Store:
         """
         return self._seen.get(task["id"]) == _version(task)
 
+    def validations(self, state: State, root: Path | None) -> dict[str, str]:
+        """The `validation` of each open task in `state`, by id, as a listing gives it.
+
+        About `_LISTING_BYTES` are read for it, and a task with an anchor that is not reached
+        is `unverified`. What this session has `seen` comes first and then the newest, so
+        the tasks others left take nothing from the ones it works on.
+        """
+        tasks = [t for t in reversed(state["tasks"].values()) if t["status"] != "completed"]
+        said: dict[str, str] = {}
+        left: float = _LISTING_BYTES
+        for task in sorted(tasks, key=self.seen, reverse=True):
+            said[task["id"]], left = _checked(task, root, self.session, left)
+        return said
+
     def _lock(self) -> contextlib.AbstractContextManager:
         """This list's own lock. The folder holds a list for each root in the worktree."""
         if self.path is None:
@@ -622,27 +640,38 @@ def fingerprint(root: Path, anchor: str) -> str:
     project, so a file swapped for one reads as a change. Unreadable too is every
     file where `_beneath` cannot walk (Windows).
     """
+    return _look(root, anchor)[0]
+
+
+def _look(root: Path, anchor: str) -> tuple[str, int]:
+    """The `fingerprint` of `anchor`, and the work that took, in bytes read."""
     match = _ANCHOR_RE.fullmatch(anchor)
-    if match is None or os.open not in os.supports_dir_fd:
-        return UNREADABLE
-    path = _real(root / match["path"])
-    if not path.is_relative_to(root):
-        return UNREADABLE
+    if match is None:
+        return UNREADABLE, _LOOK_BYTES
+    found, data = _read(root, match["path"])
+    if not found and match["start"] is None:
+        found = hashlib.sha256(data).hexdigest()
+    elif not found:
+        found = _digest(data, int(match["start"]), int(match["end"]))
+    return found, _LOOK_BYTES + len(data)
+
+
+def _read(root: Path, name: str) -> tuple[str, bytes]:
+    """The bytes of the file `name`, after `ABSENT` or `UNREADABLE` where they are not all of it."""
+    path = _real(root / name)
+    if os.open not in os.supports_dir_fd or not path.is_relative_to(root):
+        return UNREADABLE, b""
     try:
         with open(path.relative_to(root), "rb", opener=partial(_beneath, root)) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                return UNREADABLE
+                return UNREADABLE, b""
             # Not by its size, since it can grow while it is read.
             data = f.read(_MAX_BYTES + 1)
     except (FileNotFoundError, NotADirectoryError):
-        return ABSENT
+        return ABSENT, b""
     except OSError:
-        return UNREADABLE
-    if len(data) > _MAX_BYTES:
-        return UNREADABLE
-    if match["start"] is None:
-        return hashlib.sha256(data).hexdigest()
-    return _digest(data, int(match["start"]), int(match["end"]))
+        return UNREADABLE, b""
+    return (UNREADABLE if len(data) > _MAX_BYTES else ""), data
 
 
 def validation(task: dict, root: Path | None, session: str) -> str:
@@ -659,14 +688,26 @@ def validation(task: dict, root: Path | None, session: str) -> str:
 
     The server only fingerprints. A check recorded in a task is never run.
     """
+    return _checked(task, root, session, math.inf)[0]
+
+
+def _checked(task: dict, root: Path | None, session: str, left: float) -> tuple[str, float]:
+    """The `validation` of `task`, and what is left of `left`: no file is read once it is spent.
+
+    An anchor that is not reached leaves the task `unverified`, as one that cannot be read does.
+    """
     if not task["anchors"]:
-        return "current" if task["session"] == session else "unverified"
-    if root is None:
-        return "unverified"
-    seen = {(a["fingerprint"], fingerprint(root, a["anchor"])) for a in task["anchors"]}
-    if any(before != after for before, after in seen):
-        return "stale"
-    return "unverified" if (UNREADABLE, UNREADABLE) in seen else "current"
+        return ("current" if task["session"] == session else "unverified"), left
+    known = True
+    for a in task["anchors"]:
+        if root is None or left <= 0:
+            return "unverified", left
+        found, work = _look(root, a["anchor"])
+        left -= work
+        if found != a["fingerprint"]:
+            return "stale", left
+        known = known and found != UNREADABLE
+    return ("current" if known else "unverified"), left
 
 
 def link(blocker: dict, blocked: dict) -> None:

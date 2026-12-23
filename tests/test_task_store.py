@@ -956,6 +956,65 @@ def test_no_more_than_the_limit_is_read_of_a_file_that_grows(tmp_path, monkeypat
         tracemalloc.stop()
 
 
+def _left_open(tmp_path: Path, count: int, *names: str, **over):
+    """A new session's store, on a list where an earlier one left `count` anchored tasks."""
+    kept = task_store.anchors(tmp_path, list(names))
+    _write(_path(tmp_path), [_record(str(n + 1), anchors=kept, **over) for n in range(count)])
+    return task_store.Store(_path(tmp_path), "mine")
+
+
+@pytest.mark.parametrize("names", [["big.log", "a.py"], ["a.py", "big.log"]], ids=["first", "last"])
+def test_one_unreadable_anchor_leaves_the_task_unverified(tmp_path, names):
+    """Wherever it stands: a readable one after it says nothing of it."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    with (tmp_path / "big.log").open("wb") as f:
+        f.truncate(4 * 2**20 + 1)
+    task = _record("1", anchors=task_store.anchors(tmp_path, names))
+    assert task_store.validation(task, tmp_path, "mine") == "unverified"
+    (tmp_path / "a.py").write_text("x = 2\n", encoding="utf-8")
+    assert task_store.validation(task, tmp_path, "mine") == "stale"
+
+
+def test_a_listing_reads_a_limited_amount_of_the_tree(tmp_path):
+    """Each open task was checked in every listing, so what one session left open took
+    minutes of every other's, and a restart did not end it."""
+    big = tmp_path / "big.log"
+    with big.open("wb") as f:
+        f.truncate(4 * 2**20)
+    store = _left_open(tmp_path, 40, "big.log")
+    reached = [str(n) for n in range(25, 41)]  # 64 MiB of them, the newest first
+    said = store.validations(store.read(), tmp_path)
+    assert sorted(tid for tid, found in said.items() if found == "current") == reached
+    assert set(said.values()) == {"current", "unverified"} and len(said) == 40
+    # What was not looked at is not said to have changed either.
+    big.write_bytes(b"x")
+    os.truncate(big, 4 * 2**20)
+    said = store.validations(store.read(), tmp_path)
+    assert sorted(tid for tid, found in said.items() if found == "stale") == reached
+    assert said["1"] == "unverified"
+
+
+def test_a_listing_looks_for_a_limited_number_of_files(tmp_path):
+    """One that is not there has no bytes to count, and finding that out takes time too."""
+    store = _left_open(tmp_path, 60, *(f"none/{n}.py" for n in range(50)))
+    said = store.validations(store.read(), tmp_path)
+    assert [*said.values()] == ["current"] * 40 + ["unverified"] * 20
+
+
+def test_a_listing_checks_what_this_session_works_on_first(tmp_path, monkeypatch):
+    monkeypatch.setattr(task_store, "_LISTING_BYTES", 1)
+    store = _left_open(tmp_path, 3, "none.py")
+    store.saw(task_store.find(store.read(), "1"))
+    said = store.validations(store.read(), tmp_path)
+    assert said == {"1": "current", "3": "unverified", "2": "unverified"}
+
+
+def test_a_listing_reads_nothing_for_a_completed_task(tmp_path, monkeypatch):
+    store = _left_open(tmp_path, 3, "none.py", status="completed")
+    monkeypatch.setattr(task_store, "_read", lambda *_a: pytest.fail("read"))
+    assert store.validations(store.read(), tmp_path) == {}
+
+
 @pytest.mark.parametrize("end", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"])
 def test_a_range_counts_lines_by_any_line_ending(tmp_path, end):
     """Only LF ended a line, so a range past the first line of a CR-only file was
