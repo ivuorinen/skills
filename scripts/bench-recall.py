@@ -437,9 +437,10 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
     # Resolved and contained at grading time, not only at load: the agent under
     # test writes this tree, so it can swap the file for a symlink to an outside
     # copy that still carries the text, and the gate would read as held. A path
-    # that resolves out of the tree counts as removed.
+    # that resolves out of the tree counts as removed. The tree is the one at this
+    # path: resolved too, it was whatever the agent had linked to in its place.
     removed: list[str] = []
-    audited_root = audited_dir.resolve()
+    audited_root = audited_dir.absolute()
     for entry in case.get("must_keep", []):
         try:
             kept = (audited_dir / entry["file"]).resolve()
@@ -563,8 +564,10 @@ def _agent_dir(keep: bool) -> Iterator[Path]:
 
     One that is kept and whose block raised is named on stderr: what the agent had done
     by then is there to be looked at.
+
+    Its path has no link in it, so one that is there later is the agent's.
     """
-    work = Path(tempfile.mkdtemp(prefix=_AGENT_DIR))
+    work = Path(tempfile.mkdtemp(prefix=_AGENT_DIR)).resolve()
     ended = False
     try:
         yield work
@@ -576,8 +579,33 @@ def _agent_dir(keep: bool) -> Iterator[Path]:
             print(f"[info] the copy the run stopped on is in {work}", file=sys.stderr)
 
 
-def _keep(audited: Path, into: Path) -> None:
-    """Link from `into` to a copy whose agent has finished, for `--grade` to find.
+@contextlib.contextmanager
+def _kept_dirs(keep: bool, repeat: int) -> Iterator[list[int | None]]:
+    """For each repetition the open directory its links go to, or None without `keep`.
+
+    Open from before the first agent starts until the last one has ended: a link then
+    goes to the directory made here, whatever an agent has put at its path meanwhile.
+    """
+    if not keep:
+        yield [None] * repeat
+        return
+    kept = Path(tempfile.mkdtemp(prefix="bench-recall-kept-"))
+    opened: list[int | None] = []
+    with contextlib.ExitStack() as closing:
+        closing.callback(
+            print, f"[info] links to the copies whose agent finished: {kept}", file=sys.stderr
+        )
+        for folder in [kept] if repeat == 1 else [kept / f"r{n + 1}" for n in range(repeat)]:
+            folder.mkdir(exist_ok=True)
+            into = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            closing.callback(os.close, into)
+            opened.append(into)
+        yield opened
+
+
+def _keep(audited: Path, into: int) -> None:
+    """Link from the open directory `into` to a copy whose agent has finished, for
+    `--grade` to find.
 
     So a copy with a link is an audit, and nothing beside it has to say so: what did was
     the agent's to change, and an agent is not told of `into`. The copy stays where it
@@ -587,8 +615,7 @@ def _keep(audited: Path, into: Path) -> None:
     A link that cannot be made costs nothing else. The rows are what was paid for.
     """
     try:
-        into.mkdir(exist_ok=True)
-        (into / audited.name).symlink_to(audited)
+        os.symlink(audited, audited.name, dir_fd=into)
     except OSError as exc:
         print(
             f"[warn] {audited.name}: no link to its copy in {audited.parent} could be made "
@@ -1172,7 +1199,8 @@ def _compare_main(args: argparse.Namespace) -> int:
 
 def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
     """Grade the copy of every case under `root`, which may be one `--keep` left there."""
-    if root.resolve().name.startswith(_AGENT_DIR):
+    root = root.resolve()
+    if root.name.startswith(_AGENT_DIR):
         raise RecallError(
             f"{root} is where an agent had its copy, finished or not; name the directory "
             "of links that the run made"
@@ -1185,9 +1213,14 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
                 f"{case['id']}: no audited copy at {audited}; name one that is there with --case"
             )
         if audited.is_symlink():
-            # The store is not read through a link. This one is the run's, and no other
-            # is followed: the next can be one that the agent put where its copy was.
-            audited = audited.parent / audited.readlink()
+            # The store is not read through a link, so the run's own is followed here,
+            # and no other: one in a batch made by hand could lead to any audit, and the
+            # next one can be the agent's, put where its copy was.
+            copy = audited.readlink()
+            own = copy.name == case["id"] and copy.parent.name.startswith(_AGENT_DIR)
+            if not (own and copy.is_absolute()):
+                raise RecallError(f"{audited} is a link that no run made; put the audit there")
+            audited = copy
         rows.append(grade_case(case, audited))
     return rows
 
@@ -1211,11 +1244,17 @@ def _run_all(
     """
     for case in cases:
         _argv(case, agent_cmd, Path(case["dir"]), skill_dir)
-    kept = Path(tempfile.mkdtemp(prefix="bench-recall-kept-")) if keep else None
+    inputs = corpus_digest(cases), skill_digest(skill_dir)
     rows = []
-    try:
-        for rep in range(1, repeat + 1):
+    with _kept_dirs(keep, repeat) as kept:
+        for rep, into in enumerate(kept, 1):
             for case in cases:
+                # Nothing confines an agent to its copies, and the record names these.
+                if (corpus_digest(cases), skill_digest(skill_dir)) != inputs:
+                    raise RecallError(
+                        f"{case['id']}: an agent changed the inputs of this run, which are not "
+                        "those it began with; run it again"
+                    )
                 with (
                     tempfile.TemporaryDirectory(
                         prefix="bench-recall-skill-", ignore_cleanup_errors=True
@@ -1227,11 +1266,8 @@ def _run_all(
                         case, agent_cmd, work, timeout, usage_format=usage_format, skill_dir=own
                     )
                     rows.append(grade_case(case, audited) | run | {"repetition": rep})
-                    if kept:
-                        _keep(audited, kept if repeat == 1 else kept / f"r{rep}")
-    finally:
-        if kept:
-            print(f"[info] links to the copies whose agent finished: {kept}", file=sys.stderr)
+                    if into is not None:
+                        _keep(audited, into)
     return rows
 
 
@@ -1398,11 +1434,23 @@ def _out_problem(out: str) -> str:
     """Why `--out` cannot take this run's record, or "". Checked before any agent runs.
 
     A run that fails writes no record. An older one at the same path would then be
-    compared as if it were this run's.
+    compared as if it were this run's. A link that leads nowhere takes the path too.
+
+    Its directory is made here and a file in it tried, since what is wrong with either
+    was found when the record was written, with the budget of the run spent.
     """
-    if out and Path(out).exists():
-        return f"--out {out} already exists; name a new file, or remove that one"
-    return ""
+    if not out:
+        return ""
+    path = Path(out)
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            os.lstat(path)
+            return f"--out {out} already exists; name a new file, or remove that one"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".bench-recall-"):
+            return ""
+    except OSError as exc:
+        return f"--out {out} cannot be written ({exc.strerror}); name another file"
 
 
 def _run_usage_problem(args: argparse.Namespace) -> str:

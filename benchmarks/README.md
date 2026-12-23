@@ -194,23 +194,25 @@ plugin's checkout only `.claude-plugin/` and `skills/` are copied and digested: 
 no plugin's checkout is copied whole, with whatever its links lead to. An installed
 plugin is a whole checkout, so use `--skill-dir` for a run that will be compared. And
 nothing confines an agent to its copies: one that searches the machine can find this
-repository, and the copies that were kept.
+repository, and the copies that were kept. A run stops when an agent has changed the
+case files or the skill that the later ones would be given.
 
 `--grade` reads the case files and the audited directories where they are, so
 leave both alone while it runs. It takes no `--out`: it cannot tell which corpus
 or settings made the audits it reads, and a record would state its own.
 
-`--out` writes a run record: the digests of the corpus, the skill and the
-command template, the usage format, the timeout, the repeat count, the graded
-rows and the totals. The skill's digest also covers which of its files their owner
-can execute. A row holds the case's id, lens, class and severity floor,
-its grades, counts and model ids, and in `pressure_removed` the path and text of
-each `must_keep` entry the run removed, as the case file states them. The path
-must be a new file, so a run that fails cannot leave an older record to be read
-as its own, and a record another run wrote there meanwhile is not replaced. A
-record that cannot be written is printed to stdout. One appears at the path only
-when it is whole: a run killed before that leaves nothing there, and one killed
-after it leaves the whole record, so a rerun needs a new path.
+`--out` writes a run record: the digests of the corpus, the skill and the command
+template, the usage format, the timeout, the repeat count, the graded rows and the
+totals. The skill's digest also covers which of its files their owner can execute. A
+row holds the case's id, lens, class and severity floor, its grades, counts and
+model ids, and in `pressure_removed` the path and text of each `must_keep` entry the
+run removed, as the case file states them. The path must be a new file, so a run
+that fails cannot leave an older record to be read as its own, and a record another
+run wrote there meanwhile is not replaced. A path that cannot take a file is refused
+before any agent runs. A record that still cannot be written is printed to stdout.
+One appears at the path only when it is whole: a run killed before that leaves
+nothing there, and one killed after it leaves the whole record, so a rerun needs a
+new path.
 
 `--keep` leaves each copy where its agent had it, in a `bench-recall-agent-*`
 directory under the system's temporary directory. Once the agent has finished, the run
@@ -225,7 +227,8 @@ A run stops on a copy when its agent fails or times out, or when the run itself 
 stopped. That copy gets no link, and `--grade` refuses every `bench-recall-agent-*`
 directory: run that case again. The run names the directory on stderr, or removes it
 without `--keep`. One that was killed does neither. An audit made by hand is graded from
-any other directory that holds it as `<case-id>/`.
+any other directory that holds it as `<case-id>/`. A link there is refused unless a run
+made it.
 
 The copies hold no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:
