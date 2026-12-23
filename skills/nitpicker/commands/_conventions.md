@@ -101,10 +101,14 @@ Severity reflects actual risk, never preference.
   stopped or may still be at work on them, and the list cannot say which. At the
   run's first tracker read, look for the open tasks whose `metadata.run` names this
   run's command and target (`execute-plan` goes by `metadata.plan`). Where they are
-  of several runs, take those of the one that began last. Read each whole with
-  `np_task_get`, which updating or linking another session's task needs anyway, and
-  take it over instead of seeding that step again. Go on under that run's
-  `metadata.run`, and give it to each step still to be seeded. A `completed` task with
+  of several runs, look only at those of the one that began last. Read each whole with
+  `np_task_get`, which updating or linking another session's task needs anyway. Then
+  ask the user whether that run has stopped, naming when it began and when it last
+  updated a task, unless the request says so already. If it is still at work, or there
+  is nobody to ask, leave its tasks as they are and seed every step anew: what it did
+  is in the tree. If it has stopped, take each of them over instead of seeding that
+  step again. Go on under that run's `metadata.run`, and give it to each step still to
+  be seeded. A `completed` task with
   the same one is a step that run had closed, so do not seed that step again either:
   read the task and let its result stand, reported as the earlier session's. Take it
   over like an open one only where what it covers has changed since its `updated`, by
