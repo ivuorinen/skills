@@ -48,6 +48,9 @@ FILE_NAME = "tasks.json"
 # kept however old it is: it is the record of unfinished work.
 RETENTION = timedelta(days=7)
 GIT_TIMEOUT = 10
+# A larger file is not read. Each listing reads every file an open task is anchored to,
+# for every session on the project.
+_MAX_BYTES = 4 * 2**20
 # Inherited from a parent git process (a hook, `git rebase -x`), these point
 # discovery at that process's repository instead of the project root.
 _DISCOVERY_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")
@@ -300,10 +303,11 @@ def _prune(state: State) -> None:
 
 
 class Store:
-    """One task list: the file at `path`, or this process's memory when it is None."""
+    """One task list as `session` uses it: the file at `path`, or memory when it is None."""
 
-    def __init__(self, path: Path | None) -> None:
+    def __init__(self, path: Path | None, session: str) -> None:
         self.path = path
+        self.session = session
         # The name of the next list this process starts. Every list counts ids from
         # 1, so an id alone does not say which task it is once there has been a second.
         self._list_id = secrets.token_hex(4)
@@ -357,12 +361,20 @@ class Store:
 
         A task this process makes here, or had `seen` before, is still `seen`
         after: the change is its own. One it had not seen stays that way.
+
+        Every row that changed here and that another session made or updated loses its
+        `session`. Found by comparing, not by each change saying so: a link, a deletion
+        and `_prune` all write to rows no caller named.
         """
         with findings.store_lock(self.path.parent) if self.path else contextlib.nullcontext():
             state = self.read()
-            unseen = {tid for tid, task in state["tasks"].items() if not self.seen(task)}
+            before = {tid: _version(task) for tid, task in state["tasks"].items()}
+            unseen = {tid for tid, version in before.items() if self._seen.get(tid) != version}
             yield state
             _prune(state)
+            for tid, task in state["tasks"].items():
+                if task["session"] != self.session and _version(task) != before.get(tid):
+                    task["session"] = ""
             if self.path is None:
                 self._memory = state
             else:
@@ -373,6 +385,15 @@ class Store:
         for tid, task in state["tasks"].items():
             if tid not in unseen:
                 self.saw(task)
+
+
+def expect(state: State, list_id: str | None) -> None:
+    """A ValueError when `list_id` is given and names another list than `state`."""
+    if list_id not in (None, state["list_id"]):
+        raise ValueError(
+            f"this server is on list {state['list_id']!r}, where an id from list "
+            f"{list_id!r} names another task"
+        )
 
 
 def find(state: State, tid: str) -> dict:
@@ -391,14 +412,12 @@ def add(
     active_form: str = "",
     metadata: dict | None = None,
     status: str = "pending",
-    anchors: list[str] | None = None,
-    root: Path | None = None,
+    anchors: list[dict] | None = None,
     origin: str = "task",
 ) -> dict:
     """Store a task under the next id and return it. Ids are never reused.
 
-    `anchors` are already normalised by `anchors()`; each is fingerprinted
-    against `root` here.
+    `anchors` is what `anchors()` returned.
     """
     stamp = now()
     task = {
@@ -414,7 +433,7 @@ def add(
         "created": stamp,
         "updated": stamp,
         "session": session,
-        "anchors": _fingerprinted(root, anchors or []),
+        "anchors": anchors or [],
         "origin": origin,
         "authors": dict.fromkeys(AUTHORED, session),
     }
@@ -423,19 +442,13 @@ def add(
     return task
 
 
-def edit(
-    task: dict,
-    session: str,
-    changes: dict,
-    root: Path | None,
-    anchors: list[str] | None = None,
-) -> None:
+def edit(task: dict, session: str, changes: dict, anchors: list[dict] | None = None) -> None:
     """Apply `changes` to `task`, as `session`.
 
-    `anchors` replaces the list when given, and only then is the tree fingerprinted:
-    sending them is how a caller says it has checked the files. Fingerprinted on every
-    update, a task given a new owner read `current` to the next run, and nobody had
-    looked at what had changed.
+    `anchors`, as `anchors()` returned it, replaces the list when given. Nothing else
+    renews a fingerprint: sending them is how a caller says it has checked the files.
+    Fingerprinted on every update, a task given a new owner read `current` to the next
+    run, and nobody had looked at what had changed.
     """
     for key, value in changes.items():
         if key in TEXT_FIELDS:
@@ -443,27 +456,25 @@ def edit(
             task["authors"][key] = session
         task[key] = value
     if anchors is not None:
-        task["anchors"], task["authors"]["anchors"] = _fingerprinted(root, anchors), session
+        task["anchors"], task["authors"]["anchors"] = anchors, session
     task["updated"] = now()
-    if task["session"] != session:
-        task["session"] = ""
 
 
-_NO_ROOT = "anchors need a project root, and this server has none: leave them out"
+def anchors(root: Path | None, given: list[str]) -> list[dict]:
+    """Each of `given` as it is stored, with the fingerprint of what is there now.
 
-
-def anchors(root: Path | None, given: list[str]) -> list[str]:
-    """Each of `given` as a stored anchor: inside `root`, relative to it, range in order.
-
-    A ValueError names the first one that is not. A file that does not exist yet is
+    It reads the files, so call it before the list is locked. An anchor is a path
+    inside `root`, relative to it, with any range in order: a ValueError names the
+    first one that is not. A file that does not exist yet is
     a valid anchor, fingerprinted `absent`, so creating it later reads as a change,
     unless redaction would change its name.
     """
     if not given:
         return []
     if root is None:
-        raise ValueError(_NO_ROOT)
-    return [_anchor(root, text) for text in given]
+        raise ValueError("anchors need a project root, and this server has none: leave them out")
+    names = [_anchor(root, text) for text in given]
+    return [{"anchor": name, "fingerprint": fingerprint(root, name)} for name in names]
 
 
 def _real(path: Path) -> Path:
@@ -541,7 +552,8 @@ def fingerprint(root: Path, anchor: str) -> str:
 
     Absent is a file that is not there, or a range past its end. Unreadable is
     what is there and was not read: a file this process may not open, anything that
-    is not a regular file, a link loop, and a path that now resolves outside `root`.
+    is not a regular file or is over `_MAX_BYTES`, a link loop, and a path that now
+    resolves outside `root`.
     A link planted after the anchor was stored is never followed out of the
     project, so a file swapped for one reads as a change. Unreadable too is every
     file where `_beneath` cannot walk (Windows).
@@ -554,7 +566,8 @@ def fingerprint(root: Path, anchor: str) -> str:
         return UNREADABLE
     try:
         with open(path.relative_to(root), "rb", opener=partial(_beneath, root)) as f:
-            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            found = os.fstat(f.fileno())
+            if not stat.S_ISREG(found.st_mode) or found.st_size > _MAX_BYTES:
                 return UNREADABLE
             if match["start"] is None:
                 return hashlib.file_digest(f, "sha256").hexdigest()
@@ -563,14 +576,6 @@ def fingerprint(root: Path, anchor: str) -> str:
         return ABSENT
     except OSError:
         return UNREADABLE
-
-
-def _fingerprinted(root: Path | None, names: list[str]) -> list[dict]:
-    if not names:
-        return []
-    if root is None:
-        raise ValueError(_NO_ROOT)
-    return [{"anchor": name, "fingerprint": fingerprint(root, name)} for name in names]
 
 
 def validation(task: dict, root: Path | None, session: str) -> str:

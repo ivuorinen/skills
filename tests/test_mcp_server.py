@@ -2178,6 +2178,25 @@ def test_the_list_after_a_deleted_one_has_a_list_id_of_its_own(tmp_path):
     assert (first["task"]["id"], second["task"]["id"]) == ("1", "2")
 
 
+@pytest.mark.parametrize("change", [{"status": "deleted"}, {"status": "completed"}])
+def test_an_update_for_a_list_that_is_gone_is_refused(tmp_path, change):
+    """The id named a task of the next list as well, and once that one had been read,
+    an update still meant for the first list closed or deleted it."""
+    tasks_file = _git_repo(tmp_path)
+    ours = _structured(_call(_load(), "np_task_create", {"subject": "ours"}))
+    tasks_file.unlink()
+    mod = _load()
+    theirs = _structured(_call(mod, "np_task_create", {"subject": "theirs"}))
+    assert ours["task"]["id"] == theirs["task"]["id"]
+    late = {"task_id": ours["task"]["id"], "list_id": ours["list_id"]} | change
+    refused = _call(mod, "np_task_update", late)
+    assert refused["isError"] is True
+    assert f"this server is on list '{theirs['list_id']}'" in refused["content"][0]["text"]
+    (row,) = _structured(_call(mod, "np_task_list", {}))["tasks"]
+    assert row["status"] == "pending"
+    _structured(_call(mod, "np_task_update", late | {"list_id": theirs["list_id"]}))
+
+
 def test_both_registered_servers_share_one_task_list(tmp_path):
     """The project-scope and plugin-scope registrations are two processes; each
     used to hold its own list, so a run tracked in one was invisible to the other."""
@@ -2187,6 +2206,48 @@ def test_both_registered_servers_share_one_task_list(tmp_path):
     b = _create(plugin, "from the plugin server")
     for server in (project, plugin):
         assert [t["id"] for t in _structured(_call(server, "np_task_list", {}))["tasks"]] == [a, b]
+
+
+def test_a_link_another_server_adds_ends_current(tmp_path):
+    """`current` without anchors says that no other server has updated the task. A link
+    is written to both rows, and only the one it was sent for was counted."""
+    _git_repo(tmp_path)
+    mine, other = _load(), _load()
+    step = _create(mine, "step")
+    assert _validation(mine, step) == "current"
+    _structured(_call(other, "np_task_get", {"task_id": step}))
+    link = {"task_id": _create(other, "theirs"), "add_blocks": [step]}
+    _structured(_call(other, "np_task_update", link))
+    assert _validation(mine, step) == "unverified"
+
+
+@pytest.mark.parametrize("removed", ["deleted", "todo-replaced", "expired"])
+def test_a_link_another_server_removes_ends_current(tmp_path, removed):
+    """Removing a task changes each row linked to it, which no update names."""
+    tasks_file = _git_repo(tmp_path)
+    mine, other = _load(), _load()
+    if removed == "todo-replaced":
+        blocker = _structured(_call(other, "np_todo_write", _todos("theirs")))["tasks"][0]["id"]
+        _structured(_call(mine, "np_task_get", {"task_id": blocker}))
+    else:
+        blocker = _create(mine, "first")
+    step = _create(mine, "second")
+    link = {"task_id": blocker, "add_blocks": [step], "status": "completed"}
+    _structured(_call(mine, "np_task_update", link))
+    assert _validation(mine, step) == "current"
+    if removed == "expired":
+        stored = json.loads(tasks_file.read_text(encoding="utf-8"))
+        stored["tasks"][0]["updated"] = "2020-01-01T00:00:00+00:00"
+        tasks_file.write_text(json.dumps(stored), encoding="utf-8")
+        _create(other, "unrelated")
+    else:
+        _structured(_call(other, "np_task_get", {"task_id": blocker}))
+        delete = ("np_task_update", {"task_id": blocker, "status": "deleted"})
+        _structured(
+            _call(other, *(delete if removed == "deleted" else ("np_todo_write", _todos("again"))))
+        )
+    task = _structured(_call(mine, "np_task_get", {"task_id": step}))["task"]
+    assert (task["blocked_by"], task["validation"]) == ([], "unverified")
 
 
 def test_a_task_another_session_changed_is_read_before_it_is_updated(tmp_path):
@@ -2411,6 +2472,36 @@ def test_an_edited_anchor_makes_its_task_stale_until_its_anchors_are_sent_again(
 
     replaced = _structured(_call(mod, "np_task_update", {"task_id": tid, "anchors": ["b.py"]}))
     assert replaced["task"]["anchors"] == ["b.py"]
+
+
+def test_a_task_takes_a_limited_number_of_anchors(tmp_path):
+    mod = _load()
+    names = [f"{n}.py" for n in range(51)]
+    refused = _call(mod, "np_task_create", {"subject": "s", "anchors": names})
+    assert refused["isError"] is True
+    assert "anchors must hold at most 50 item(s), got 51" in refused["content"][0]["text"]
+    tid = _create(mod, "s", anchors=names[:50])
+    refused = _call(mod, "np_task_update", {"task_id": tid, "anchors": names})
+    assert refused["isError"] is True
+
+
+def test_the_anchored_files_are_read_before_the_list_is_locked(tmp_path, monkeypatch):
+    """Read under the lock, a slow one held up every other session's write."""
+    tasks_file = _git_repo(tmp_path)
+    mod = _load()
+    store = mod.task_store
+    monkeypatch.setattr(store.findings, "_LOCK_TIMEOUT", 0.0)
+    real, read = store.fingerprint, []
+
+    def fingerprint(root, anchor):
+        with store.findings.store_lock(tasks_file.parent):  # refused while it is held
+            read.append(anchor)
+        return real(root, anchor)
+
+    monkeypatch.setattr(store, "fingerprint", fingerprint)
+    tid = _create(mod, "s", anchors=["a.py"])
+    _structured(_call(mod, "np_task_update", {"task_id": tid, "anchors": ["b.py"]}))
+    assert set(read) == {"a.py", "b.py"}
 
 
 def test_a_range_anchor_moves_only_with_its_own_lines(tmp_path):

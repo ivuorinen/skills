@@ -53,9 +53,10 @@ Severity reflects actual risk, never preference.
   when seeding, and the id of each entry an earlier session left that this run
   works on, with their `list_id`, and read back exactly those: in an answer with
   another `list_id` they name other tasks, so count this run's steps as open and
-  seed them again. The nitpicker list belongs to the project's git dir, not
-  to the run, so a concurrent run's entries and an earlier session's open tasks
-  sit beside yours — an unscoped readback either blocks on work that is not
+  seed them again. Send that `list_id` with each `np_task_update` too, which then
+  refuses to change another list's task. The nitpicker list belongs to the
+  project's git dir, not to the run, so a concurrent run's entries and an earlier
+  session's open tasks sit beside yours — an unscoped readback either blocks on work that is not
   this run's or passes on it.
   Deleting a step does not close it: one of those entries that this run
   removed with `np_task_update` `status: deleted` while `pending` or

@@ -156,14 +156,14 @@ def test_an_inherited_git_dir_does_not_redirect_the_list(tmp_path, monkeypatch):
 
 def test_a_restart_returns_every_task_and_continues_the_ids(tmp_path):
     path = _path(tmp_path)
-    first = task_store.Store(path)
+    first = task_store.Store(path, "s")
     with first.transaction() as state:
         kept = task_store.add(state, "s1", "one")
         dropped = task_store.add(state, "s1", "two")
     with first.transaction() as state:
         task_store.delete(state, task_store.find(state, dropped["id"]))
 
-    restarted = task_store.Store(path)
+    restarted = task_store.Store(path, "s")
     assert restarted.persistent is True
     assert [*restarted.read()["tasks"]] == [kept["id"]]
     with restarted.transaction() as state:
@@ -177,7 +177,7 @@ def test_a_deleted_file_does_not_hand_out_an_id_again(tmp_path):
     """Deleting it is the repair the error offers. Counting from 1 again gave an id
     the caller still held to a different task."""
     path = _path(tmp_path)
-    store = task_store.Store(path)
+    store = task_store.Store(path, "s")
     with store.transaction() as state:
         task_store.add(state, "s", "one")
         task_store.add(state, "s", "two")
@@ -186,7 +186,7 @@ def test_a_deleted_file_does_not_hand_out_an_id_again(tmp_path):
     with store.transaction() as state:
         assert task_store.add(state, "s", "three")["id"] == "3"
     # A process that has only read the list remembers its ids as well.
-    reader = task_store.Store(path)
+    reader = task_store.Store(path, "s")
     reader.read()
     path.unlink()
     with reader.transaction() as state:
@@ -195,7 +195,7 @@ def test_a_deleted_file_does_not_hand_out_an_id_again(tmp_path):
 
 def test_two_stores_writing_in_turn_keep_both_writes(tmp_path):
     path = _path(tmp_path)
-    project, plugin = task_store.Store(path), task_store.Store(path)
+    project, plugin = task_store.Store(path, "s"), task_store.Store(path, "s")
     with project.transaction() as state:
         task_store.add(state, "project", "from the project server")
     with plugin.transaction() as state:
@@ -219,7 +219,7 @@ def _add_then_fail(store) -> None:
 
 @pytest.mark.parametrize("persistent", [True, False])
 def test_a_failed_transaction_writes_nothing(tmp_path, persistent):
-    store = task_store.Store(_path(tmp_path) if persistent else None)
+    store = task_store.Store(_path(tmp_path) if persistent else None, "s")
     with store.transaction() as state:
         task_store.add(state, "s", "kept")
     before = store.read()
@@ -229,7 +229,7 @@ def test_a_failed_transaction_writes_nothing(tmp_path, persistent):
 
 
 def test_a_memory_read_is_a_copy():
-    store = task_store.Store(None)
+    store = task_store.Store(None, "s")
     assert store.persistent is False
     store.read()["tasks"]["1"] = _record()
     assert store.read()["tasks"] == {}
@@ -364,7 +364,7 @@ def test_a_malformed_file_is_an_error_and_is_never_overwritten(tmp_path, content
     path = _path(tmp_path)
     path.parent.mkdir(parents=True)
     path.write_bytes(content)
-    store = task_store.Store(path)
+    store = task_store.Store(path, "s")
     with pytest.raises(task_store.TaskStoreError, match="left as it is") as read:
         store.read()
     assert str(path) in str(read.value)
@@ -377,7 +377,7 @@ def test_an_unreadable_file_is_an_error(tmp_path):
     path = _path(tmp_path)
     path.mkdir(parents=True)  # a directory where the file should be
     with pytest.raises(task_store.TaskStoreError, match="cannot read the task list"):
-        task_store.Store(path).read()
+        task_store.Store(path, "s").read()
 
 
 @pytest.mark.parametrize("linked", ["file", "directory"])
@@ -392,7 +392,7 @@ def test_a_symlinked_list_is_refused(tmp_path, linked):
         path.symlink_to(elsewhere / "tasks.json")
     else:
         path.parent.symlink_to(elsewhere, target_is_directory=True)
-    store = task_store.Store(path)
+    store = task_store.Store(path, "s")
     with pytest.raises(task_store.TaskStoreError, match="is a symlink"):
         store.read()
     # The store lock refuses the linked directory before the read does.
@@ -412,7 +412,7 @@ def test_a_pipe_in_place_of_the_list_or_its_lock_is_refused(tmp_path, piped):
 
     def write() -> None:
         try:
-            _add_then_fail(task_store.Store(path))
+            _add_then_fail(task_store.Store(path, "s"))
         except Exception as exc:
             raised.append(str(exc))
 
@@ -434,7 +434,7 @@ def test_a_pipe_that_something_reads_is_no_lock_either(tmp_path):
     reader = os.open(lock, os.O_RDONLY | os.O_NONBLOCK)
     try:
         with pytest.raises(task_store.findings.FindingError, match="not a regular file"):
-            _add_then_fail(task_store.Store(path))
+            _add_then_fail(task_store.Store(path, "s"))
     finally:
         os.close(reader)
 
@@ -454,7 +454,7 @@ def test_retention_drops_an_old_completed_task_and_keeps_an_old_open_one(tmp_pat
             _record("3", status="completed", updated=recent),
         ],
     )
-    store = task_store.Store(path)
+    store = task_store.Store(path, "s")
     with store.transaction():
         pass
     tasks = store.read()["tasks"]
@@ -468,7 +468,7 @@ def test_a_link_dropped_with_an_expired_task_is_a_change(tmp_path):
     old = (datetime.now(UTC) - task_store.RETENTION - timedelta(hours=1)).isoformat()
     expired = _record("1", status="completed", updated=old, blocks=["2"])
     _write(path, [expired, _record("2", blocked_by=["1"])])
-    mine, other = task_store.Store(path), task_store.Store(path)
+    mine, other = task_store.Store(path, "s"), task_store.Store(path, "s")
     mine.saw(mine.read()["tasks"]["2"])
     assert mine.seen(mine.read()["tasks"]["2"])
     with other.transaction():
@@ -479,7 +479,7 @@ def test_a_link_dropped_with_an_expired_task_is_a_change(tmp_path):
 def test_text_is_redacted_before_it_is_stored(tmp_path):
     token = "gh" + "p_" + "A" * 36
     path = _path(tmp_path)
-    store = task_store.Store(path)
+    store = task_store.Store(path, "s")
     with store.transaction() as state:
         task = task_store.add(
             state,
@@ -488,7 +488,7 @@ def test_text_is_redacted_before_it_is_stored(tmp_path):
             description=f"found {token}",
             metadata={"closed": f"leaked {token}", token: [{"n": 3, token: token}]},
         )
-        task_store.edit(task, "s2", {"owner": f"by {token}", "status": "in_progress"}, None)
+        task_store.edit(task, "s2", {"owner": f"by {token}", "status": "in_progress"})
     stored = path.read_text(encoding="utf-8")
     assert token not in stored
     task = store.read()["tasks"][task["id"]]
@@ -512,8 +512,8 @@ def test_a_file_swapped_for_a_link_out_of_the_project_reads_as_changed(tmp_path)
     root.mkdir()
     (root / "app.py").write_text("x\n", encoding="utf-8")
     outside.write_text("x\n", encoding="utf-8")
-    (name,) = task_store.anchors(root, ["app.py"])
-    before = task_store.fingerprint(root, name)
+    (stored,) = task_store.anchors(root, ["app.py"])
+    name, before = stored["anchor"], stored["fingerprint"]
     (root / "app.py").unlink()
     (root / "app.py").symlink_to(outside)
     assert before not in (task_store.ABSENT, task_store.UNREADABLE)
@@ -552,7 +552,7 @@ def test_without_directory_descriptors_no_anchor_is_opened_or_vouched_for(tmp_pa
     (tmp_path / "app.py").write_text("x\n", encoding="utf-8")
     monkeypatch.setattr(task_store.os, "supports_dir_fd", set())
     state = {"next_id": 1, "tasks": {}}
-    task = task_store.add(state, "s", "t", anchors=["app.py"], root=tmp_path)
+    task = task_store.add(state, "s", "t", anchors=task_store.anchors(tmp_path, ["app.py"]))
     assert task["anchors"] == [{"anchor": "app.py", "fingerprint": task_store.UNREADABLE}]
     assert task_store.validation(task, tmp_path, "s") == "unverified"
 
@@ -564,10 +564,10 @@ def test_a_link_pointed_at_another_file_reads_as_changed(tmp_path):
     (tmp_path / "b.py").write_text("b\n", encoding="utf-8")
     link = tmp_path / "alias.py"
     link.symlink_to("a.py")
-    names = task_store.anchors(tmp_path, ["./alias.py:1-1"])
-    assert names == ["alias.py:1-1"]
+    anchors = task_store.anchors(tmp_path, ["./alias.py:1-1"])
+    assert [a["anchor"] for a in anchors] == ["alias.py:1-1"]
     state = {"next_id": 1, "tasks": {}}
-    task = task_store.add(state, "s", "t", anchors=names, root=tmp_path)
+    task = task_store.add(state, "s", "t", anchors=anchors)
     assert task_store.validation(task, tmp_path, "s") == "current"
     link.unlink()
     link.symlink_to("b.py")
@@ -581,14 +581,13 @@ def test_a_link_turned_into_a_loop_reads_as_changed(tmp_path):
     link = tmp_path / "alias.py"
     link.symlink_to("a.py")
     state = {"next_id": 1, "tasks": {}}
-    names = task_store.anchors(tmp_path, ["alias.py"])
-    task = task_store.add(state, "s", "t", anchors=names, root=tmp_path)
+    task = task_store.add(state, "s", "t", anchors=task_store.anchors(tmp_path, ["alias.py"]))
     link.unlink()
     link.symlink_to("alias.py")
     assert task_store.validation(task, tmp_path, "s") == "stale"
     # The loop itself can be anchored, and is then vouched for by nothing.
-    assert task_store.anchors(tmp_path, ["alias.py"]) == names
-    assert task_store.fingerprint(tmp_path, "alias.py") == task_store.UNREADABLE
+    looped = {"anchor": "alias.py", "fingerprint": task_store.UNREADABLE}
+    assert task_store.anchors(tmp_path, ["alias.py"]) == [looped]
 
 
 @pytest.mark.parametrize("given", ["ln/../f.py", "../back/f.py", "x/../f.py", "x/.."])
@@ -616,7 +615,8 @@ def test_an_anchor_name_redaction_would_change_must_be_a_file_that_exists(tmp_pa
     # The tree already holds the name of a file in it, and this one is an ordinary name.
     unit = "getty@tty1.service"
     (tmp_path / unit).write_text("[Unit]\n", encoding="utf-8")
-    assert task_store.anchors(tmp_path, [unit, "logo@2x.png"]) == [unit, "logo@2x.png"]
+    kept = task_store.anchors(tmp_path, [unit, "logo@2x.png"])
+    assert [a["anchor"] for a in kept] == [unit, "logo@2x.png"]
 
 
 def test_a_directory_is_no_file_and_is_never_vouched_for(tmp_path):
@@ -624,7 +624,7 @@ def test_a_directory_is_no_file_and_is_never_vouched_for(tmp_path):
     whatever changed in it."""
     (tmp_path / "pkg").mkdir()
     state = {"next_id": 1, "tasks": {}}
-    task = task_store.add(state, "s", "t", anchors=["pkg"], root=tmp_path)
+    task = task_store.add(state, "s", "t", anchors=task_store.anchors(tmp_path, ["pkg"]))
     assert task_store.validation(task, tmp_path, "s") == "unverified"
     for name in ("pkg", ".", ""):
         assert task_store.fingerprint(tmp_path, name) == task_store.UNREADABLE
@@ -635,13 +635,13 @@ def test_a_file_that_cannot_be_read_is_told_from_one_that_is_not_there(tmp_path)
     """Both were `absent`, so a planned file that was written since, and could not
     be opened, left its task `current`."""
     state = {"next_id": 1, "tasks": {}}
-    task = task_store.add(state, "s", "t", anchors=["app.py"], root=tmp_path)
+    task = task_store.add(state, "s", "t", anchors=task_store.anchors(tmp_path, ["app.py"]))
     assert task_store.validation(task, tmp_path, "s") == "current"
     target = tmp_path / "app.py"
     target.write_text("x\n", encoding="utf-8")
     target.chmod(0)
     assert task_store.validation(task, tmp_path, "s") == "stale"
-    task_store.edit(task, "s", {}, tmp_path, ["app.py"])
+    task_store.edit(task, "s", {}, task_store.anchors(tmp_path, ["app.py"]))
     assert task["anchors"] == [{"anchor": "app.py", "fingerprint": task_store.UNREADABLE}]
     assert task_store.validation(task, tmp_path, "s") == "unverified"
     target.chmod(0o644)
@@ -681,6 +681,19 @@ def test_a_pipe_in_place_of_a_file_is_unreadable_and_is_not_waited_on(tmp_path, 
     assert found == [task_store.UNREADABLE]
 
 
+@pytest.mark.parametrize("anchor", ["big.log", "big.log:1-1"])
+def test_a_file_over_the_limit_is_not_read(tmp_path, anchor):
+    """Every listing reads each file an open task is anchored to. One huge file held up
+    every session on the project, and a restart did not end it."""
+    limit = 4 * 2**20
+    with (tmp_path / "big.log").open("wb") as f:
+        f.truncate(limit)
+    assert task_store.fingerprint(tmp_path, anchor) == hashlib.sha256(bytes(limit)).hexdigest()
+    with (tmp_path / "big.log").open("ab") as f:
+        f.truncate(limit + 1)
+    assert task_store.fingerprint(tmp_path, anchor) == task_store.UNREADABLE
+
+
 @pytest.mark.parametrize("end", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"])
 def test_a_range_counts_lines_by_any_line_ending(tmp_path, end):
     """Only LF ended a line, so a range past the first line of a CR-only file was
@@ -699,12 +712,10 @@ def test_anchors_need_a_root():
     assert task_store.anchors(None, []) == []
     with pytest.raises(ValueError, match="anchors need a project root"):
         task_store.anchors(None, ["app.py"])
-    with pytest.raises(ValueError, match="anchors need a project root"):
-        task_store.add({"next_id": 1, "tasks": {}}, "s", "t", anchors=["app.py"])
 
 
 def test_an_anchored_task_without_a_root_to_check_it_against_is_unverified(tmp_path):
     state = {"next_id": 1, "tasks": {}}
-    task = task_store.add(state, "s", "t", anchors=["app.py"], root=tmp_path)
+    task = task_store.add(state, "s", "t", anchors=task_store.anchors(tmp_path, ["app.py"]))
     assert task_store.validation(task, tmp_path, "s") == "current"
     assert task_store.validation(task, None, "s") == "unverified"
