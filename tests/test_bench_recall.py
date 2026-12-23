@@ -1342,6 +1342,31 @@ def test_an_agent_is_given_no_open_file_of_the_run(tmp_path, monkeypatch):
     assert sorted(Path("/dev/fd").iterdir()) == before
 
 
+def test_an_agent_is_not_led_to_another_repository(tmp_path, monkeypatch):
+    """The plugin's server files findings where `CLAUDE_PROJECT_DIR` says, and its packer
+    lists what git does. Where the shell of the run had set one of these, a defect that the
+    agent had found was graded as missed."""
+    other = {"CLAUDE_PROJECT_DIR", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"}
+    for name in {*other, "CLAUDE_CONFIG_DIR"}:
+        monkeypatch.setenv(name, str(tmp_path))
+    names, seen = {*os.environ}, []
+    plain = _mod.subprocess.run
+
+    def spy(argv, **kwargs):
+        done = plain(argv, **kwargs)
+        seen.extend(done.stdout.splitlines())
+        return done
+
+    monkeypatch.setattr(_mod.subprocess, "run", spy)
+    # Names alone: a value can be a token, and a test that fails prints what it compared.
+    told = "import os; print(*os.environ, sep=chr(10))"
+    _mod._run_all([_corpus_case(tmp_path)], f"{sys.executable} -c '{told}'", keep=False)
+    assert other & {*seen} == set()
+    # It signs in with what is there, so all else is passed on.
+    assert {"CLAUDE_CONFIG_DIR", "PATH"} <= {*seen}
+    assert {*os.environ} == names
+
+
 def test_a_temporary_directory_behind_a_link_is_no_other_tree(tmp_path, monkeypatch, capsys):
     """It is one on macOS, and the user can name one that is. What the run names is graded
     as it is named."""
@@ -1576,14 +1601,62 @@ def test_copies_that_cannot_be_linked_to_cost_no_row(tmp_path, monkeypatch, caps
     assert f"repetition 1: no links to its copies (No space left on device): {left / 'c'}" in said
 
 
-def test_a_copy_its_agent_removed_is_no_audit(tmp_path, monkeypatch):
-    case = _corpus_case(tmp_path)
-    _agent_that_does(monkeypatch, tmp_path, shutil.rmtree)
-    (row,) = _mod._run_all([case], "agent", keep=True)
+@pytest.mark.parametrize("gone", ["the copy", "its directory", "its directory, for a file"])
+def test_a_copy_its_agent_removed_gets_no_link(tmp_path, monkeypatch, capsys, gone):
+    """It was named as finished, with a link that led nowhere, as if it could be graded
+    again."""
+    cases = [_corpus_case(tmp_path, name) for name in ("c", "d")]
+
+    def act(copy: Path) -> None:
+        if copy.name == "c":
+            shutil.rmtree(copy if gone == "the copy" else copy.parent)
+        if copy.name == "c" and gone == "its directory, for a file":
+            copy.parent.write_text("", encoding="utf-8")
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    (row,) = _mod._run_all(cases[:1], "agent", keep=True)
     assert row["store_missing"] is True
+    left = "[info] repetition 1: the agent of c finished, and left no copy to grade again\n"
+    assert capsys.readouterr().err == left
+    assert [*tmp_path.glob("bench-recall-kept-*")] == []
+    assert [row["id"] for row in _mod._run_all(cases, "agent", keep=True)] == ["c", "d"]
     (kept,) = tmp_path.glob("bench-recall-kept-*")
+    assert [p.name for p in kept.iterdir()] == ["d"]
     with pytest.raises(_mod.RecallError, match="c: no audited copy"):
-        _mod._grade_dir([case], kept)
+        _mod._grade_dir(cases, kept)
+    assert [row["id"] for row in _mod._grade_dir(cases[1:], kept)] == ["d"]
+
+
+@pytest.mark.parametrize("left", ["a directory", "a file", "a link to nothing"])
+def test_what_an_agent_left_where_the_mark_goes_is_moved_aside(tmp_path, monkeypatch, capsys, left):
+    """A directory there was taken for the mark by the run, which named the copy as
+    finished, and not by `--grade`, which refused it."""
+    case = _corpus_case(tmp_path)
+
+    def act(copy: Path) -> None:
+        _audited(copy.parent, {})
+        mark = _mod._mark(copy)
+        if left == "a directory":
+            mark.mkdir()
+            (mark / "notes").write_text("n", encoding="utf-8")
+            mark.chmod(0o500)
+        elif left == "a file":
+            mark.write_text("n", encoding="utf-8")
+        else:
+            mark.symlink_to(tmp_path / "nowhere")
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    (row,) = _mod._run_all([case], "agent", keep=True)
+    (kept,) = tmp_path.glob("bench-recall-kept-*")
+    (again,) = _mod._grade_dir([case], kept)
+    assert (row["found"], again["found"]) == (True, True)
+    assert "will refuse" not in capsys.readouterr().err
+    assert not (tmp_path / "nowhere").exists(), "the mark is made through no link"
+    (aside,) = tmp_path.glob("bench-recall-agent-*/agent-*")
+    assert aside.is_symlink() or "n" in {
+        p.read_text(encoding="utf-8") for p in (aside, aside / "notes") if p.is_file()
+    }
+    aside.is_dir() and aside.chmod(0o700)
 
 
 def test_an_id_as_long_as_a_file_name_can_be_is_run_and_graded(tmp_path, monkeypatch):

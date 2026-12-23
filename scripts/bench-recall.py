@@ -620,18 +620,30 @@ def _mark(copy: Path) -> Path:
     return copy.with_name("done" if copy.name.casefold() == "finished" else "finished")
 
 
-def _finish(rep: int, copy: Path) -> None:
-    """Mark a kept copy as one whose agent finished, and name it on stderr.
+def _finish(rep: int, copy: Path) -> bool:
+    """Mark a kept copy as one whose agent finished, and name it on stderr. False if the
+    agent removed it: its row stands, and there is nothing to grade again.
 
     `--grade` reads the mark. It tells what a run left from a mistake, and not from an
-    agent that lies: that one has the rights to make a mark too.
+    agent that lies: that one has the rights to make a mark too. Anything the agent left at
+    that path is moved aside, in the same directory, since one that cannot be written to
+    can be moved nowhere else.
     """
-    said = f"[info] repetition {rep}: the agent of {copy.name} finished: {copy}"
-    try:
-        _mark(copy).touch()
-    except OSError as exc:
-        said += f" (--grade will refuse it: {exc.strerror})"
+    said = f"[info] repetition {rep}: the agent of {copy.name} finished"
+    there = copy.is_dir()
+    if there:
+        said += f": {copy}"
+        mark = _mark(copy)
+        try:
+            if os.path.lexists(mark):
+                mark.rename(mark.with_name(f"agent-{os.urandom(8).hex()}"))
+            mark.touch()
+        except OSError as exc:
+            said += f" (--grade will refuse it: {exc.strerror})"
+    else:
+        said += ", and left no copy to grade again"
     print(said, file=sys.stderr)
+    return there
 
 
 def _link(finished: dict[int, list[Path]]) -> None:
@@ -655,6 +667,19 @@ def _link(finished: dict[int, list[Path]]) -> None:
         else:
             said = f"[info] links to the copies of repetition {rep} whose agent finished: {kept}"
         print(said, file=sys.stderr)
+
+
+def _agent_env() -> dict[str, str]:
+    """The environment of this process, without what can lead an agent to another repository.
+
+    The plugin's server files findings in the one `CLAUDE_PROJECT_DIR` names, and git reads
+    the one `GIT_DIR` does. Either would leave the copy without what the agent found.
+    """
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name != "CLAUDE_PROJECT_DIR" and not name.startswith("GIT_")
+    }
 
 
 @contextlib.contextmanager
@@ -718,6 +743,7 @@ def run_case(
             result = subprocess.run(
                 argv,
                 cwd=str(target),
+                env=_agent_env(),
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -1340,12 +1366,10 @@ def _run_all(
                     case, agent_cmd, work, timeout, usage_format=usage_format, skill_dir=own
                 )
                 rows.append(grade_case(case, audited) | run | {"repetition": rep})
-                finished.setdefault(rep, []).append(audited)
-                if keep:
-                    _finish(rep, audited)
+                if keep and _finish(rep, audited):
+                    finished.setdefault(rep, []).append(audited)
     finally:
-        if keep:
-            _link(finished)
+        _link(finished)
     return rows
 
 

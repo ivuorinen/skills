@@ -172,7 +172,9 @@ passes.
 uv run --quiet scripts/bench-recall.py --run --repeat 5 \
   --usage-format claude-stream-json --skill-dir <checkout> \
   --agent-cmd "claude -p '/ivuorinen-skills:nitpicker {lens} {goal}' --plugin-dir {skill_dir} \
-    --output-format stream-json --verbose --permission-mode acceptEdits" \
+    --output-format stream-json --verbose --permission-mode acceptEdits \
+    --allowedTools 'Read(/{skill_dir}/**)' mcp__plugin_ivuorinen-skills_nitpicker \
+      'Bash(python3 {skill_dir}/skills/nitpicker/scripts/*)'" \
   --out benchmarks/baselines/<date>-<config>.json
 uv run --quiet scripts/bench-recall.py --compare <base>.json <cand>.json \
   --acceptance benchmarks/acceptance.json
@@ -193,6 +195,17 @@ managed settings name the plugin in `enabledPlugins` or a settings file sets
 compared needs the other format. Give the skill its plugin's name, as above. `/nitpicker`
 alone runs a personal skill of that name where there is one, and nothing looks for that
 either.
+
+Nobody is there to answer when Claude Code asks for a permission, so it refuses. Without
+the `--allowedTools` above, that is the skill's command files, its tools and its scripts, and
+the run measures an agent that could not use the skill. The list adds those of the agent's
+copy and nothing else. The default command has no such list: it runs the installed skill with
+what your own settings allow. The tools that need a repository refuse in a copy, which is
+none, and the scripts do their work there.
+
+An agent gets the environment of the run without `CLAUDE_PROJECT_DIR` and any `GIT_`
+variable. They can name another repository, and then its findings are filed there, or the
+files of its case are not found.
 
 The run keeps the answers out of an agent's copies only as far as it recognises them.
 A case's `expected.json` stays behind. Any other file with exactly the bytes of one, a
@@ -227,9 +240,9 @@ after it leaves the whole record, so a rerun needs a new path.
 `--keep` leaves each copy where its agent had it, in a `bench-recall-agent-*`
 directory under the system's temporary directory. When the last agent has ended, the run
 makes a `bench-recall-kept-*` directory for each repetition, with a link to every copy
-whose agent finished, and names it on stderr. Grade the audits again from there with
-`--grade`: one directory at a time, and one `--case` at a time if the run stopped before
-the last case. Name the directory by its own path: `--grade` refuses one behind a link, and
+whose agent finished, and names it on stderr. A copy that its agent removed has its row and
+gets no link. Grade the audits again from there with `--grade`: one directory at a time, and
+one `--case` at a time if a copy was removed or the run stopped before the last case. Name the directory by its own path: `--grade` refuses one behind a link, and
 says where that leads. Leave the copies where they are, since a finding or a link in one
 can name a file by its full path. Links that cannot be made are a warning, which names the
 copies, and the rows stay.
@@ -244,8 +257,9 @@ agent had finished, so make them by hand: a directory for each repetition, and i
 called `<case-id>` to each copy that was named, by its full path. An audit made by hand is
 graded from any directory that holds it as `<case-id>/`. A link there is refused unless it
 leads to such a copy, and unless the run left a file `finished` beside that (`done` where
-the case itself is called `finished`). An agent has the rights to make that file too, so it
-is no proof against one that lies.
+the case itself is called `finished`). What an agent had left under that name is then beside
+it as `agent-*`. An agent has the rights to make that file too, so it is no proof against
+one that lies.
 
 The copies hold no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:
