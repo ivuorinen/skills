@@ -1727,19 +1727,10 @@ def test_a_record_is_written_into_a_directory_that_does_not_exist_yet(tmp_path, 
     assert not out.stat().st_mode & 0o111, "a record is nothing to execute"
 
 
-def test_the_directory_of_a_record_is_closed_once_it_is_written(tmp_path, monkeypatch):
-    opened, plain = [], os.open
-
-    def recorded(*args, **where):
-        opened.append(plain(*args, **where))
-        return opened[-1]
-
-    monkeypatch.setattr(_mod.os, "open", recorded)
+def test_a_record_leaves_nothing_open(tmp_path):
+    before = sorted(Path("/dev/fd").iterdir())
     _mod._write_record(tmp_path / "x.json", {"rows": [1]}, tmp_path.stat())
-    assert opened
-    for descriptor in opened:
-        with pytest.raises(OSError, match="Bad file descriptor"):
-            os.fstat(descriptor)
+    assert sorted(Path("/dev/fd").iterdir()) == before
 
 
 def test_an_out_path_that_exists_is_refused_before_anything_runs(tmp_path, monkeypatch, capsys):
