@@ -79,13 +79,11 @@ import argparse
 import contextlib
 import hashlib
 import importlib.util
-import itertools
 import json
 import os
 import posixpath
 import shlex
 import shutil
-import stat
 import string
 import subprocess
 import sys
@@ -190,8 +188,11 @@ ACCEPTANCE_KEYS = frozenset({"precision_margin", "critical_recall_max_drop", "re
 # or the skill changing.
 _DIGEST_SKIP = frozenset({".git", "__pycache__"})
 
-# A tree a run holds in memory: the path of each file in it, its bytes and its mode.
-_Tree = dict[str, tuple[bytes, int]]
+# A tree a run holds in memory: what is at each path in it, and its bytes. A digest covers
+# all of it and a copy is made from nothing else, so what an agent is given has a digest
+# of its own. No file name holds a NUL, so none reads as another with the mark.
+_Tree = dict[str, tuple[str, bytes]]
+_FILE, _RUNS, _DIR = "", "\0x", "/"  # `_RUNS` is a file its owner can execute
 
 # claude-stream-json: the `usage` key on a `result` event behind each row field.
 _CLAUDE_USAGE_KEYS = {
@@ -596,7 +597,7 @@ def _link(finished: dict[int, list[Path]]) -> None:
     """
     for rep, copies in finished.items():
         try:
-            kept = Path(tempfile.mkdtemp(prefix="bench-recall-kept-"))
+            kept = Path(tempfile.mkdtemp(prefix="bench-recall-kept-")).resolve()
             for copy in copies:
                 (kept / copy.name).symlink_to(copy)
         except OSError as exc:
@@ -865,69 +866,62 @@ class UsageError(Exception):
     """A comparison asked for something it cannot answer; exits 2."""
 
 
-def _files(root: Path) -> list[Path]:
-    """Every regular file under `root`, VCS metadata and bytecode caches left out:
+def _under(root: Path) -> list[Path]:
+    """All that is under `root`, VCS metadata and bytecode caches left out:
     both change without the content they sit beside changing."""
-    return [
-        p
-        for p in root.rglob("*")
-        if p.is_file() and not _DIGEST_SKIP & set(p.relative_to(root).parts)
-    ]
+    return [p for p in root.rglob("*") if not _DIGEST_SKIP & set(p.relative_to(root).parts)]
 
 
 def _read_tree(root: Path) -> _Tree:
-    """Every file under `root`, but for what the digests skip."""
-    return {
-        p.relative_to(root).as_posix(): (p.read_bytes(), stat.S_IMODE(p.stat().st_mode))
-        for p in _files(root)
-    }
+    """Every file and directory under `root`, but for what the digests skip.
+
+    An agent runs as the owner of its copy, so who else can execute a file is no help to
+    it. Ceiling: root can also execute a file that only others may.
+    """
+    tree: _Tree = {}
+    for path in _under(root):
+        name = path.relative_to(root).as_posix()
+        if path.is_dir():
+            tree[name] = _DIR, b""
+        else:
+            tree[name] = _RUNS if path.stat().st_mode & 0o100 else _FILE, path.read_bytes()
+    return tree
 
 
 def _write_tree(tree: _Tree, root: Path) -> Path:
-    """`root`, made here with the files of `tree` in it."""
+    """`root`, made here with all of `tree` in it."""
     root.mkdir(parents=True)
-    for name, (data, mode) in tree.items():
+    for name, (kind, data) in tree.items():
         path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        path.chmod(mode)
+        folder = path if kind == _DIR else path.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        if kind != _DIR:
+            path.write_bytes(data)
+            path.chmod(0o755 if kind == _RUNS else 0o644)
     return root
 
 
-def _digest(entries: list[tuple[str, bytes]]) -> str:
-    """sha256 over (name, bytes) pairs in name order, each length-prefixed so no
+def _digest(tree: _Tree) -> str:
+    """sha256 over what `tree` holds in the order of its paths, each length-prefixed so no
     two different trees can concatenate to the same stream."""
     digest = hashlib.sha256()
-    for name, data in sorted(entries):
-        digest.update(f"{name}\0{len(data)}\0".encode())
+    for name, (kind, data) in sorted(tree.items()):
+        digest.update(f"{name}{kind}\0{len(data)}\0".encode())
         digest.update(data)
     return digest.hexdigest()
 
 
 def corpus_digest(cases: list[dict]) -> str:
-    """The case set's identity: every file of every case, named `<id>/<path>` so
+    """The case set's identity: all that every case holds, named `<id>/<path>` so
     the digest does not depend on where the checkout lives."""
     return _digest(
-        [
-            (f"{case['id']}/{name}", data)
-            for case in cases
-            for name, (data, _mode) in case["files"].items()
-        ]
+        {f"{case['id']}/{name}": held for case in cases for name, held in case["files"].items()}
     )
 
 
 def skill_digest(skill: _Tree | None) -> str | None:
-    """The `--skill-dir` tree's identity, or None when the run named no tree.
-
-    It covers which files their owner can execute: the copies keep the modes, and an
-    agent runs as the owner of its copy. No file name holds a NUL, so none reads as
-    another with the mark. Ceiling: root can also execute a file that only others may.
-    """
-    if skill is None:
-        return None
-    return _digest(
-        [(name + ("\0x" if mode & 0o100 else ""), data) for name, (data, mode) in skill.items()]
-    )
+    """The `--skill-dir` tree's identity, or None when the run named no tree."""
+    return None if skill is None else _digest(skill)
 
 
 def run_record(
@@ -1193,8 +1187,15 @@ def _compare_main(args: argparse.Namespace) -> int:
 
 
 def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
-    """Grade the copy of every case under `root`, which may be one `--keep` left there."""
-    root = root.resolve()
+    """Grade the copy of every case under `root`, which may be one `--keep` left there.
+
+    A link on the way to `root` is refused. Someone else can have made it, and then they
+    chose which audit is graded under the name that was asked for.
+    """
+    real = os.path.realpath(root)
+    if real != os.path.normpath(root.absolute()):
+        raise RecallError(f"{root} leads through a link to {real}; name that, if you mean it")
+    root = Path(real)
     if root.name.startswith(_AGENT_DIR):
         raise RecallError(
             f"{root} is where an agent had its copy, finished or not; name the directory "
@@ -1208,13 +1209,15 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
                 f"{case['id']}: no audited copy at {audited}; name one that is there with --case"
             )
         if audited.is_symlink():
-            # The store is not read through a link, so the run's own is followed here,
-            # and no other: one in a batch made by hand could lead to any audit, and the
-            # next one can be the agent's, put where its copy was.
+            # The store is not read through a link, so one to a copy that a run kept is
+            # followed here, and no other: it could lead to any audit, and the next one can
+            # be the agent's, put where its copy was.
             copy = audited.readlink()
             own = copy.name == case["id"] and copy.parent.name.startswith(_AGENT_DIR)
             if not (own and copy.is_absolute()):
-                raise RecallError(f"{audited} is a link that no run made; put the audit there")
+                raise RecallError(
+                    f"{audited} is a link, and not to a copy that a run kept; put the audit there"
+                )
             audited = copy
         rows.append(grade_case(case, audited))
     return rows
@@ -1235,15 +1238,15 @@ def _run_all(
     every case. Each agent has a directory to itself for its copy of the case, and
     another for its copy of `skill`: what one wrote to a shared one, every later
     run read. Nothing confines an agent to its copies, so each is written from memory.
-    With `keep` the copies stay, and those whose agent finished are linked to at the
-    end, also of a run that stops.
+    With `keep` the copies stay. Those whose agent finished are named on stderr at once,
+    and linked to at the end, also of a run that stops. One that is killed makes no links.
     """
     for case in cases:
         _argv(case, agent_cmd, Path(case["id"]), "" if skill is None else "skill")
     rows = []
     finished: dict[int, list[Path]] = {}
     try:
-        for rep, case in itertools.product(range(1, repeat + 1), cases):
+        for rep, case in ((rep, case) for rep in range(1, repeat + 1) for case in cases):
             with (
                 tempfile.TemporaryDirectory(
                     prefix="bench-recall-skill-", ignore_cleanup_errors=True
@@ -1256,6 +1259,11 @@ def _run_all(
                 )
                 rows.append(grade_case(case, audited) | run | {"repetition": rep})
                 finished.setdefault(rep, []).append(audited)
+                if keep:
+                    print(
+                        f"[info] repetition {rep}: the agent of {case['id']} finished: {audited}",
+                        file=sys.stderr,
+                    )
     finally:
         if keep:
             _link(finished)
@@ -1351,7 +1359,7 @@ def _refuse_answers(copied: Path) -> None:
         key for tree in ("corpus", "pressure") for key in copied.glob(f"{tree}/*/expected.json")
     }
     answers = {key.read_bytes() for key in keys}
-    for path in sorted(set(_files(copied)) - keys):
+    for path in sorted({p for p in _under(copied) if p.is_file()} - keys):
         if path.read_bytes() in answers:
             raise RecallError(
                 f"{path.relative_to(copied)} has the content of an answer key, and an agent "

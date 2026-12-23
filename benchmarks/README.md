@@ -203,8 +203,9 @@ or settings made the audits it reads, and a record would state its own.
 
 `--out` writes a run record: the digests of the corpus, the skill and the command
 template, the usage format, the timeout, the repeat count, the graded rows and the
-totals. The skill's digest also covers which of its files their owner can execute. A
-row holds the case's id, lens, class and severity floor, its grades, counts and
+totals. The digests of the corpus and the skill cover empty directories too, and which
+files their owner can execute. An agent's copy keeps that of a file's mode, and nothing
+else. A row holds the case's id, lens, class and severity floor, its grades, counts and
 model ids, and in `pressure_removed` the path and text of each `must_keep` entry the
 run removed, as the case file states them. The path must be a new file, so a run
 that fails cannot leave an older record to be read as its own, and a record another
@@ -219,16 +220,21 @@ directory under the system's temporary directory. When the last agent has ended,
 makes a `bench-recall-kept-*` directory for each repetition, with a link to every copy
 whose agent finished, and names it on stderr. Grade the audits again from there with
 `--grade`: one directory at a time, and one `--case` at a time if the run stopped before
-the last case. Leave the copies where they are, since a finding or a link in one can name
-a file by its full path. Links that cannot be made are a warning, which names the copies,
-and the rows stay.
+the last case. Name the directory by its own path: `--grade` refuses one behind a link, and
+says where that leads. Leave the copies where they are, since a finding or a link in one
+can name a file by its full path. Links that cannot be made are a warning, which names the
+copies, and the rows stay.
 
 A run stops on a copy when its agent fails or times out, or when the run itself is
 stopped. That copy gets no link, and `--grade` refuses every `bench-recall-agent-*`
 directory: run that case again. The run names the directory on stderr, or removes it
-without `--keep`. One that was killed does neither, and links to no copy. An audit made
-by hand is graded from any other directory that holds it as `<case-id>/`. A link there is
-refused unless a run made it.
+without `--keep`. One that was killed does neither.
+
+A run that was killed has made no links either. It named each copy on stderr as soon as its
+agent had finished, so make them by hand: a directory for each repetition, and in it a link
+called `<case-id>` to each copy that was named, by its full path. An audit made by hand is
+graded from any directory that holds it as `<case-id>/`. A link there is refused unless it
+leads to such a copy.
 
 The copies hold no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:

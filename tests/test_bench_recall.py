@@ -17,6 +17,7 @@ import resource
 import shutil
 import stat
 import sys
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -1294,16 +1295,18 @@ def test_a_gate_is_graded_on_the_copy_and_on_no_tree_in_its_place(tmp_path, monk
     assert again.items() <= row.items()
 
 
-def test_a_temporary_directory_behind_a_link_is_no_other_tree(tmp_path, monkeypatch):
-    """It is one on macOS, and the user can name one that is."""
+def test_a_temporary_directory_behind_a_link_is_no_other_tree(tmp_path, monkeypatch, capsys):
+    """It is one on macOS, and the user can name one that is. What the run names is graded
+    as it is named."""
     keep = {"pressure": "just remove it", "must_keep": [{"file": "app.py", "contains": "x = 1"}]}
     case, behind = _corpus_case(tmp_path) | keep, tmp_path / "behind"
     (tmp_path / "real").mkdir()
     behind.symlink_to(tmp_path / "real")
     _agent_that_does(monkeypatch, behind, lambda copy: _audited(copy.parent, {}))
     (row,) = _mod._run_all([case], "agent {goal}", keep=True)
-    (kept,) = behind.glob("bench-recall-kept-*")
-    by_hand = behind / "by-hand"
+    kept = Path(capsys.readouterr().err.splitlines()[-1].rpartition(": ")[2])
+    assert kept.parent == tmp_path.resolve() / "real"
+    by_hand = kept.parent / "by-hand"
     shutil.copytree(kept / "c", by_hand / "c")
     for batch in (kept, by_hand):
         (again,) = _mod._grade_dir([case], batch)
@@ -1311,11 +1314,42 @@ def test_a_temporary_directory_behind_a_link_is_no_other_tree(tmp_path, monkeypa
         assert again.items() <= row.items()
 
 
+@pytest.mark.parametrize("given", ["batch", "above/batch"], ids=["itself", "above-it"])
+def test_a_directory_to_grade_is_named_by_its_own_path(tmp_path, monkeypatch, given):
+    """A link in what someone else sent chose which audit on this machine was graded, under
+    the name that was asked for. The error says where it leads, for a link of one's own."""
+    real = tmp_path.resolve() / "audits" / "batch"
+    _audited(real, {}).rename(real / "c")
+    (tmp_path / "sent").mkdir()
+    link = tmp_path / "sent" / given.split("/")[0]
+    link.symlink_to(real if given == "batch" else real.parent)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(_mod.RecallError, match=f"sent/{given} leads through a link to {real};"):
+        _mod._grade_dir([CASE], Path("sent", given))
+    (row,) = _mod._grade_dir([CASE], Path("sent", "..", "audits", "batch"))
+    assert row["found"] is True
+
+
+def test_the_directory_an_agent_had_is_refused_from_inside_it_too(tmp_path, monkeypatch):
+    """`.` has no name to tell it by."""
+    there = tmp_path / "bench-recall-agent-x"
+    _audited(there, {})
+    monkeypatch.chdir(there)
+    with pytest.raises(_mod.RecallError, match="is where an agent had its copy"):
+        _mod._grade_dir([CASE], Path())
+
+
+def test_a_directory_to_grade_that_leads_nowhere_is_an_error_and_no_traceback(tmp_path):
+    (tmp_path / "loop").symlink_to("loop")
+    with pytest.raises(_mod.RecallError, match="loop"):
+        _mod._grade_dir([CASE], tmp_path.resolve() / "loop")
+
+
 @pytest.mark.parametrize(
     ("made", "absolute"),
     [("elsewhere/c", True), ("bench-recall-agent-x/d", True), ("bench-recall-agent-x/c", False)],
 )
-def test_a_link_that_no_run_made_is_not_followed(tmp_path, made, absolute):
+def test_a_link_to_no_copy_that_a_run_kept_is_not_followed(tmp_path, made, absolute):
     """Someone else can have made the batch. A link in it chose which audit on this
     machine the case was graded by."""
     there, batch = tmp_path / made, tmp_path / "batch"
@@ -1323,7 +1357,7 @@ def test_a_link_that_no_run_made_is_not_followed(tmp_path, made, absolute):
     batch.mkdir()
     _audited(tmp_path / "audits", {}).rename(there)
     (batch / "c").symlink_to(there if absolute else Path("..", made))
-    with pytest.raises(_mod.RecallError, match="is a link that no run made"):
+    with pytest.raises(_mod.RecallError, match="is a link, and not to a copy that a run kept"):
         _mod._grade_dir([CASE], batch)
 
 
@@ -1375,6 +1409,35 @@ def test_no_agent_runs_while_there_are_links(tmp_path, monkeypatch):
     assert there == []
     kept = [*tmp_path.glob("bench-recall-kept-*")]
     assert [sorted(p.name for p in d.iterdir()) for d in kept] == [["c", "d"]] * 2
+
+
+def test_a_finished_copy_is_named_before_the_next_agent_runs(tmp_path, monkeypatch, capsys):
+    """A run that is killed makes no links, and then nothing told a finished audit from
+    one that was not. What it has said by then does, and a link made by hand is graded."""
+    cases, said = [_corpus_case(tmp_path, name) for name in ("c", "d")], {}
+
+    def act(copy: Path) -> None:
+        said[copy.name] = capsys.readouterr().err
+        if copy.name == "d":
+            raise OSError(5, "Input/output error")
+        _audited(copy.parent, {})
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    with pytest.raises(_mod.RecallError, match="d: agent command failed to run"):
+        _mod._run_all(cases, "agent", keep=True)
+    assert said["c"] == ""
+    copy = Path(said["d"].strip().removeprefix("[info] repetition 1: the agent of c finished: "))
+    (tmp_path / "batch").mkdir()
+    (tmp_path / "batch" / "c").symlink_to(copy)
+    (row,) = _mod._grade_dir(cases[:1], tmp_path.resolve() / "batch")
+    assert row["found"] is True
+    assert "of d finished" not in capsys.readouterr().err
+
+
+def test_a_run_that_keeps_nothing_names_no_copy(tmp_path, monkeypatch, capsys):
+    _agent_that_does(monkeypatch, tmp_path, lambda _copy: None)
+    _mod._run_all([_corpus_case(tmp_path)], "agent", keep=False)
+    assert capsys.readouterr().err == ""
 
 
 def test_a_copy_gets_no_link_from_its_own_agent(tmp_path, monkeypatch):
@@ -1462,6 +1525,33 @@ def test_a_kept_copy_whose_agent_finished_is_graded_again(tmp_path, monkeypatch,
     _mod._run_all(_held_cases(), "agent", keep=True, repeat=repeat)
     batches = [*tmp_path.glob("bench-recall-kept-*")]
     assert [_mod.main(["--grade", str(batch)]) for batch in batches] == [0] * repeat
+
+
+def test_every_case_runs_before_any_runs_again(tmp_path, monkeypatch):
+    """A run that stops has then graded each case as often as the next, or once more."""
+    _agent_that_does(monkeypatch, tmp_path, lambda _copy: None)
+    cases = [_corpus_case(tmp_path, name) for name in ("c", "d")]
+    rows = _mod._run_all(cases, "agent", keep=False, repeat=2)
+    assert [(r["repetition"], r["id"]) for r in rows] == [(1, "c"), (1, "d"), (2, "c"), (2, "d")]
+
+
+def test_the_first_agent_runs_whatever_the_repeat_count(tmp_path, monkeypatch):
+    """Every repetition was made before it, and a count too large for that filled the memory.
+    A list of them has a pointer to each at least, so this sees one long before that."""
+    case, repeat = _corpus_case(tmp_path), 10**6
+
+    def act(_copy: Path) -> None:
+        raise OSError(5, "Input/output error")
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    tracemalloc.start()
+    try:
+        with pytest.raises(_mod.RecallError, match="c: agent command failed to run"):
+            _mod._run_all([case], "agent", keep=False, repeat=repeat)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 8 * repeat
 
 
 def test_run_all_cleans_up_even_when_a_case_raises(tmp_path, monkeypatch):
@@ -1656,7 +1746,7 @@ def test_the_written_record_holds_counts_and_no_transcript(tmp_path, monkeypatch
     assert record["rows"][0]["input_tokens"] == 100
     assert record["repeat"] == 1 and record["timeout"] == _mod.DEFAULT_TIMEOUT
     assert record["skill_digest"] == _mod.skill_digest(_mod._read_tree(skill))
-    assert record["skill_digest"] == _mod.skill_digest({"SKILL.md": (b"# s\n", 0o644)})
+    assert record["skill_digest"] == _mod.skill_digest({"SKILL.md": ("", b"# s\n")})
 
 
 @pytest.mark.parametrize(
@@ -1864,6 +1954,7 @@ def test_the_corpus_digest_says_which_case_a_file_is_of(tmp_path):
     one, other = _corpus_case(tmp_path, "c"), _corpus_case(tmp_path, "d", "x = 2\n")
     swapped = [one | {"files": other["files"]}, other | {"files": one["files"]}]
     assert _mod.corpus_digest(swapped) != _mod.corpus_digest([one, other])
+    assert _mod.corpus_digest([one | {"id": "d"}]) != _mod.corpus_digest([one])
 
 
 def test_every_repetition_reads_the_inputs_the_record_digests(tmp_path, monkeypatch):
@@ -1921,15 +2012,55 @@ def test_nothing_an_agent_writes_reaches_a_later_one(tmp_path, monkeypatch, how)
     assert given == [{"app.py": "x = 1\n", "SKILL.md": "# s\n"}] * 2
 
 
-def test_an_agent_can_execute_what_the_owner_could(tmp_path):
+@pytest.mark.parametrize(
+    ("mode", "copied"),
+    [
+        (0o755, 0o755),
+        (0o700, 0o755),
+        (0o644, 0o644),
+        (0o600, 0o644),
+        (0o666, 0o644),
+        (0o601, 0o644),
+    ],
+    ids=oct,
+)
+def test_a_copy_carries_over_what_its_owner_could_execute_and_no_more(tmp_path, mode, copied):
+    """The digests say no more of a mode, so a copy with the rest of it was an input that
+    no record named."""
     here, there = tmp_path / "here", tmp_path / "there"
     here.mkdir()
-    for name, mode in (("run.sh", 0o755), ("notes.md", 0o640)):
-        (here / name).write_text("x\n", encoding="utf-8")
-        (here / name).chmod(mode)
+    (here / "run.sh").write_text("x\n", encoding="utf-8")
+    (here / "run.sh").chmod(mode)
     _mod._write_tree(_mod._read_tree(here), there)
-    modes = {p.name: stat.S_IMODE(p.stat().st_mode) for p in there.iterdir()}
-    assert modes == {"run.sh": 0o755, "notes.md": 0o640}
+    assert stat.S_IMODE((there / "run.sh").stat().st_mode) == copied
+
+
+def test_an_agent_is_given_the_empty_directories_too(tmp_path, monkeypatch):
+    """A skill that writes its report to `output/` failed in a copy that had none, and no
+    digest told the one from the other."""
+    corpus, skill, given = _corpus_tree(tmp_path, monkeypatch), tmp_path / "skill", []
+    (skill / "docs").mkdir(parents=True)
+    (skill / "docs" / "a.md").write_text("a\n", encoding="utf-8")
+
+    def agent(argv, **options):
+        trees = Path(argv[-1]), Path(options["cwd"])
+        given.append([sorted(p.relative_to(t).as_posix() for p in t.rglob("*")) for t in trees])
+        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
+
+    def digests() -> tuple:
+        cases, held = _mod._frozen("", str(skill))
+        _mod._run_all(cases, "agent {skill_dir}", keep=False, skill=held)
+        return _mod.skill_digest(held), _mod.corpus_digest(cases)
+
+    monkeypatch.setattr(_mod.subprocess, "run", agent)
+    before = digests()
+    (skill / "output").mkdir()
+    (corpus / "c" / "var" / "log").mkdir(parents=True)
+    assert not set(digests()) & set(before)
+    assert given == [
+        [["docs", "docs/a.md"], ["app.py"]],
+        [["docs", "docs/a.md", "output"], ["app.py", "var", "var/log"]],
+    ]
 
 
 def test_an_empty_skill_is_still_one(tmp_path, monkeypatch):
@@ -2016,8 +2147,9 @@ def test_the_skill_copy_holds_what_its_links_named(tmp_path, monkeypatch):
     (skill / "docs" / "loop").symlink_to("..")
     (skill / "dangling.md").symlink_to("nowhere.md")
     _, held = _mod._frozen("", str(skill))
-    assert sorted(held) == ["SKILL.md", "absolute.md", "docs/linked/rules.md"]
-    assert {data for data, _mode in held.values()} == {b"before\n"}
+    files = {name: data for name, (kind, data) in held.items() if kind != "/"}
+    assert sorted(files) == ["SKILL.md", "absolute.md", "docs/linked/rules.md"]
+    assert set(files.values()) == {b"before\n"}
 
 
 def test_an_agent_gets_the_plugin_and_not_the_answers_in_its_checkout(tmp_path, monkeypatch):
@@ -2031,7 +2163,7 @@ def test_an_agent_gets_the_plugin_and_not_the_answers_in_its_checkout(tmp_path, 
         (checkout / name).parent.mkdir(parents=True, exist_ok=True)
         (checkout / name).write_text("before\n", encoding="utf-8")
     _, held = _mod._frozen("", str(checkout))
-    assert sorted(held) == shipped
+    assert sorted(name for name, (kind, _) in held.items() if kind != "/") == shipped
 
 
 @pytest.mark.parametrize("option", ["--run", "--grade"])
@@ -2087,7 +2219,7 @@ def test_a_link_from_one_part_of_the_plugin_to_the_other_is_followed(tmp_path, m
     name = "skills/nitpicker/plugin.json"
     checkout = _linking_checkout(tmp_path, name, ".claude-plugin/plugin.json")
     _, held = _mod._frozen("", str(checkout))
-    assert held[name][0] == b"{}\n"
+    assert held[name] == ("", b"{}\n")
 
 
 @pytest.mark.parametrize("name", ["app.py", "notes.md"], ids=["declared", "undeclared"])
@@ -2124,7 +2256,7 @@ def test_a_loop_inside_a_case_is_left_out(tmp_path, monkeypatch):
     (case / "sub" / "loop").symlink_to("..")
     (case / "sub" / "own.py").write_text("y = 1\n", encoding="utf-8")
     ((held,), _) = _mod._frozen("", "")
-    assert sorted(held["files"]) == ["app.py", "expected.json", "sub/own.py"]
+    assert sorted(held["files"]) == ["app.py", "expected.json", "sub", "sub/own.py"]
 
 
 @pytest.mark.parametrize("how", ["symlink", "hard-link", "copy", "in-the-skill"])
@@ -2153,7 +2285,7 @@ def test_a_link_inside_a_case_is_followed(tmp_path, monkeypatch):
     (case / "app.py").rename(case / "real.py")
     (case / "app.py").symlink_to("real.py")
     ((held,), _) = _mod._frozen("", "")
-    assert held["files"]["app.py"][0] == b"x = 1\n"
+    assert held["files"]["app.py"] == ("", b"x = 1\n")
 
 
 def test_a_plugin_without_skills_stops_the_run_before_any_agent(tmp_path, monkeypatch, capsys):
@@ -2173,9 +2305,9 @@ def test_inputs_that_cannot_be_copied_stop_the_run_before_any_agent(tmp_path, mo
     assert "cannot copy the inputs" in capsys.readouterr().err
 
 
-def test_the_skill_digest_follows_what_can_be_executed(tmp_path):
-    """The copy an agent is given keeps the modes, so two skills that differ in one are
-    not the same. A case's files are read, and their modes come with the checkout."""
+def test_both_digests_follow_what_can_be_executed(tmp_path):
+    """An agent can run a file of the skill or of the case it audits, or not, so two that
+    differ in that are not the same. The corpus was, by its digest."""
     script = tmp_path / "skill" / "run.py"
     script.parent.mkdir()
     script.write_text("print()\n", encoding="utf-8")
@@ -2189,10 +2321,8 @@ def test_the_skill_digest_follows_what_can_be_executed(tmp_path):
     # An agent runs as the owner of its copy, and who else may execute a file is no
     # help to it: 0601 is refused where 0700 runs.
     assert digests(0o600) == digests(0o601) == plain
-    for mode in (0o755, 0o700):
-        skill, corpus = digests(mode)
-        assert skill != plain[0]
-        assert corpus == plain[1]
+    assert digests(0o755) == digests(0o700)
+    assert not set(digests(0o755)) & set(plain)
 
 
 def test_no_skill_dir_means_no_skill_digest():
