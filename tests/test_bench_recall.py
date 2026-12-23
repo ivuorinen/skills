@@ -482,9 +482,10 @@ def test_an_assistant_event_without_a_tool_call_counts_as_zero(content):
     assert _mod.parse_usage(_stream(event), "claude-stream-json")["tool_calls"] == 0
 
 
-def test_a_result_that_names_no_models_leaves_the_models_null():
+@pytest.mark.parametrize("named", [{}, {"modelUsage": {}}, {"modelUsage": ["a"]}])
+def test_a_result_that_names_no_models_leaves_the_models_null(named):
     """The list held the other results' models and read as all of them."""
-    silent = {k: v for k, v in _result(**_FULL).items() if k != "modelUsage"}
+    silent = {k: v for k, v in _result(**_FULL).items() if k != "modelUsage"} | named
     usage = _mod.parse_usage(_stream(_result(**_FULL), silent), "claude-stream-json")
     assert usage["models"] is None
     assert usage["input_tokens"] == 200
@@ -1224,6 +1225,42 @@ def test_a_kept_copy_whose_agent_did_not_finish_is_not_graded(
     capsys.readouterr()
     assert _mod.main(["--grade", str(kept)]) == 1
     assert "c: its agent did not finish" in capsys.readouterr().err
+
+
+def test_a_finished_run_outlives_a_mark_that_cannot_be_removed(tmp_path, monkeypatch, capsys):
+    """An agent is not confined, so it can put a directory there. The error was none that
+    `main` catches, and the rows of every case before it were lost with this one's."""
+    case, work = _corpus_case(tmp_path), tmp_path / "work"
+
+    def agent(argv, **_k):
+        mark = _mod._unfinished(work, "c")
+        mark.unlink()
+        mark.mkdir()
+        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(_mod.subprocess, "run", agent)
+    audited, run = _mod.run_case(case, "agent", work)
+    assert (audited, run["exit"]) == (work / "c", 0)
+    assert "[warn] c: " in capsys.readouterr().err
+    with pytest.raises(_mod.RecallError, match="c: its agent did not finish"):
+        _mod._grade_dir([case], work)
+
+
+@pytest.mark.parametrize("ids", [("c", "c.unfinished"), ("c.unfinished", "c")])
+def test_no_case_can_be_named_as_the_mark_of_another(tmp_path, monkeypatch, ids):
+    """A case named `c.unfinished` was the mark of `c`. Run second, its copy had `c`
+    refused; run first, it was in place of the file to remove, and that failed a run
+    whose agents had all finished."""
+    cases = [_corpus_case(tmp_path, name) for name in ids]
+
+    def agent(argv, **_k):
+        return _mod.subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(_mod.subprocess, "run", agent)
+    monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
+    _mod._run_all(cases, "agent", keep=True)
+    (kept,) = tmp_path.glob("bench-recall-*")
+    assert [row["id"] for row in _mod._grade_dir(cases, kept)] == list(ids)
 
 
 @pytest.mark.parametrize("repeat", [1, 2])

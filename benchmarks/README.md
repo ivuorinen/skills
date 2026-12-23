@@ -210,7 +210,7 @@ after it leaves the whole record, so a rerun needs a new path.
 system's temporary directory, where `--grade` can grade them again: one `r<N>`
 directory at a time if the run was repeated, and one `--case` at a time if it
 stopped before the last case had finished. A case whose agent failed, timed out or
-was stopped has an `<id>.unfinished` file beside its copy, and `--grade` refuses
+was stopped has a `.<id>.unfinished` file beside its copy, and `--grade` refuses
 it: what the copy holds is no audit.
 
 The copies hold no `expected.json`, so `--grade` uses the case files as they are

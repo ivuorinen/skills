@@ -281,8 +281,11 @@ def _case_meta(path: Path) -> dict:
         )
     # `id` is joined the same way by bench-recall — `workdir / id` for the copy it
     # audits and `root / id` for the tree it grades — so it must be one plain name.
-    if meta["id"] in ("", ".", "..") or Path(meta["id"]).name != meta["id"]:
-        raise BenchError(f"{path.parent.name}: 'id' must be a plain name, got {meta['id']!r}")
+    # The dotted ones are for the files bench-recall keeps beside the copies.
+    if meta["id"][:1] in ("", ".") or Path(meta["id"]).name != meta["id"]:
+        raise BenchError(
+            f"{path.parent.name}: 'id' must be a plain name with no leading dot, got {meta['id']!r}"
+        )
     # Element types too, not just the shape. `["1", "2"]` is a two-element list,
     # so a shape-only check passes it through to `1 <= start`, which raises
     # TypeError — outside the BenchError contract again, one line further down

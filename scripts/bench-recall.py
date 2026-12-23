@@ -234,7 +234,7 @@ def _models(results: list[dict]) -> list[str] | None:
     models: set[str] = set()
     for event in results:
         used = event.get("modelUsage")
-        if not isinstance(used, dict):
+        if not isinstance(used, dict) or not used:
             return None
         models.update(used)
     return sorted(models) or None
@@ -555,9 +555,10 @@ def _unfinished(workdir: Path, case_id: str) -> Path:
     """The file beside a case's copy for as long as its agent has not finished.
 
     Written first and removed last, so it is there after a kill as well. The copy
-    is not renamed instead: a finding can name its file by an absolute path.
+    is not renamed instead: a finding can name its file by an absolute path. No case
+    id starts with a dot, so no copy can be in this place.
     """
-    return workdir / f"{case_id}.unfinished"
+    return workdir / f".{case_id}.unfinished"
 
 
 def run_case(
@@ -617,7 +618,15 @@ def run_case(
         raise RecallError(
             f"{case['id']}: agent command exited {result.returncode}\n{result.stderr.strip()[:500]}"
         )
-    unfinished.unlink(missing_ok=True)
+    try:
+        unfinished.unlink(missing_ok=True)
+    except OSError as exc:
+        # This run grades the copy next, so only a later --grade misses it.
+        print(
+            f"[warn] {case['id']}: its agent finished, but {unfinished} could not be removed "
+            f"({exc.strerror}), so --grade will refuse the copy",
+            file=sys.stderr,
+        )
     run = {"wall_seconds": wall_seconds, "exit": result.returncode}
     return target, run | parse_usage(result.stdout or "", usage_format)
 

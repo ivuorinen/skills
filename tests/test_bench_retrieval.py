@@ -214,9 +214,10 @@ def test_an_equivalent_file_spelling_still_scores_the_hit(tmp_path, monkeypatch)
     assert dotted["hit"] is True and dotted["rank"] == plain["rank"]
 
 
-@pytest.mark.parametrize("bad", ["", ".", "..", "../x", "/tmp/x", "a/b"])
+@pytest.mark.parametrize("bad", ["", ".", "..", "../x", "/tmp/x", "a/b", ".x"])
 def test_an_id_that_is_not_a_plain_name_is_refused(tmp_path, bad):
-    """bench-recall joins `id` onto its workdir; a path there copies outside it."""
+    """bench-recall joins `id` onto its workdir; a path there copies outside it, and a
+    dotted name is one it uses for files of its own."""
     with pytest.raises(_mod.BenchError, match="plain name"):
         _mod._case_meta(_case_file(tmp_path, id=bad))
 
