@@ -668,8 +668,6 @@ def test_read_tools_are_marked_read_only():
         "np_show_finding",
         "np_findings_index",
         "np_validate_store",
-        "np_task_get",
-        "np_task_list",
     }
     seen = {t["name"]: t["annotations"] for t in _tools(mod)}
     assert read_only <= set(seen)
@@ -2031,6 +2029,23 @@ def _git_repo(path: Path) -> Path:
     return path / ".git" / "nitpicker" / "tasks.json"
 
 
+@pytest.mark.parametrize(
+    ("name", "args"), [("np_task_list", {}), ("np_task_get", {"task_id": "1"})]
+)
+def test_a_task_read_does_not_say_that_it_writes_nothing(tmp_path, name, args):
+    """The first task call in a project starts its list, and these two claimed to be
+    read-only. A client that lets such a tool run unasked let it write."""
+    tasks_file, mod = _git_repo(tmp_path), _load()
+    hints = next(t["annotations"] for t in _tools(mod) if t["name"] == name)
+    _call(mod, name, args)
+    started = tasks_file.read_bytes()
+    assert hints["readOnlyHint"] is False
+    _call(_load(), name, args)
+    assert tasks_file.read_bytes() == started
+    assert hints["idempotentHint"] is True
+    assert hints["destructiveHint"] is False
+
+
 def test_the_task_list_survives_a_restart_inside_a_repository(tmp_path):
     tasks_file = _git_repo(tmp_path)
     first = _load()
@@ -2851,8 +2866,6 @@ def test_task_tools_publish_output_schemas_and_honest_annotations():
         assert tools[name]["outputSchema"]["type"] == "object", name
         assert tools[name]["annotations"]["openWorldHint"] is False, name
     ann = {name: tools[name]["annotations"] for name in _TASK_TOOLS}
-    assert ann["np_task_get"]["readOnlyHint"] is True
-    assert ann["np_task_list"]["readOnlyHint"] is True
     # Create only adds. Update can delete. todo_write replaces its own earlier
     # entries; it is not idempotent either, because the ids advance on every call.
     assert ann["np_task_create"]["destructiveHint"] is False

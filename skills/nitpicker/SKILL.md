@@ -312,12 +312,14 @@ and a path in one is relative to the project root — the absolute form carries
 the account name, and stays on stderr.
 
 **Annotations.** Every tool publishes them: `readOnlyHint` true on each read
-tool, `openWorldHint` true only on the PR tools (the only ones reaching the
+tool except `np_task_get` and `np_task_list`, which can start the task list,
+`openWorldHint` true only on the PR tools (the only ones reaching the
 network), `destructiveHint` true on `np_resolve_finding` (it deletes the open
 file and appends to an append-only ledger — neither half reversible here), on
 `np_task_update` (`status: deleted` removes a task) and on `np_todo_write` (it
 replaces its own entries; an empty list is refused), `idempotentHint` true only
-on `np_write_index` (`INDEX.md` is generated from the store). These are hints a client
+on those two task reads and on `np_write_index` (`INDEX.md` is generated from the
+store). These are hints a client
 weighs before calling, not access control; the root confinement above is the
 actual boundary.
 

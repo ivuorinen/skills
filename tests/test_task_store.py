@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import threading
+import tracemalloc
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -935,6 +936,26 @@ def test_a_file_over_the_limit_is_not_read(tmp_path, anchor):
     assert task_store.fingerprint(tmp_path, anchor) == task_store.UNREADABLE
 
 
+@pytest.mark.parametrize("anchor", ["big.log", "big.log:1-1"])
+def test_no_more_than_the_limit_is_read_of_a_file_that_grows(tmp_path, monkeypatch, anchor):
+    """Only its size was looked at, once, and what was written after that was read too."""
+    limit, log, plain = 4 * 2**20, tmp_path / "big.log", os.fstat
+    log.write_bytes(b"x")
+
+    def grown(descriptor):
+        found = plain(descriptor)
+        os.truncate(log, 16 * limit)
+        return found
+
+    monkeypatch.setattr(task_store.os, "fstat", grown)
+    tracemalloc.start()
+    try:
+        assert task_store.fingerprint(tmp_path, anchor) == task_store.UNREADABLE
+        assert tracemalloc.get_traced_memory()[1] < 2 * limit
+    finally:
+        tracemalloc.stop()
+
+
 @pytest.mark.parametrize("end", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"])
 def test_a_range_counts_lines_by_any_line_ending(tmp_path, end):
     """Only LF ended a line, so a range past the first line of a CR-only file was
@@ -947,6 +968,7 @@ def test_a_range_counts_lines_by_any_line_ending(tmp_path, end):
     assert task_store.fingerprint(tmp_path, "notes.txt:2-3") == ranged
     target.write_bytes(end.join([b"one", b"TWO", b"\xff three", b"four"]))
     assert task_store.fingerprint(tmp_path, "notes.txt:2-3") not in (ranged, task_store.ABSENT)
+    assert task_store.fingerprint(tmp_path, "notes.txt:4-5") == task_store.ABSENT
 
 
 def test_anchors_need_a_root():

@@ -57,10 +57,10 @@ Every tool publishes MCP tool annotations (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`). They are behavioural hints, not access
 control — a client may ignore them — but they are the only machine-readable
 signal distinguishing the read tools from the ones that write without a consent
-prompt, and the local-only tools from the ones that reach the network. The three
+prompt, and the local-only tools from the ones that reach the network. The
 annotation sets below are the authority for which tool is which; counting them
 out in prose here would only drift from the decorators.
-See `_READ_ONLY`/`_READ_ONLY_NETWORK`/`_MUTATES` below.
+See `_READ_ONLY`/`_READ_ONLY_NETWORK`/`_MUTATES`/`_READS_TASKS` below.
 
 stdout carries ONLY JSON-RPC frames; backing functions must never print to it
 (they write warnings to stderr). `tests/test_mcp_server.py` pins this.
@@ -215,6 +215,9 @@ _READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 _READ_ONLY_NETWORK = {"readOnlyHint": True, "openWorldHint": True}
 # `destructiveHint` defaults to True; each mutate tool states its own value.
 _MUTATES = {"readOnlyHint": False, "idempotentHint": False, "openWorldHint": False}
+# Not read-only: the first task call in a project starts its list, whichever tool it is.
+# Sent again, a read adds nothing.
+_READS_TASKS = {**_MUTATES, "destructiveHint": False, "idempotentHint": True}
 
 TOOLS: list[dict] = []
 
@@ -1246,7 +1249,7 @@ def _code_warning(project_dir: Path) -> str:
     "Needed only after changing the store some other way (a hand-edited or repaired "
     "finding file) — np_new_finding and np_resolve_finding already rewrite it.",
     {"type": "object", "properties": {**_PROJECT_DIR_PROP}, "additionalProperties": False},
-    # The one write that is not destructive and IS idempotent: INDEX.md is
+    # The one mutate tool that is not destructive and IS idempotent: INDEX.md is
     # generated wholly from the store, so rewriting it twice yields the same file
     # and nothing unique is lost if it is overwritten. `np_findings_index` renders
     # the same content without writing and stays `readOnlyHint: true`; this tool
@@ -1586,7 +1589,7 @@ def _task_create(args: dict) -> dict:
         "required": ["task_id"],
         "additionalProperties": False,
     },
-    {**_READ_ONLY, "title": "Get a task"},
+    {**_READS_TASKS, "title": "Get a task"},
     output_schema=_ONE_TASK,
 )
 def _task_get(args: dict) -> dict:
@@ -1609,7 +1612,7 @@ def _task_get(args: dict) -> dict:
     'back inside <untrusted-data source="task-store">, its metadata as one JSON text under '
     "`inherited`. np_task_get returns one in full.",
     _NO_ARGS,
-    {**_READ_ONLY, "title": "List tasks"},
+    {**_READS_TASKS, "title": "List tasks"},
     output_schema=_TASK_LIST,
 )
 def _task_list(args: dict) -> dict:

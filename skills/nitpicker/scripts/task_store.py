@@ -24,7 +24,6 @@ may be the only record of where an interrupted run stopped.
 import contextlib
 import copy
 import hashlib
-import io
 import json
 import os
 import re
@@ -36,7 +35,7 @@ from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import findings
@@ -49,8 +48,8 @@ FILE_NAME = "tasks.json"
 # with a link to a task that is kept.
 RETENTION = timedelta(days=7)
 GIT_TIMEOUT = 10
-# A larger file is not read. Each listing reads every file an open task is anchored to,
-# for every session on the project.
+# No more than this is read of a file, and a larger one has no fingerprint. Each listing
+# reads every file an open task is anchored to, for every session on the project.
 _MAX_BYTES = 4 * 2**20
 # Inherited from a parent git process (a hook, `git rebase -x`), these point
 # discovery at that process's repository instead of the project root.
@@ -601,19 +600,15 @@ def _beneath(root: Path, path: str, flags: int) -> int:
     return fd
 
 
-def _digest(f: BinaryIO, start: int, end: int) -> str:
-    """sha256 of lines `start` to `end` of `f`, read no further, or `ABSENT` past its end.
+def _digest(data: bytes, start: int, end: int) -> str:
+    """sha256 of lines `start` to `end` of `data`, or `ABSENT` past its end.
 
-    LF, CR and CRLF each end a line, which only the text layer splits on. Latin-1
-    maps every byte to one character and back, so what is hashed is the file's bytes.
+    LF, CR and CRLF each end a line, and nothing else does: `data` is bytes.
     """
-    digest = hashlib.sha256()
-    for number, line in enumerate(io.TextIOWrapper(f, encoding="latin-1", newline=""), 1):
-        if number >= start:
-            digest.update(line.encode("latin-1"))
-        if number == end:
-            return digest.hexdigest()
-    return ABSENT
+    lines = data.splitlines(keepends=True)
+    if end > len(lines):
+        return ABSENT
+    return hashlib.sha256(b"".join(lines[start - 1 : end])).hexdigest()
 
 
 def fingerprint(root: Path, anchor: str) -> str:
@@ -635,16 +630,19 @@ def fingerprint(root: Path, anchor: str) -> str:
         return UNREADABLE
     try:
         with open(path.relative_to(root), "rb", opener=partial(_beneath, root)) as f:
-            found = os.fstat(f.fileno())
-            if not stat.S_ISREG(found.st_mode) or found.st_size > _MAX_BYTES:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 return UNREADABLE
-            if match["start"] is None:
-                return hashlib.file_digest(f, "sha256").hexdigest()
-            return _digest(f, int(match["start"]), int(match["end"]))
+            # Not by its size, since it can grow while it is read.
+            data = f.read(_MAX_BYTES + 1)
     except (FileNotFoundError, NotADirectoryError):
         return ABSENT
     except OSError:
         return UNREADABLE
+    if len(data) > _MAX_BYTES:
+        return UNREADABLE
+    if match["start"] is None:
+        return hashlib.sha256(data).hexdigest()
+    return _digest(data, int(match["start"]), int(match["end"]))
 
 
 def validation(task: dict, root: Path | None, session: str) -> str:
