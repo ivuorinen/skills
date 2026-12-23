@@ -46,7 +46,9 @@ review surface the skill offers.
   through `np_task_update`, so the readback `_conventions.md` requires before reporting
   shows every lens's state in one call. A lens closed before a server restart has
   its state in the text under `metadata.inherited`: report it from there, so that
-  one left out of scope is not read back as clean.
+  one left out of scope is not read back as clean. Unless this run closed the lens
+  itself, say beside its state that an earlier session did and that this run has not
+  checked it.
 - A task in none of those states is a silently skipped lens. Silence =
   approval: an unaddressed task is an accepted blind spot. Do not close the
   audit while any task is open, and list every task's outcome in the run

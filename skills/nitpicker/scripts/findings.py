@@ -610,8 +610,10 @@ except ImportError:  # pragma: no cover — non-POSIX
 
 
 @contextlib.contextmanager
-def store_lock(root: Path):
+def store_lock(root: Path, name: str = ".lock"):
     """Hold an exclusive lock on the store for the duration of the block.
+
+    `name` is the lock file's, for a `root` that holds more than one store.
 
     ponytail: flock only, no Windows path. On a platform without fcntl this
     degrades to no locking — single-writer use stays correct, concurrent use
@@ -623,7 +625,7 @@ def store_lock(root: Path):
     open adds O_NOFOLLOW so a link swapped in after that check still fails.
     Refusal raises `FindingError`, so every mutation inherits the check.
     """
-    lock = root / ".lock"
+    lock = root / name
     _refuse_symlink(root, lock)
     _refuse_project_root(root)
     if fcntl is None:  # pragma: no cover — non-POSIX

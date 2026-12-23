@@ -150,8 +150,9 @@ def _cannot_start(path: Path) -> bool:
     so is a link in place of the folder.
 
     Found by making a file, as `_atomic_write` makes its own, and removing it: modes and
-    mounts say nothing of a sandbox. Only where there is no list, so a read of one that
-    is there writes nothing.
+    mounts say nothing of a sandbox. In a folder made for it where the list's own is
+    still to be made, since a sandbox can allow a file and refuse a folder. Only where
+    there is no list, so a read of one that is there writes nothing.
     """
     try:
         os.lstat(path)
@@ -163,9 +164,14 @@ def _cannot_start(path: Path) -> bool:
         return False
     if path.parent.is_symlink():
         return False
-    folder = path.parent if path.parent.is_dir() else path.parent.parent
+    folder = path.parent
     try:
-        with tempfile.NamedTemporaryFile(dir=folder):
+        made = (
+            contextlib.nullcontext(folder)
+            if folder.is_dir()
+            else tempfile.TemporaryDirectory(dir=folder.parent, ignore_cleanup_errors=True)
+        )
+        with made as there, tempfile.NamedTemporaryFile(dir=there):
             return False
     except OSError:
         return True
@@ -333,7 +339,8 @@ def _prune(state: State) -> None:
 
     `delete` takes a task's links out of the rows at their other end. Those can be
     another session's, which has not read the change and did not ask for one, so a task
-    linked to one that stays does too.
+    linked to one that stays does too. Found from those that stay, so each task's links
+    are gone through once: this runs at every change, with the list locked.
     """
     cutoff = datetime.now(UTC) - RETENTION
     old = {
@@ -341,13 +348,14 @@ def _prune(state: State) -> None:
         for tid, task in state["tasks"].items()
         if task["status"] == "completed" and datetime.fromisoformat(task["updated"]) < cutoff
     }
-    while held := [
-        t for t, task in old.items() if any(o["id"] not in old for o in linked(state, task))
-    ]:
-        for tid in held:
-            del old[tid]
-    for task in old.values():
-        delete(state, task)
+    stay = [task for tid, task in state["tasks"].items() if tid not in old]
+    while stay:
+        task = stay.pop()
+        for tid in (*task["blocks"], *task["blocked_by"]):
+            if tid in old:
+                stay.append(old.pop(tid))
+    for tid in old:
+        del state["tasks"][tid]
 
 
 class Store:
@@ -400,6 +408,13 @@ class Store:
         """
         return self._seen.get(task["id"]) == _version(task)
 
+    def _lock(self) -> contextlib.AbstractContextManager:
+        """This list's own lock. The folder holds a list for each root in the worktree."""
+        if self.path is None:
+            return contextlib.nullcontext()
+        which = self.path.stem.removeprefix("tasks")
+        return findings.store_lock(self.path.parent, f".lock{which}")
+
     @contextlib.contextmanager
     def transaction(self) -> Generator[State, None, None]:
         """Yield the state to edit; write it back whole on a clean exit only.
@@ -414,7 +429,7 @@ class Store:
         `session`. `edit` sees to the one it is given. The others are found by comparing,
         since a link and a deletion both write to rows no caller named.
         """
-        with findings.store_lock(self.path.parent) if self.path else contextlib.nullcontext():
+        with self._lock():
             state = self.read()
             before = {tid: _version(task) for tid, task in state["tasks"].items()}
             unseen = {tid for tid, version in before.items() if self._seen.get(tid) != version}

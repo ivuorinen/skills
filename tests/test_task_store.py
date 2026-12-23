@@ -174,6 +174,22 @@ def test_a_refused_write_is_found_whatever_the_modes_say(tmp_path, monkeypatch):
         git_dir.chmod(0o755)
 
 
+def test_a_refused_folder_is_found_where_a_file_is_not_refused(tmp_path, monkeypatch):
+    """A sandbox can allow the one and not the other. The list was said to be kept, and
+    the first task to be stored was an error."""
+    git_dir = _repo(tmp_path / "repo") / ".git"
+
+    def refused(*_a, **_k):
+        raise PermissionError(13, "Permission denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "mkdir", refused)
+        assert task_store.locate(git_dir.parent) is None
+    (git_dir / "nitpicker").mkdir()
+    monkeypatch.setattr(os, "mkdir", refused)
+    assert task_store.locate(git_dir.parent) is not None, "there is none to be made"
+
+
 def test_looking_for_the_list_leaves_nothing_behind(tmp_path):
     git_dir = _repo(tmp_path / "repo") / ".git"
     before = sorted(p.name for p in git_dir.iterdir())
@@ -518,6 +534,24 @@ def test_a_pipe_that_something_reads_is_no_lock_either(tmp_path):
         os.close(reader)
 
 
+def test_only_sessions_on_the_same_list_wait_for_each_other(tmp_path, monkeypatch):
+    """A nested project has a list of its own, and waited for the wider project's."""
+    monkeypatch.setattr(task_store.findings, "_LOCK_TIMEOUT", 0.1)
+    nested = _repo(tmp_path) / "sub"
+    nested.mkdir()
+    wide, below = (task_store.Store(task_store.locate(root), "s") for root in (tmp_path, nested))
+    with wide.transaction() as state, below.transaction() as other:
+        task_store.add(state, "s", "wide")
+        task_store.add(other, "s", "nested")
+    for store, subject in ((wide, "wide"), (below, "nested")):
+        assert [t["subject"] for t in store.read()["tasks"].values()] == [subject]
+        with (
+            store.transaction(),
+            pytest.raises(task_store.findings.FindingError, match="locked by another"),
+        ):
+            _add_then_fail(task_store.Store(store.path, "t"))
+
+
 # ── retention and redaction ───────────────────────────────────────────────────
 
 
@@ -563,12 +597,14 @@ def test_retention_changes_no_task_it_keeps(tmp_path):
     _write(
         path,
         [
-            # 1 and 2 are held by 3, which is open. 4 and 5 have only each other.
+            # 1 and 2 are held by 3, which is open, and 7 by 6. 4 and 5 have only each other.
             _record("1", **done, blocks=["2"]),
             _record("2", **done, blocked_by=["1"], blocks=["3"]),
             _record("3", blocked_by=["2"]),
             _record("4", **done, blocks=["5"]),
             _record("5", **done, blocked_by=["4"]),
+            _record("6", blocks=["7"]),
+            _record("7", **done, blocked_by=["6"]),
         ],
     )
     mine, other = task_store.Store(path, "s"), task_store.Store(path, "s")
@@ -577,8 +613,38 @@ def test_retention_changes_no_task_it_keeps(tmp_path):
     with other.transaction():
         pass
     after = mine.read()["tasks"]
-    assert after == {tid: before[tid] for tid in ("1", "2", "3")}
+    assert after == {tid: before[tid] for tid in ("1", "2", "3", "6", "7")}
     assert mine.seen(after["3"])
+
+
+def test_retention_goes_through_the_links_once(tmp_path):
+    """Each change runs it with the list locked. A chain of old tasks that an open one
+    holds was gone through once for every pair of them, at every change."""
+    reads = []
+
+    class Links(list):
+        def __iter__(self):
+            reads.append(self)
+            return super().__iter__()
+
+        def __contains__(self, item):
+            reads.append(self)
+            return super().__contains__(item)
+
+    old = (datetime.now(UTC) - task_store.RETENTION - timedelta(hours=1)).isoformat()
+    count = 40
+    tasks = {}
+    for n in range(1, count + 1):
+        links = {
+            "blocks": Links([str(n + 1)] if n < count else []),
+            "blocked_by": Links([str(n - 1)] if n > 1 else []),
+        }
+        done = {"status": "completed", "updated": old} if n < count else {}
+        tasks[str(n)] = _record(str(n), **links, **done)
+    state = {"list_id": "0a1b2c3d", "next_id": count + 1, "tasks": tasks}
+    task_store._prune(state)
+    assert len(state["tasks"]) == count
+    assert len(reads) <= 2 * count
 
 
 def test_text_is_redacted_before_it_is_stored(tmp_path):
