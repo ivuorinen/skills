@@ -580,33 +580,25 @@ def _agent_dir(keep: bool) -> Iterator[Path]:
 
 
 @contextlib.contextmanager
-def _open_dir(folder: Path) -> Iterator[int]:
-    """`folder`, made here unless it is there, as an open directory."""
-    folder.mkdir(exist_ok=True)
-    opened = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        yield opened
-    finally:
-        os.close(opened)
+def _kept_dir(keep: bool, rep: int) -> Iterator[int | None]:
+    """A new open directory for the links of repetition `rep`, or None without `keep`.
 
-
-@contextlib.contextmanager
-def _kept_dirs(keep: bool, repeat: int) -> Iterator[list[int | None]]:
-    """For each repetition the open directory its links go to, or None without `keep`.
-
-    Open from before the first agent starts until the last one has ended: a link then
-    goes to the directory made here, whatever an agent has put at its path meanwhile.
+    Open until the repetition ends: a link then goes to the directory made here,
+    whatever an agent has put at its path meanwhile.
     """
     if not keep:
-        yield [None] * repeat
+        yield None
         return
-    kept = Path(tempfile.mkdtemp(prefix="bench-recall-kept-"))
-    folders = [kept] if repeat == 1 else [kept / f"r{n + 1}" for n in range(repeat)]
-    with contextlib.ExitStack() as closing:
-        closing.callback(
-            print, f"[info] links to the copies whose agent finished: {kept}", file=sys.stderr
+    kept = tempfile.mkdtemp(prefix="bench-recall-kept-")
+    into = os.open(kept, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield into
+    finally:
+        os.close(into)
+        print(
+            f"[info] links to the copies of repetition {rep} whose agent finished: {kept}",
+            file=sys.stderr,
         )
-        yield [closing.enter_context(_open_dir(folder)) for folder in folders]
 
 
 def _keep(audited: Path, into: int) -> None:
@@ -1245,15 +1237,15 @@ def _run_all(
     One run of a nondeterministic agent is an anecdote, so a comparison repeats
     every case. Each agent has a directory to itself for its copy of the case, and
     another for its copy of `skill_dir`: what one wrote to a shared one, every later
-    run read. With `keep`, links to the finished copies go to one directory, or to one
-    for each repetition in it.
+    run read. With `keep`, each repetition has a directory for links to its finished
+    copies.
     """
     for case in cases:
         _argv(case, agent_cmd, Path(case["dir"]), skill_dir)
     inputs = corpus_digest(cases), skill_digest(skill_dir)
     rows = []
-    with _kept_dirs(keep, repeat) as kept:
-        for rep, into in enumerate(kept, 1):
+    for rep in range(1, repeat + 1):
+        with _kept_dir(keep, rep) as into:
             for case in cases:
                 # Nothing confines an agent to its copies, and the record names these.
                 if (corpus_digest(cases), skill_digest(skill_dir)) != inputs:

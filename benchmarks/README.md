@@ -216,12 +216,12 @@ new path.
 
 `--keep` leaves each copy where its agent had it, in a `bench-recall-agent-*`
 directory under the system's temporary directory. Once the agent has finished, the run
-puts a link to the copy in a `bench-recall-kept-*` directory that stderr names. Grade
-the audits again from there with `--grade`: one `r<N>` directory at a time if the run
-was repeated, and one `--case` at a time if it stopped before the last case. A copy with
-a link is a finished audit. Its agent was not told of that directory. Leave the copies
-where they are, since a finding or a link in one can name a file by its full path. A
-link that cannot be made is a warning, and the row stays.
+puts a link to the copy in a `bench-recall-kept-*` directory that stderr names, a new
+one for each repetition. Grade the audits again from there with `--grade`: one directory
+at a time, and one `--case` at a time if the run stopped before the last case. A copy
+with a link is a finished audit. Its agent was not told of that directory. Leave the
+copies where they are, since a finding or a link in one can name a file by its full
+path. A link that cannot be made is a warning, and the row stays.
 
 A run stops on a copy when its agent fails or times out, or when the run itself is
 stopped. That copy gets no link, and `--grade` refuses every `bench-recall-agent-*`

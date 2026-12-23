@@ -1362,35 +1362,33 @@ def test_an_agent_has_no_other_copy_beside_its_own(tmp_path, monkeypatch):
     assert sorted(p.name for p in kept.iterdir()) == ["c", "d"]
 
 
-@pytest.mark.parametrize("repeat", [1, 2])
-def test_a_link_goes_to_the_directory_that_the_run_made(tmp_path, monkeypatch, repeat):
+def test_a_link_goes_to_the_directory_that_the_run_made(tmp_path, monkeypatch):
     """An agent that searches for it can put a link to another directory in its place,
     and the run then made its own link there."""
     case, victim, aside = _corpus_case(tmp_path), tmp_path / "victim", tmp_path / "aside"
     victim.mkdir()
 
     def act(_copy: Path) -> None:
-        (kept,) = tmp_path.glob("bench-recall-kept-*")
-        spot = kept if repeat == 1 else kept / "r1"
-        if spot.is_symlink():
+        if aside.exists():
             return
-        if spot.exists():
-            spot.rename(aside)
-        spot.symlink_to(victim)
+        (kept,) = tmp_path.glob("bench-recall-kept-*")
+        kept.rename(aside)
+        kept.symlink_to(victim)
 
     _agent_that_does(monkeypatch, tmp_path, act)
-    _mod._run_all([case], "agent", keep=True, repeat=repeat)
+    _mod._run_all([case], "agent", keep=True, repeat=2)
     assert [*victim.iterdir()] == []
     assert (aside / "c").is_symlink()
+    (second,) = [d for d in tmp_path.glob("bench-recall-kept-*") if not d.is_symlink()]
+    assert (second / "c").is_symlink(), "the first agent could not know of the second one"
 
 
-def test_the_directories_of_the_links_are_closed_when_the_run_ends(tmp_path, monkeypatch):
+def test_the_directory_of_the_links_is_closed_when_its_repetition_ends(tmp_path, monkeypatch):
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
-    with _mod._kept_dirs(True, 2) as opened:
-        assert [stat.S_ISDIR(os.fstat(into).st_mode) for into in opened] == [True, True]
-    for into in opened:
-        with pytest.raises(OSError, match="Bad file descriptor"):
-            os.fstat(into)
+    with _mod._kept_dir(True, 1) as into:
+        assert stat.S_ISDIR(os.fstat(into).st_mode)
+    with pytest.raises(OSError, match="Bad file descriptor"):
+        os.fstat(into)
 
 
 def test_a_copy_that_cannot_be_linked_to_costs_no_row(tmp_path, monkeypatch, capsys):
@@ -1454,8 +1452,7 @@ def test_a_kept_copy_whose_agent_finished_is_graded_again(tmp_path, monkeypatch,
     monkeypatch.setattr(_mod.subprocess, "run", agent)
     monkeypatch.setattr(_mod.tempfile, "tempdir", str(tmp_path))
     _mod._run_all(_mod.load_all_cases(), "agent", keep=True, repeat=repeat)
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    batches = [kept] if repeat == 1 else [kept / "r1", kept / "r2"]
+    batches = [*tmp_path.glob("bench-recall-kept-*")]
     assert [_mod.main(["--grade", str(batch)]) for batch in batches] == [0] * repeat
 
 
@@ -1522,7 +1519,7 @@ def test_a_template_field_nothing_fills_is_an_error_that_does_not_quote_it(tmp_p
     assert field not in str(raised.value)
 
 
-def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, monkeypatch):
+def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, monkeypatch, capsys):
     seen: list[Path] = []
 
     def fake_run(case, agent_cmd, workdir, timeout, **_opts):
@@ -1536,8 +1533,11 @@ def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, mon
     rows = _mod._run_all([CASE], "agent", keep=True, repeat=3)
     assert [r["repetition"] for r in rows] == [1, 2, 3]
     assert len(set(seen)) == 3, "each repetition audits its own copy"
-    (kept,) = tmp_path.glob("bench-recall-kept-*")
-    assert sorted(p.parent.name for p in kept.glob("*/c")) == ["r1", "r2", "r3"]
+    said = capsys.readouterr().err
+    links = {(d / "c").readlink(): d for d in tmp_path.glob("bench-recall-kept-*")}
+    for rep, workdir in enumerate(seen, 1):
+        where = links[workdir / "c"]
+        assert f"of repetition {rep} whose agent finished: {where}\n" in said
 
 
 def test_cli_repeat_reaches_the_runner(tmp_path, monkeypatch, capsys):
