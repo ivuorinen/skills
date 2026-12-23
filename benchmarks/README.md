@@ -200,8 +200,13 @@ Nobody is there to answer when Claude Code asks for a permission, so it refuses.
 the `--allowedTools` above, that is the skill's command files, its tools and its scripts, and
 the run measures an agent that could not use the skill. The list adds those of the agent's
 copy and nothing else. The default command has no such list: it runs the installed skill with
-what your own settings allow. The tools that need a repository refuse in a copy, which is
-none, and the scripts do their work there.
+what your own settings allow.
+
+Each copy is a git worktree, since the plugin's tools refuse to work outside a repository.
+It is no worktree of this repository, whose history holds every answer. The run makes a
+repository for each copy, beside it, that has the files of that case in one commit and
+nothing else. It makes them without your git settings, so nothing is signed and no hook of
+yours runs. An agent's own git reads your settings as usual.
 
 An agent gets the environment of the run without `CLAUDE_PROJECT_DIR` and any `GIT_`
 variable. They can name another repository, and then its findings are filed there, or the

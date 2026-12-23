@@ -1482,16 +1482,100 @@ def test_a_redirected_copy_moves_nothing_of_another_directory(tmp_path, monkeypa
 
 
 def test_an_agent_has_no_other_copy_beside_its_own(tmp_path, monkeypatch):
-    """It had every copy there."""
+    """It had every copy there. What is there now is the repository of its own."""
     cases = [_corpus_case(tmp_path, name) for name in ("c", "d")]
     beside = []
     _agent_that_does(
         monkeypatch,
         tmp_path,
-        lambda copy: beside.append([p.name for p in copy.parent.iterdir()]),
+        lambda copy: beside.append(sorted(p.name[:11] for p in copy.parent.iterdir())),
     )
     _mod._run_all(cases, "agent", keep=True)
-    assert beside == [["c"], ["d"]]
+    assert beside == [["c", "repository-"], ["d", "repository-"]]
+
+
+def _git_says(copy: Path, *args: str) -> list[str]:
+    """The lines git prints in `copy`. Not through `run`, which the tests have an agent for."""
+    argv = ["git", *args]
+    with _mod.subprocess.Popen(argv, cwd=copy, stdout=_mod.subprocess.PIPE, text=True) as git:
+        said, _ = git.communicate()
+    assert git.returncode == 0
+    return said.splitlines()
+
+
+def test_a_copy_is_a_worktree_of_a_repository_that_holds_it_alone(tmp_path, monkeypatch):
+    """The plugin's tools refuse to work outside a repository, so an agent that filed with
+    them had filed nothing. The history of this one would have told it every answer."""
+    case, said = _corpus_case(tmp_path), {}
+    case["files"] |= {"expected.json": (_mod._FILE, b"{}"), "empty": (_mod._DIR, b"")}
+    case["files"] |= {".gitignore": (_mod._FILE, b"*.log\n"), "a.log": (_mod._RUNS, b"1\r\n")}
+
+    def act(copy: Path) -> None:
+        said["root"] = findings.find_repo_root(copy) == copy
+        said["is a worktree"] = (copy / ".git").is_file()
+        said["worktrees"] = len(_git_says(copy, "worktree", "list"))
+        said["changed"] = _git_says(copy, "status", "--porcelain", "--ignored")
+        said["ever held"] = {*_git_says(copy, "log", "--all", "--format=", "--name-only")}
+        said["left as it was"] = (copy / "a.log").read_bytes(), (copy / "empty").is_dir()
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    _mod._run_all([case], "agent", keep=False)
+    assert said == {
+        "root": True,
+        "is a worktree": True,
+        "worktrees": 2,  # the other is where the repository is, and has no file in it
+        "changed": [],
+        "ever held": {".gitignore", "a.log", "app.py"},
+        "left as it was": (b"1\r\n", True),
+    }
+    assert [*tmp_path.glob("bench-recall-agent-*")] == []
+
+
+def test_no_agent_has_the_repository_of_another(tmp_path, monkeypatch):
+    """What one commits, or sets for its repository, would be there for the next."""
+    seen = []
+    _agent_that_does(
+        monkeypatch,
+        tmp_path,
+        lambda copy: seen.extend(_git_says(copy, "rev-parse", "--git-common-dir")),
+    )
+    _mod._run_all([_corpus_case(tmp_path)], "agent", keep=True, repeat=2)
+    assert len({*seen}) == 2
+    assert all(Path(common).is_relative_to(tmp_path.resolve()) for common in seen)
+
+
+def test_the_repository_of_a_copy_is_made_without_the_users_settings(tmp_path, monkeypatch):
+    """One who signs commits was asked for a passphrase for each copy, and a hook of theirs
+    ran in it."""
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "pre-commit").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    (hooks / "pre-commit").chmod(0o755)
+    (tmp_path / ".gitconfig").write_text(
+        f"[core]\nhooksPath = {hooks}\n[commit]\ngpgSign = true\n[gpg]\nprogram = false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "nowhere"))
+    _agent_that_does(monkeypatch, tmp_path, lambda _copy: None)
+    assert len(_mod._run_all([_corpus_case(tmp_path)], "agent", keep=False)) == 1
+
+
+@pytest.mark.parametrize("how", ["missing", "failing"])
+def test_a_repository_that_cannot_be_made_is_an_error_and_no_traceback(
+    tmp_path, monkeypatch, capsys, how
+):
+    _corpus_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(_mod.subprocess, "run", lambda *_a, **_k: pytest.fail("an agent ran"))
+    path = tmp_path / "bin"
+    path.mkdir()
+    if how == "failing":
+        (path / "git").write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+        (path / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", str(path))
+    assert _mod.main(["--run"]) == 1
+    said = capsys.readouterr().err
+    assert "Error: " in said and "git" in said
 
 
 def test_a_run_that_keeps_nothing_names_no_copy(tmp_path, monkeypatch, capsys):
@@ -2053,9 +2137,10 @@ def test_nothing_an_agent_writes_reaches_a_later_one(tmp_path, monkeypatch, how)
 
     def agent(argv, cwd, **_k):
         own = [p for d in (cwd, argv[-1]) for p in Path(d).rglob("*") if p.is_file()]
-        given.append({p.name: p.read_text(encoding="utf-8") for p in own})
+        given.append({p.name: p.read_text(encoding="utf-8") for p in own if p.name != ".git"})
         for path in [*tmp_path.rglob("*")]:
-            if how == "edited" and path.is_file():
+            # What git holds is read-only.
+            if how == "edited" and path.is_file() and os.access(path, os.W_OK):
                 path.write_text("edited\n", encoding="utf-8")
             if how == "added" and path.is_dir():
                 (path / "__pycache__").mkdir(exist_ok=True)
@@ -2115,8 +2200,8 @@ def test_an_agent_is_given_the_empty_directories_too(tmp_path, monkeypatch):
     (corpus / "c" / "var" / "log").mkdir(parents=True)
     assert not set(digests()) & set(before)
     assert given == [
-        [["docs", "docs/a.md"], ["app.py"]],
-        [["docs", "docs/a.md", "output"], ["app.py", "var", "var/log"]],
+        [["docs", "docs/a.md"], [".git", "app.py"]],
+        [["docs", "docs/a.md", "output"], [".git", "app.py", "var", "var/log"]],
     ]
 
 

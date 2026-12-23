@@ -649,6 +649,42 @@ def _agent_env() -> dict[str, str]:
     }
 
 
+def _git(at: Path, *args: str) -> None:
+    """Run git in `at` without the user's settings, which can sign a commit or run a hook."""
+    env = _agent_env() | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    try:
+        subprocess.check_call(
+            ["git", "-c", "user.name=nobody", "-c", "user.email=nobody@localhost", *args],
+            cwd=at,
+            env=env,
+            stdout=subprocess.DEVNULL,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RecallError(f"git {args[0]} failed in {at}, so there is no copy to audit") from exc
+
+
+def _worktree(tree: _Tree, copy: Path) -> Path:
+    """`copy` with `tree` in it, made a git worktree of a new repository beside it.
+
+    The plugin's tools refuse to work outside a repository. A worktree of this one would
+    give the agent every answer, which its history holds, and one repository for all copies
+    would give it what the agents before it had done.
+
+    The files are written and not checked out: git keeps no empty directory, and can
+    change the end of a line.
+    """
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    # A case can have any name, so the repository gets one that nothing has.
+    repository = Path(tempfile.mkdtemp(prefix="repository-", dir=copy.parent))
+    _git(repository, "init", "--quiet", "--template=", "--initial-branch=main")
+    _git(repository, "commit", "--quiet", "--allow-empty", "--message=Start")
+    _git(repository, "worktree", "add", "--quiet", "--no-checkout", "-b", "work", str(copy))
+    _write_tree(tree, copy)
+    _git(copy, "add", "--all", "--force")
+    _git(copy, "commit", "--quiet", "--allow-empty", "--message=Add the project")
+    return copy
+
+
 @contextlib.contextmanager
 def _in_place(copy: Path, case_id: str) -> Iterator[None]:
     """Refuse the audit if the path of `copy` leads to anything else when the block ends.
@@ -683,7 +719,7 @@ def run_case(
     usage_format: str = "none",
     skill_dir: str = "",
 ) -> tuple[Path, dict]:
-    """Write the case into `workdir`, audit it with `agent_cmd`, return that copy.
+    """Write the case into a worktree in `workdir`, audit it with `agent_cmd`, return that.
 
     A copy rather than the corpus itself: the agent writes a findings store, and
     a run must not leave one inside the corpus, where the next retrieval bench
@@ -699,7 +735,7 @@ def run_case(
     `parse_usage` read out of the agent's stdout. The stdout goes no further.
     """
     given = {name: file for name, file in case["files"].items() if name != "expected.json"}
-    target = _write_tree(given, workdir / case["id"])
+    target = _worktree(given, workdir / case["id"])
     argv = _argv(case, agent_cmd, target, skill_dir)
     started = time.monotonic()
     try:
@@ -960,8 +996,8 @@ def _read_tree(root: Path) -> _Tree:
 
 
 def _write_tree(tree: _Tree, root: Path) -> Path:
-    """`root`, made here with all of `tree` in it."""
-    root.mkdir(parents=True)
+    """`root`, made here if it is not there, with all of `tree` in it."""
+    root.mkdir(parents=True, exist_ok=True)
     for name, (kind, data) in tree.items():
         path = root / name
         folder = path if kind == _DIR else path.parent
