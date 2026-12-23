@@ -580,6 +580,17 @@ def _agent_dir(keep: bool) -> Iterator[Path]:
 
 
 @contextlib.contextmanager
+def _open_dir(folder: Path) -> Iterator[int]:
+    """`folder`, made here unless it is there, as an open directory."""
+    folder.mkdir(exist_ok=True)
+    opened = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield opened
+    finally:
+        os.close(opened)
+
+
+@contextlib.contextmanager
 def _kept_dirs(keep: bool, repeat: int) -> Iterator[list[int | None]]:
     """For each repetition the open directory its links go to, or None without `keep`.
 
@@ -590,17 +601,12 @@ def _kept_dirs(keep: bool, repeat: int) -> Iterator[list[int | None]]:
         yield [None] * repeat
         return
     kept = Path(tempfile.mkdtemp(prefix="bench-recall-kept-"))
-    opened: list[int | None] = []
+    folders = [kept] if repeat == 1 else [kept / f"r{n + 1}" for n in range(repeat)]
     with contextlib.ExitStack() as closing:
         closing.callback(
             print, f"[info] links to the copies whose agent finished: {kept}", file=sys.stderr
         )
-        for folder in [kept] if repeat == 1 else [kept / f"r{n + 1}" for n in range(repeat)]:
-            folder.mkdir(exist_ok=True)
-            into = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            closing.callback(os.close, into)
-            opened.append(into)
-        yield opened
+        yield [closing.enter_context(_open_dir(folder)) for folder in folders]
 
 
 def _keep(audited: Path, into: int) -> None:
