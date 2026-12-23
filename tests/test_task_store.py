@@ -424,6 +424,21 @@ def test_a_pipe_in_place_of_the_list_or_its_lock_is_refused(tmp_path, piped):
     assert str(path.parent / piped) in raised[0]
 
 
+def test_a_pipe_that_something_reads_is_no_lock_either(tmp_path):
+    """With no reader the open fails. With one it succeeded, `flock` took the pipe, and
+    the list was written under a lock that is no file."""
+    path = _path(tmp_path)
+    path.parent.mkdir()
+    lock = path.parent / ".lock"
+    os.mkfifo(lock)
+    reader = os.open(lock, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with pytest.raises(task_store.findings.FindingError, match="not a regular file"):
+            _add_then_fail(task_store.Store(path))
+    finally:
+        os.close(reader)
+
+
 # ── retention and redaction ───────────────────────────────────────────────────
 
 
@@ -479,7 +494,8 @@ def test_text_is_redacted_before_it_is_stored(tmp_path):
     task = store.read()["tasks"][task["id"]]
     closed, (nested,) = task["metadata"].values()
     assert closed.startswith("leaked ") and nested["n"] == 3
-    assert (task["status"], task["session"]) == ("in_progress", "s2")
+    # Two sessions have updated it, so it is no longer one session's alone.
+    assert (task["status"], task["session"]) == ("in_progress", "")
 
 
 # ── anchors ───────────────────────────────────────────────────────────────────
@@ -625,7 +641,7 @@ def test_a_file_that_cannot_be_read_is_told_from_one_that_is_not_there(tmp_path)
     target.write_text("x\n", encoding="utf-8")
     target.chmod(0)
     assert task_store.validation(task, tmp_path, "s") == "stale"
-    task_store.edit(task, "s", {}, tmp_path)
+    task_store.edit(task, "s", {}, tmp_path, ["app.py"])
     assert task["anchors"] == [{"anchor": "app.py", "fingerprint": task_store.UNREADABLE}]
     assert task_store.validation(task, tmp_path, "s") == "unverified"
     target.chmod(0o644)

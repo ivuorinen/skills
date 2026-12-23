@@ -85,8 +85,9 @@ _ID_RE = re.compile(r"[1-9][0-9]*")
 _LIST_ID_RE = re.compile(r"[0-9a-f]{8}")
 # The fields a caller writes free text into: each is redacted before it is
 # stored, and fenced when a process other than its author reads it back. `authors`
-# holds the session that wrote each one, apart from `session`, which any update
-# stamps: a status change is no evidence about text it did not touch.
+# holds the session that wrote each one, apart from `session`: a status change is no
+# evidence about text it did not touch. `session` is the only one to have updated the
+# task, and empty once a second one has.
 TEXT_FIELDS = ("subject", "description", "active_form", "owner", "metadata")
 # What `authors` names a session for: every text field, and the anchor paths.
 AUTHORED = (*TEXT_FIELDS, "anchors")
@@ -303,8 +304,8 @@ class Store:
 
     def __init__(self, path: Path | None) -> None:
         self.path = path
-        # The name of a list this process starts. Every list counts ids from 1, so
-        # an id alone does not say which task it is once there has been a second one.
+        # The name of the next list this process starts. Every list counts ids from
+        # 1, so an id alone does not say which task it is once there has been a second.
         self._list_id = secrets.token_hex(4)
         self._memory = _empty(self._list_id)
         self._next_id = 1
@@ -367,6 +368,8 @@ class Store:
             else:
                 findings._atomic_write(self.path, _dump(state), mode=0o600)
                 self._next_id = state["next_id"]
+                # Should this file go, the list that follows is another one.
+                self._list_id = secrets.token_hex(4)
         for tid, task in state["tasks"].items():
             if tid not in unseen:
                 self.saw(task)
@@ -427,23 +430,26 @@ def edit(
     root: Path | None,
     anchors: list[str] | None = None,
 ) -> None:
-    """Apply `changes` to `task`, re-fingerprint its anchors, stamp it as `session`'s.
+    """Apply `changes` to `task`, as `session`.
 
-    Every update re-fingerprints, so the task reads `current` afterwards, unless
-    an anchor cannot be read: the caller updating it is the one vouching for the
-    tree as it now is. `anchors` replaces the list when given.
+    `anchors` replaces the list when given, and only then is the tree fingerprinted:
+    sending them is how a caller says it has checked the files. Fingerprinted on every
+    update, a task given a new owner read `current` to the next run, and nobody had
+    looked at what had changed.
     """
     for key, value in changes.items():
         if key in TEXT_FIELDS:
             value = redacted(value)
             task["authors"][key] = session
         task[key] = value
-    if anchors is None:
-        names = [a["anchor"] for a in task["anchors"]]
-    else:
-        names, task["authors"]["anchors"] = anchors, session
-    task["anchors"] = _fingerprinted(root, names)
-    task["updated"], task["session"] = now(), session
+    if anchors is not None:
+        task["anchors"], task["authors"]["anchors"] = _fingerprinted(root, anchors), session
+    task["updated"] = now()
+    if task["session"] != session:
+        task["session"] = ""
+
+
+_NO_ROOT = "anchors need a project root, and this server has none: leave them out"
 
 
 def anchors(root: Path | None, given: list[str]) -> list[str]:
@@ -456,7 +462,7 @@ def anchors(root: Path | None, given: list[str]) -> list[str]:
     if not given:
         return []
     if root is None:
-        raise ValueError("anchors need a project root, and this server has none")
+        raise ValueError(_NO_ROOT)
     return [_anchor(root, text) for text in given]
 
 
@@ -563,7 +569,7 @@ def _fingerprinted(root: Path | None, names: list[str]) -> list[dict]:
     if not names:
         return []
     if root is None:
-        raise ValueError("anchors need a project root, and this server has none")
+        raise ValueError(_NO_ROOT)
     return [{"anchor": name, "fingerprint": fingerprint(root, name)} for name in names]
 
 
@@ -571,11 +577,11 @@ def validation(task: dict, root: Path | None, session: str) -> str:
     """Whether an open task still describes the tree: current, stale or unverified.
 
     - `stale`: an anchor's file or range changed, appeared, disappeared, or
-      stopped or started being readable since the task was last updated.
+      stopped or started being readable since the anchors were last set.
     - `current`: every anchor matches; or there are none and `session` — this
-      server process — made the last update, so nothing has had a chance to
-      change behind it.
-    - `unverified`: no anchors, and the last update came from an earlier process;
+      server process — is the only one to have updated it, so nothing has had a
+      chance to change behind it.
+    - `unverified`: no anchors, and another process made or updated it;
       or an anchor that could not be read then and cannot be now; or no root to
       check anchors in. Nothing here can say whether its work happened since.
 

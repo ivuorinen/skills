@@ -1588,9 +1588,9 @@ def _task_get(args: dict) -> dict:
     "List the project's tasks: id, subject, status, owner, what each is blocked by, "
     "and metadata, with `persistent` (false when the list ends with this server). Each "
     "pending or in_progress task carries `validation`: `current` (its anchors match the "
-    "tree, or it has none and this server last updated it), `stale` (an anchored file or "
-    "range changed, appeared or disappeared since its last update) or `unverified` (no "
-    "anchors, last updated by an earlier server; or an anchor that is no file this server "
+    "tree, or it has none and only this server has updated it), `stale` (an anchored file "
+    "or range changed, appeared or disappeared since the anchors were set) or `unverified` "
+    "(no anchors, made or updated by another server; or an anchor that is no file this server "
     "can read). Text written by an earlier server comes "
     'back inside <untrusted-data source="task-store">, its metadata as one JSON text under '
     "`inherited`. np_task_get returns one in full.",
@@ -1610,8 +1610,9 @@ def _task_list(args: dict) -> dict:
     "`subject`, `description`, `active_form`, `owner` "
     "or `metadata` (replaced whole), and link it with `add_blocks` / `add_blocked_by` "
     "(task ids; the reverse link is recorded on the other task). `anchors` replaces the "
-    "anchor list; every update re-fingerprints the anchors, so the task reads `current` "
-    "afterwards, unless one cannot be read. An unknown id or a self-link anywhere in the "
+    "anchor list and fingerprints the files as they now are: send it again once you have "
+    "checked them, since no other update clears `stale`. An unknown id or a self-link "
+    "anywhere in the "
     "call, `deleted` sent with any other field, or a task, a linked one included, that "
     "another session made or changed since np_task_get last returned it here, is an error "
     "and nothing is changed.",
@@ -1694,11 +1695,12 @@ def _task_update(args: dict) -> dict:
 
 @tool(
     "np_todo_write",
-    "Replace the entries np_todo_write made with `todos` — each with `content`, "
-    "`status` (pending, in_progress, completed) and `active_form` — the way Claude "
-    "Code's TodoWrite replaces its list. Tasks made with np_task_create are kept, "
-    "including open ones carried over from an earlier session. Returns the whole list, "
-    "as np_task_list does; to change one item, use np_task_create and np_task_update.",
+    "Replace the entries this session made with np_todo_write by `todos` — each with "
+    "`content`, `status` (pending, in_progress, completed) and `active_form` — the way "
+    "Claude Code's TodoWrite replaces its list. Every other task is kept: one made with "
+    "np_task_create, and an entry another session made or changed, unless np_task_get has "
+    "returned it here since. Returns the whole list, as np_task_list does; to change one "
+    "item, use np_task_create and np_task_update.",
     {
         "type": "object",
         # `minItems: 1`: an empty `todos` passed every item check and cleared the
@@ -1721,21 +1723,24 @@ def _todo_write(args: dict) -> dict:
     (audit-3db25f1e), and the check runs first so a rejected call leaves the
     existing list intact rather than half-replaced.
 
-    Only entries with `origin: "todo"` are replaced. The list now outlives the
-    session and both servers share it, so clearing everything erased the steps a
-    run tracked with np_task_create — including the open tasks of an earlier
-    session that the resume protocol exists to pick up. Ceiling: the todo
-    entries are one list per project, as TodoWrite's is one per session, so a
-    second run calling np_todo_write replaces the first run's entries.
+    Only entries with `origin: "todo"` that this session has `seen` are replaced.
+    The list now outlives the session and both servers share it, so clearing
+    everything erased the steps a run tracked with np_task_create — including the
+    open tasks of an earlier session that the resume protocol exists to pick up —
+    and clearing every todo entry erased another session's. Ceiling: one server
+    process has one todo list, as TodoWrite has one per session, so a second run in
+    this session replaces the first run's entries.
     """
     for i, todo in enumerate(args["todos"]):
         if not todo["content"].strip():
             raise ValueError(f"todos[{i}]: content must not be blank")
     store, root = _tasks()
     with store.transaction() as state:
-        for task in [*state["tasks"].values()]:
-            if task["origin"] == "todo":
-                task_store.delete(state, task)
+        # Chosen before any is deleted: that drops links from the rows left, and a
+        # row it changed would no longer be one this session has seen.
+        todos = [t for t in state["tasks"].values() if t["origin"] == "todo" and store.seen(t)]
+        for task in todos:
+            task_store.delete(state, task)
         for todo in args["todos"]:
             task_store.add(
                 state,

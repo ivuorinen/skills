@@ -1998,7 +1998,7 @@ def test_task_create_get_update_list_round_trip():
                 "owner": "audit",
                 "blocked_by": [],
                 "metadata": {"closed": "clean"},
-                # No anchors, and this process made the last update.
+                # No anchors, and no other process has updated it.
                 "validation": "current",
             }
         ],
@@ -2160,6 +2160,22 @@ def test_an_id_two_lists_have_issued_comes_with_another_list_id(tmp_path, monkey
     theirs = first_task(None if change == "memory-restarted" else found)
     assert ours["task"]["id"] == theirs["task"]["id"] == "1"
     assert ours["list_id"] != theirs["list_id"]
+
+
+def test_the_list_after_a_deleted_one_has_a_list_id_of_its_own(tmp_path):
+    """The server that had made the file gave its name to the empty list after it, so
+    a run could not tell that its steps were gone."""
+    tasks_file = _git_repo(tmp_path)
+    mod = _load()
+    first = _structured(_call(mod, "np_task_create", {"subject": "s"}))
+    tasks_file.unlink()
+    listed = [_structured(_call(mod, "np_task_list", {})) for _ in range(2)]
+    second = _structured(_call(mod, "np_task_create", {"subject": "s"}))
+    assert [answer["tasks"] for answer in listed] == [[], []]
+    assert {answer["list_id"] for answer in listed} == {second["list_id"]}
+    assert second["list_id"] != first["list_id"]
+    # The ids still count on, so one the run holds names nothing here.
+    assert (first["task"]["id"], second["task"]["id"]) == ("1", "2")
 
 
 def test_both_registered_servers_share_one_task_list(tmp_path):
@@ -2362,7 +2378,7 @@ def test_the_task_tools_work_without_a_project_root(tmp_path_factory, monkeypatc
     # An anchor needs a root to be confined to; with none it is refused.
     refused = _call(mod, "np_task_create", {"subject": "s", "anchors": ["app.py"]})
     assert refused["isError"] is True
-    assert "anchors need a project root" in refused["content"][0]["text"]
+    assert "this server has none: leave them out" in refused["content"][0]["text"]
 
 
 # ── validation of open tasks against their anchors ───────────────────────────
@@ -2372,7 +2388,7 @@ def _validation(mod, tid: str) -> str:
     return _structured(_call(mod, "np_task_get", {"task_id": tid}))["task"]["validation"]
 
 
-def test_an_edited_anchor_makes_its_task_stale_until_the_next_update(tmp_path):
+def test_an_edited_anchor_makes_its_task_stale_until_its_anchors_are_sent_again(tmp_path):
     (tmp_path / "src").mkdir()
     target = tmp_path / "src" / "app.py"
     target.write_text("one\ntwo\nthree\n", encoding="utf-8")
@@ -2385,8 +2401,12 @@ def test_an_edited_anchor_makes_its_task_stale_until_the_next_update(tmp_path):
 
     target.write_text("one\nTWO\nthree\n", encoding="utf-8")
     assert _validation(mod, tid) == "stale"
-    # The update re-fingerprints: whoever updates the task vouches for the tree.
-    _structured(_call(mod, "np_task_update", {"task_id": tid, "status": "in_progress"}))
+    # A new status or owner is no word about the files. It read `current` after one, so
+    # a run that stopped there hid the change from the next.
+    for change in ({"status": "in_progress"}, {"owner": "run"}, {"metadata": {"n": 1}}):
+        _structured(_call(mod, "np_task_update", {"task_id": tid, **change}))
+        assert _validation(mod, tid) == "stale"
+    _structured(_call(mod, "np_task_update", {"task_id": tid, "anchors": ["src/app.py"]}))
     assert _validation(mod, tid) == "current"
 
     replaced = _structured(_call(mod, "np_task_update", {"task_id": tid, "anchors": ["b.py"]}))
@@ -2472,11 +2492,12 @@ def test_text_from_an_earlier_server_is_fenced_and_unanchored_tasks_unverified(t
     mine = _create(later, "step 4")
     rows = {t["id"]: t for t in _structured(_call(later, "np_task_list", {}))["tasks"]}
     assert rows[mine]["subject"] == "step 4"
-    # A status change vouches for the tree and not for text it did not touch.
+    # A status change vouches neither for the work behind the task nor for text it did
+    # not touch.
     updated = _structured(
         _call(later, "np_task_update", {"task_id": plain, "status": "in_progress"})
     )["task"]
-    assert updated["validation"] == "current"
+    assert updated["validation"] == "unverified"
     assert updated["subject"].startswith(fence) and updated["description"].startswith(fence)
     # Rewriting one field makes that field this server's, and no other.
     updated = _structured(_call(later, "np_task_update", {"task_id": plain, "subject": "step 1"}))
@@ -2501,7 +2522,7 @@ def test_anchor_paths_from_an_earlier_server_are_fenced(tmp_path):
     assert task["anchors"][0].startswith(fence) and planted in task["anchors"][0]
     # Where the text came from is this server's bookkeeping, not part of the task.
     assert not {"authors", "session"} & set(task)
-    # A status change re-fingerprints the paths and does not vouch for their text.
+    # A status change does not vouch for the text of the paths.
     for change, own in (({"status": "in_progress"}, False), ({"anchors": ["app.py"]}, True)):
         updated = _structured(_call(later, "np_task_update", {"task_id": tid, **change}))["task"]
         assert updated["anchors"][0].startswith(fence) is not own
@@ -2630,6 +2651,23 @@ def test_todo_write_replaces_only_its_own_entries():
     todo = _structured(_call(mod, "np_task_get", {"task_id": listed[1]["id"]}))["task"]
     assert (todo["active_form"], todo["origin"]) == ("Doing step 3", "todo")
     assert _structured(_call(mod, "np_task_get", {"task_id": created}))["task"]["origin"] == "task"
+
+
+def test_todo_write_keeps_an_entry_another_session_wrote_until_it_is_read(tmp_path):
+    """One session's list erased another's, open entries included, and git holds no
+    copy. np_task_update already refused to delete a task its caller had not read."""
+    _git_repo(tmp_path)
+    mine, other = _load(), _load()
+    theirs = _structured(_call(other, "np_todo_write", _todos("theirs")))["tasks"][0]["id"]
+    first = _structured(_call(mine, "np_todo_write", _todos("mine 1", "mine 2")))["tasks"]
+    # Removing the first of two linked entries changes the second one's row.
+    link = {"task_id": first[1]["id"], "add_blocks": [first[2]["id"]]}
+    _structured(_call(mine, "np_task_update", link))
+    kept, own = _structured(_call(mine, "np_todo_write", _todos("mine 3")))["tasks"]
+    assert (kept["id"], own["subject"]) == (theirs, "mine 3")
+    _structured(_call(mine, "np_task_get", {"task_id": theirs}))
+    (row,) = _structured(_call(mine, "np_todo_write", _todos("mine 4")))["tasks"]
+    assert row["subject"] == "mine 4"
 
 
 def test_todo_write_answers_with_the_list_it_stored(tmp_path):

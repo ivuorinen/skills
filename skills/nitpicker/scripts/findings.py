@@ -45,6 +45,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 
 # One fixed git invocation, list argv, no shell.
 import subprocess  # nosec B404
@@ -637,6 +638,9 @@ def store_lock(root: Path):
     except OSError as exc:
         raise FindingError(f"{lock}: cannot open the store lock ({exc.strerror})") from None
     with os.fdopen(fd, "w") as f:
+        # A pipe that something reads does open, and can be locked like a file.
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise FindingError(f"{lock}: the store lock is not a regular file")
         _acquire_with_deadline(f, lock)
         try:
             yield
