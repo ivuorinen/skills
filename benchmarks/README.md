@@ -303,8 +303,10 @@ audit there can be unfinished, or changed since by a later agent or by whoever l
 and nothing in it would tell. To grade one again, copy it to a directory of your own as
 `<case-id>/`. What is graded is then what you put there. A finding or a link that names a
 file by its full path does not lead into that copy, so it can lose a credit that it had in
-the run. `--grade` follows no link: it refuses a directory behind one, and says where that
-leads, and an audit that is one.
+the run. `--grade` follows no link: it refuses a directory behind one and an audit that is
+one, and says where each leads. Audits in several places are graded where they are, one
+call for each: `--grade <dir> --case <case-id>`, with the directory that holds
+`<case-id>/`.
 
 An audit holds no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:

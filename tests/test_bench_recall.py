@@ -1515,8 +1515,22 @@ def test_a_link_in_the_place_of_an_audit_is_not_followed(tmp_path, to):
     batch.mkdir()
     _audited(tmp_path / "audits", {}).rename(there)
     (batch / "c").symlink_to(there)
-    with pytest.raises(_mod.RecallError, match="batch/c is a link; put the audit itself there"):
+    with pytest.raises(_mod.RecallError, match=f"batch/c is a link to {there};"):
         _mod._grade_dir([CASE], batch)
+
+
+def test_an_audit_behind_a_link_is_graded_where_it_is(tmp_path):
+    """The error said to put the audit in the place of the link. A finding that names a
+    file by its full path can lose its credit by that."""
+    there, batch = tmp_path.resolve() / "mine" / "c", tmp_path.resolve() / "batch"
+    there.parent.mkdir()
+    batch.mkdir()
+    _audited(tmp_path / "audits", {}).rename(there)
+    (batch / "c").symlink_to(there)
+    with pytest.raises(_mod.RecallError, match=r"name the directory it is in, with --case c$"):
+        _mod._grade_dir([CASE], batch)
+    (row,) = _mod._grade_dir([CASE], there.parent)
+    assert row["found"] is True
 
 
 @pytest.mark.parametrize("given", ["batch", "above/batch"], ids=["itself", "above-it"])

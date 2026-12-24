@@ -1320,7 +1320,10 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
     for case in cases:
         audited = root / case["id"]
         if audited.is_symlink():
-            raise RecallError(f"{audited} is a link; put the audit itself there")
+            raise RecallError(
+                f"{audited} is a link to {os.path.realpath(audited)}; to grade that one, name "
+                f"the directory it is in, with --case {case['id']}"
+            )
         if not audited.is_dir():
             raise RecallError(
                 f"{case['id']}: no audited copy at {audited}; name one that is there with --case"
