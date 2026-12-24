@@ -633,6 +633,100 @@ def test_retention_drops_an_old_completed_task_and_keeps_an_old_open_one(tmp_pat
     assert [*store.read()["tasks"]] == ["2", "3"]
 
 
+_FULL = "the task list is full"
+
+
+def _full_list(tmp_path, monkeypatch, size: int, **over) -> Path:
+    """A list an earlier session left, of `size` tasks and over the limit."""
+    path = _path(tmp_path)
+    _write(path, [_record(str(i), **over) for i in range(1, size + 1)])
+    monkeypatch.setattr(task_store, "_LIST_BYTES", 1)
+    return path
+
+
+def test_what_sessions_leave_open_does_not_grow_without_end(tmp_path, monkeypatch):
+    """An open task is kept however old it is, and every session reads, lists and writes
+    all of them. A restart did not clear what a loop had left."""
+    monkeypatch.setattr(task_store, "_LIST_BYTES", 5_000)
+    path, made = _path(tmp_path), 0
+    with pytest.raises(task_store.TaskStoreError, match=_FULL):
+        for made in range(1000):
+            with task_store.Store(path, f"session {made}").transaction() as state:
+                task_store.add(state, f"session {made}", "step")
+    assert 5 < made < 50
+    assert len(task_store.Store(path, "next").read()["tasks"]) == made, "the refused one is not in"
+    assert path.stat().st_size < 4 * 5_000
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_a_change_is_refused_whole_where_it_adds_too_much(tmp_path, monkeypatch, persistent):
+    store = task_store.Store(_path(tmp_path) if persistent else None, "s")
+    with store.transaction() as state:
+        task_store.add(state, "s", "kept")
+    before = store.read()
+    monkeypatch.setattr(task_store, "_LIST_BYTES", 5_000)
+    with pytest.raises(task_store.TaskStoreError, match=_FULL), store.transaction() as state:
+        task_store.edit(task_store.find(state, "1"), "s", {"status": "completed"})
+        task_store.add(state, "s", "x" * 5_000)
+    assert store.read() == before
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda state, task: task_store.edit(task, "another", {"status": "completed"}),
+        lambda state, task: task_store.edit(task, "another", {"status": "in_progress"}),
+        lambda state, task: task_store.edit(task, "another", {"subject": "short"}),
+        lambda state, task: task_store.delete(state, task),
+        lambda state, task: (
+            task_store.delete(state, task),
+            task_store.add(state, "another", "task 1"),
+        ),
+    ],
+    ids=["closed", "taken over", "shortened", "deleted", "replaced"],
+)
+def test_a_full_list_takes_what_adds_nothing(tmp_path, monkeypatch, change):
+    """The work in it can be finished, and nothing unfinished has to go for that."""
+    path = _full_list(tmp_path, monkeypatch, 9, revision=9)
+    with task_store.Store(path, "another").transaction() as state:
+        change(state, task_store.find(state, "1"))
+    left = task_store.Store(path, "another").read()["tasks"]
+    assert left.get("1") != _record("1")
+    assert {str(i) for i in range(2, 10)} <= {*left}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda state, task: task_store.add(state, "another", "x"),
+        lambda state, task: task_store.edit(task, "another", {"description": "more"}),
+        lambda state, task: task_store.edit(task, "another", {"metadata": {"a": 1}}),
+        lambda state, task: task_store.edit(
+            task, "another", {}, [{"path": "a", "fingerprint": "b"}]
+        ),
+        lambda state, task: task_store.link(task, task_store.find(state, "2")),
+    ],
+    ids=["a task", "a text", "metadata", "an anchor", "a link"],
+)
+def test_a_full_list_takes_nothing_more(tmp_path, monkeypatch, change):
+    path = _full_list(tmp_path, monkeypatch, 2)
+    held = path.read_bytes()
+    with (
+        pytest.raises(task_store.TaskStoreError, match="ask the user before one of those goes"),
+        task_store.Store(path, "another").transaction() as state,
+    ):
+        change(state, task_store.find(state, "1"))
+    assert path.read_bytes() == held
+
+
+def test_what_has_expired_makes_room_first(tmp_path, monkeypatch):
+    old = (datetime.now(UTC) - timedelta(days=8)).isoformat(timespec="seconds")
+    path = _full_list(tmp_path, monkeypatch, 2, status="completed", updated=old)
+    with task_store.Store(path, "s").transaction() as state:
+        task_store.add(state, "s", "step")
+    assert [*task_store.Store(path, "s").read()["tasks"]] == ["3"]
+
+
 def test_an_update_that_repeats_what_is_there_is_an_update(tmp_path, monkeypatch):
     """In the second of the last write it leaves the row as it was. The task still read
     `current` to its maker, which says that no other session has updated it."""

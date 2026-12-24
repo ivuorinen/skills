@@ -2904,6 +2904,18 @@ def test_task_update_refuses_a_blank_subject_and_leaves_the_task_intact():
     assert (task["subject"], task["status"]) == ("step 1", "pending")
 
 
+def test_todo_write_keeps_its_entries_where_the_new_ones_are_too_much(monkeypatch):
+    """It removes the earlier ones first, and the refusal comes after both."""
+    mod = _load()
+    todo = {"content": "step", "active_form": "Stepping", "status": "pending"}
+    _structured(_call(mod, "np_todo_write", {"todos": [todo]}))
+    monkeypatch.setattr(mod.task_store, "_LIST_BYTES", 1)
+    result = _call(mod, "np_todo_write", {"todos": [todo, todo]})
+    assert result["isError"] is True
+    assert "the task list is full" in result["content"][0]["text"]
+    assert [t["id"] for t in _structured(_call(mod, "np_task_list", {}))["tasks"]] == ["1"]
+
+
 # ── tool errors are fenced at the dispatch boundary (prompt-safety-6e843137) ──
 
 

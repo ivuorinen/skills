@@ -48,6 +48,12 @@ FILE_NAME = "tasks.json"
 # kept however old it is: it is the record of unfinished work. So is a completed one
 # with a link to a task that is kept.
 RETENTION = timedelta(days=7)
+# A list over this size takes no change that adds to it. What sessions leave open has no
+# other end, and each session reads, lists and writes back all of it.
+_LIST_BYTES = 2**20
+# What a change of status or a new id writes. It is not counted, so a full list can still be
+# worked off, and an entry replaced by one like it.
+_UNCOUNTED = {"id": "", "status": "", "revision": 0}
 GIT_TIMEOUT = 10
 # No more than this is read of a file, and a larger one has no fingerprint.
 _MAX_BYTES = 4 * 2**20
@@ -330,6 +336,11 @@ def _dump(state: State) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
+def _size(state: State) -> int:
+    """About how much the tasks in `state` take, without `_UNCOUNTED`."""
+    return len(json.dumps([task | _UNCOUNTED for task in state["tasks"].values()]))
+
+
 def _version(task: dict) -> str:
     """A digest of the whole stored row.
 
@@ -447,13 +458,24 @@ class Store:
         Every row that changed here and that another session made or updated loses its
         `session`. They are found by comparing, since a link and a deletion both write to
         rows no caller named.
+
+        A change that adds to a list over `_LIST_BYTES` is a TaskStoreError, and nothing
+        of it is stored.
         """
         with self._lock():
             state = self.read()
+            held = _size(state)
             before = {tid: _version(task) for tid, task in state["tasks"].items()}
             unseen = {tid for tid, version in before.items() if self._seen.get(tid) != version}
             yield state
             _prune(state)
+            if _size(state) > max(held, _LIST_BYTES):
+                raise TaskStoreError(
+                    f"the task list is full: at {_LIST_BYTES} bytes it takes no change that adds "
+                    "to it, and this one is not stored. A status can still be changed, and a "
+                    "completed task can be deleted. An open one is a run's unfinished work: ask "
+                    "the user before one of those goes."
+                )
             for tid, task in state["tasks"].items():
                 if task["session"] != self.session and _version(task) != before.get(tid):
                     task["session"] = ""
