@@ -483,7 +483,6 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
         matches.append(
             {
                 "id": finding["id"],
-                "severity": finding["severity"],
                 "severity_ok": _severity_meets(finding["severity"], case["severity_floor"]),
                 "class_signal": bool(class_tokens & set(haystack.split())),
             }
@@ -536,7 +535,6 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
         "found": best is not None,
         "severity_ok": bool(best and best["severity_ok"]),
         "class_signal": bool(best and best["class_signal"]),
-        "matched_severity": (best or {}).get("severity", ""),
         "findings_filed": len(filed),
         "findings_on_target": len(matches),
         "store_missing": store_missing,
@@ -1047,8 +1045,8 @@ def run_record(
     `main` fills in the rows and the totals afterwards. The digests are of what
     `_frozen` read, which is what every agent is given.
 
-    The rows carry counts the grader and `parse_usage` produced, never agent
-    output. The command template is recorded as a digest: an operator's can carry
+    The rows carry grades, counts and model ids, and no text of a finding, which
+    the agent writes. The command template is recorded as a digest: an operator's can carry
     a credential in a format no redaction knows, and a comparison only asks
     whether two runs used the same one. `timeout` is the one this run used.
     """

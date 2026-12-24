@@ -237,6 +237,21 @@ def test_severity_floor_is_at_or_above_not_equal(tmp_path, severity, ok):
     assert row["severity_ok"] is ok
 
 
+def test_a_row_holds_no_text_of_a_finding(tmp_path):
+    """The agent under test writes its findings, and the rows go into a record that is
+    committed. One of them held the severity as the finding stated it."""
+    root = _audited(tmp_path, {"title": "PLANTED", "body": "## Problem\n\nPLANTED\n"})
+    [left] = root.rglob("open/*.md")
+    text = left.read_text(encoding="utf-8")
+    for stated in ("severity: high", "auditor: security", "category: security"):
+        assert stated in text
+        text = text.replace(stated, stated.split(":")[0] + ": PLANTED")
+    left.write_text(text, encoding="utf-8")
+    row = _mod.grade_case(CASE, root)
+    assert row["found"] is True and row["severity_ok"] is False
+    assert "planted" not in json.dumps(row).lower()
+
+
 def test_an_unknown_severity_fails_rather_than_passing():
     """A typo in a floor must not silently satisfy itself."""
     assert _mod._severity_meets("high", "high")
