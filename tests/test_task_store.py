@@ -811,7 +811,24 @@ def test_no_change_takes_a_list_past_its_size(tmp_path, persistent):
     assert len(task_store._dump(store.read())) < task_store._LIST_BYTES + 8 * 1_000
 
 
-def test_every_task_of_a_full_list_has_room_for_how_it_ended(tmp_path, monkeypatch):
+def test_a_long_task_of_a_full_list_takes_a_note_once_it_is_shorter(tmp_path, monkeypatch):
+    """It has used up the room kept for it, and the error gave only that size, which it had
+    passed long before."""
+    long = "x" * (3 * task_store._TASK_BYTES)
+    store = task_store.Store(_full_list(tmp_path, monkeypatch, 1, description=long), "s")
+    note = {"closed": "y" * 300}
+    with pytest.raises(task_store.TaskStoreError) as refused, store.transaction() as state:
+        task_store.edit(task_store.find(state, "1"), "s", {"metadata": note})
+    assert _FULL in str(refused.value)
+    assert "or than it has already" in str(refused.value)
+    for changes in ({"status": "completed"}, {"description": long[:-400], "metadata": note}):
+        with store.transaction() as state:
+            task_store.edit(task_store.find(state, "1"), "s", changes)
+    task = store.read()["tasks"]["1"]
+    assert (task["status"], task["metadata"]) == ("completed", note)
+
+
+def test_each_short_task_of_a_full_list_has_room_for_how_it_ended(tmp_path, monkeypatch):
     """It is counted when the task is made, so no other task can have used it up."""
     monkeypatch.setattr(task_store, "_LIST_BYTES", 20 * task_store._TASK_BYTES)
     store = task_store.Store(_path(tmp_path), "s")
