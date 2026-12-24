@@ -42,11 +42,12 @@ review surface the skill offers.
      purpose: N/A says there was nothing to look at, this says there was and
      the user chose not to. Reading them as one hides the second.
 
-  Record the state on the task itself, as `closed` beside `run` in its `metadata`,
-  through `np_task_update`, so the readback `_conventions.md` requires before reporting
-  shows every lens's state in one call. A lens closed before a server restart has
-  its state in the text under `metadata.inherited`: report it from there, so that
-  one left out of scope is not read back as clean. Unless this run closed the lens
+  Record the state on the task itself, as `closed` beside `run` in its `metadata`, through
+  `np_task_update`, so the readback `_conventions.md` requires before reporting shows
+  every lens's state in one call. Add `tree` as its § Execution says: a later run keeps
+  the state of a lens only for the tree it was found on. A lens closed before a server
+  restart has its state in the text under `metadata.inherited`: report it from there, so
+  that one left out of scope is not read back as clean. Unless this run closed the lens
   itself, say beside its state that an earlier session did and that this run has not
   checked it.
 - A task in none of those states is a silently skipped lens. Silence =
