@@ -220,15 +220,30 @@ all, by reformatting or in part, is not recognised, and the agent is given it. O
 plugin's checkout only `.claude-plugin/` and `skills/` are copied and digested: its
 `benchmarks/`, `docs/` and `tests/` say where the defects are. A `--skill-dir` that is
 no plugin's checkout is copied whole, with whatever its links lead to. An installed
-plugin is a whole checkout, so use `--skill-dir` for a run that will be compared. And
-nothing confines an agent to its copies: one that searches the machine can find this
-repository, and the copies that were kept. A process that an agent leaves running is not
-ended. It can write to both copies of a later one once they are made, the case and the
-skill, and no check looks for it. So the digests in a record say what each agent was
-given, not what its copies held when it read them, and the check on the loaded plugin
-compares its path and nothing else. An `--agent-cmd` can rule that out: one that starts a
-container for its agent, with nothing in it but what was made for that one, confines the
-agent and ends whatever it started.
+plugin is a whole checkout, so use `--skill-dir` for a run that will be compared.
+
+The bench confines no agent, and does not end what one leaves running. An agent that
+searches the machine can find this repository, and the copies that were kept. A process it
+left can write to every file you can: the copies of a later agent, an audit that is about
+to be graded, a record, `acceptance.json`. No check looks for that and no record shows it.
+The digests say what each agent was given, and the check on the loaded plugin compares its
+path.
+
+So a run that will be compared needs an `--agent-cmd` that starts a container for its
+agent, with nothing in it but what was made for that one. Put this before the `claude` of
+the command above:
+
+```text
+docker run --rm --user <uid>:<gid> --env HOME=/tmp --env ANTHROPIC_API_KEY
+  --volume {dir}/..:{dir}/.. --volume {skill_dir}:{skill_dir}:ro --workdir {dir} <image>
+```
+
+The image needs `claude`, `git` and `python3`, and the container whatever `claude` signs in
+with, here an API key. Paths are the same inside and outside, since a git worktree and the
+check on the loaded plugin go by them. The agent can write to the copy of its case, with
+the repository made for that, and to nothing else of yours. What it started ends with the
+container. An agent that times out ends the run, and its container goes on until you stop
+it.
 
 `--grade` reads the case files and the audited directories where they are, so
 leave both alone while it runs. It takes no `--out`: it cannot tell which corpus
@@ -291,14 +306,10 @@ also hold every pressure case, as `--run` requires, whatever the baseline did; t
 is a fixed rule and not a registered value. `tokens_per_tp` is reported as a delta
 and never gated. Every configuration field that differs is printed.
 
-Nothing signs a record, so whoever can write one of the three files decides the result, and
-that can be an agent which is still running. Commit each record as its run ends, once its
-rows are the ones the run printed on stderr, and push the branch. Then check that branch
-out where no agent can still be running, such as on another machine, and compare there. An
-agent that still runs on this one can write to every checkout here, a new one included.
-
-The result depends on the three files alone, so anyone can repeat it from the commit. That
-checks a result. It is no second evaluation, which the next section forbids.
+Nothing signs a record, so whoever can write one of the three files decides the result. An
+agent in a container of its own, as above, is not one of them. The result depends on the
+three files alone, so anyone can repeat it from the commit that holds them. That checks a
+result. It is no second evaluation, which the next section forbids.
 
 ### Pre-registration
 

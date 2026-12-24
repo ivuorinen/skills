@@ -384,23 +384,24 @@ configurations include them and the comparison still isolates the protocol in C.
 
 ### Phase E — Measure (on PR 3's head before merge; it spends API budget, so it runs only on the owner's explicit go-ahead at that point)
 
-1. **E1. Probe which skill is loaded.** Run one probe per configuration, each with an
-    isolated harness configuration so the installed plugin cannot shadow
-    `--plugin-dir`. Ask each to read the `_verification` reference: the candidate
-    (PR 3 checkout) must succeed and the baseline (main checkout) must fail.
-    Verify: both probes answer as expected. On a mismatch, stop.
+1. **E1. Probe which skill is loaded.** Build the image that `benchmarks/README.md` asks
+    for. Run one probe per configuration with the command of E2. Its container holds no
+    installed plugin that could shadow `--plugin-dir`. Ask each to read the
+    `_verification` reference: the candidate (PR 3 checkout) must succeed and the
+    baseline (main checkout) must fail. Verify: both probes answer as expected. On a
+    mismatch, stop.
 2. **E2. Baseline and candidate runs.** Run `bench-recall --run --repeat 5
     --usage-format claude-stream-json --skill-dir <checkout> --agent-cmd
     <template> --out benchmarks/baselines/<date>-<config>.json`, with the template
-    `benchmarks/README.md` gives, once against the main checkout and once against
-    the PR 3 checkout. Both runs happen on the same day, with the same
-    `agent_cmd_digest` (the template names `{skill_dir}`) and timeout. Verify: both
+    `benchmarks/README.md` gives, the container for each agent included, once against
+    the main checkout and once against the PR 3 checkout. Both runs happen on the same
+    day, with the same image, `agent_cmd_digest` (the template names the image by its
+    id, and `{skill_dir}`) and timeout. Verify: both
     records are written, the corpus digests match, and the model ids are recorded.
-3. **E3. Compare and record.** Commit the records on the PR branch and push it. Check
-    that branch out where no agent can still be running, as `benchmarks/README.md` says,
-    and run `--compare base cand --acceptance benchmarks/acceptance.json` there. Confirm
-    that the `acceptance.json` commit comes before both records. Commit the comparison
-    output on the same branch.
+3. **E3. Compare and record.** Commit the records on the PR branch. Run `--compare base
+    cand --acceptance benchmarks/acceptance.json` on them. Confirm that the
+    `acceptance.json` commit comes before both records. Commit the comparison output on
+    the same branch, and push it.
     - In one commit, take `security` out of `grandfathered` in
       `evals/pressure-records.json` and add one `security` record.
       `validate-evals.py` refuses a command that has two records or is in both
