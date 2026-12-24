@@ -184,7 +184,7 @@ uv run --quiet scripts/bench-recall.py --compare <base>.json <cand>.json \
 in memory. The case files, the digests and the copies each agent gets come from there, so
 nothing that is written during a run changes what a later copy is made from. Links are
 followed, so a copy holds the files they named. One that leads out of its case, or out of
-the plugin, ends the run before any agent starts. `{skill_dir}` is a copy made for each
+the skill, ends the run before any agent starts. `{skill_dir}` is a copy made for each
 agent.
 
 The record names the skill the agents were given, so they have to run that one. With
@@ -232,8 +232,8 @@ link to it included, ends the run before any agent starts. A key that was change
 all, by reformatting or in part, is not recognised, and the agent is given it. Of a
 plugin's checkout only `.claude-plugin/` and `skills/` are copied and digested: its
 `benchmarks/`, `docs/` and `tests/` say where the defects are. A `--skill-dir` that is
-no plugin's checkout is copied whole, with whatever its links lead to. An installed
-plugin is a whole checkout, so use `--skill-dir` for a run that will be compared.
+no plugin's checkout is copied whole. An installed plugin is a whole checkout, so use
+`--skill-dir` for a run that will be compared.
 
 The bench confines no agent, and does not end what one leaves running. An agent that
 searches the machine can find this repository, and the copies that were kept. A process it

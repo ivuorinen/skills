@@ -2502,22 +2502,39 @@ def test_what_one_agent_writes_to_the_skill_does_not_reach_the_next(tmp_path, mo
 
 
 def test_the_skill_copy_holds_what_its_links_named(tmp_path, monkeypatch):
-    """Kept as links, a relative one out of the tree led nowhere from the copy, and
-    an absolute one still read the live file."""
+    """Kept as a link, one with a full path still read the live file."""
     _corpus_tree(tmp_path, monkeypatch)
-    skill, shared = tmp_path / "skill", tmp_path / "shared"
+    skill, shared = tmp_path / "skill", tmp_path / "skill" / "shared"
     for made in (skill / "docs", shared):
         made.mkdir(parents=True)
     (shared / "rules.md").write_text("before\n", encoding="utf-8")
-    (skill / "SKILL.md").symlink_to("../shared/rules.md")
+    (skill / "SKILL.md").symlink_to("shared/rules.md")
     (skill / "absolute.md").symlink_to(shared / "rules.md")
     (skill / "docs" / "linked").symlink_to(shared)
     (skill / "docs" / "loop").symlink_to("..")
     (skill / "dangling.md").symlink_to("nowhere.md")
     _, held = _mod._frozen("", str(skill))
     files = {name: data for name, (kind, data) in held.items() if kind != "/"}
-    assert sorted(files) == ["SKILL.md", "absolute.md", "docs/linked/rules.md"]
+    named = ["SKILL.md", "absolute.md", "docs/linked/rules.md", "shared/rules.md"]
+    assert sorted(files) == named
     assert set(files.values()) == {b"before\n"}
+
+
+@pytest.mark.parametrize("to", ["outside", "outside/key"], ids=["directory", "file"])
+def test_a_link_out_of_a_skill_stops_the_run_before_any_agent(tmp_path, monkeypatch, capsys, to):
+    """Whoever made the tree chose what of this machine an agent was given. Only a
+    plugin and a case were held to their own files."""
+    _corpus_tree(tmp_path, monkeypatch)
+    monkeypatch.setattr(_mod, "run_case", lambda *_a, **_k: pytest.fail("ran"))
+    skill, outside = tmp_path / "skill", tmp_path / "outside"
+    for made in (skill, outside):
+        made.mkdir()
+    (outside / "key").write_text("secret\n", encoding="utf-8")
+    (skill / "more").symlink_to(tmp_path / to)
+    options = ["--agent-cmd", "agent {skill_dir}", "--skill-dir", str(skill)]
+    assert _mod.main(["--run", *options]) == 1
+    said = capsys.readouterr().err
+    assert f"{skill / 'more'} leads to {tmp_path / to}, outside {skill};" in said
 
 
 def test_an_agent_gets_the_plugin_and_not_the_answers_in_its_checkout(tmp_path, monkeypatch):

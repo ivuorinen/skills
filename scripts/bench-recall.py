@@ -1403,9 +1403,9 @@ def _left_out(within: tuple[Path, ...], folder: str, names: list[str]) -> set[st
 def _inputs(skill_dir: str) -> dict[str, tuple[Path, tuple[Path, ...]]]:
     """What a run copies: each copy's name, its tree, and where the links in that may lead.
 
-    None may lead out of a case or a plugin. Of a plugin's checkout only
+    None may lead out of a case or the skill. Of a plugin's checkout only
     `_PLUGIN_PARTS` is copied: an agent given all of it had the answer key of every
-    case. Any other tree is copied whole, with what its links lead to wherever that is.
+    case. Any other tree is copied whole.
     """
     trees: dict[str, tuple[Path, tuple[Path, ...]]] = {}
     for name, root in (("corpus", _retrieval.CORPUS), ("pressure", PRESSURE)):
@@ -1421,7 +1421,7 @@ def _inputs(skill_dir: str) -> dict[str, tuple[Path, tuple[Path, ...]]]:
             parts = tuple(skill / part for part in _PLUGIN_PARTS)
             trees |= {f"skill/{part.name}": (part, parts) for part in parts}
         else:
-            trees["skill"] = skill, (Path(skill.anchor),)
+            trees["skill"] = skill, (skill,)
     return trees
 
 
@@ -1431,8 +1431,8 @@ def _frozen(case_id: str, skill_dir: str) -> tuple[list[dict], _Tree | None]:
     Held in memory, and the digests, the grading and every agent's copies come from
     there. Read again from any directory, an edit in between gave the rows and the record
     different inputs, and an agent could find the directory. Links are followed, by a copy
-    that is read once and gone before any agent starts: kept, one out of a tree led nowhere
-    from the copy, or back to a live file.
+    that is read once and gone before any agent starts: kept, one with a full path led
+    from the copy back to a live file.
     """
     # A copy that cannot be removed is no reason to stop, since nothing reads it again.
     with tempfile.TemporaryDirectory(
