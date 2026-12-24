@@ -181,10 +181,48 @@ def test_a_git_dir_elsewhere_has_a_list_where_it_names_its_worktree(tmp_path, re
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a named pipe")
-def test_a_pipe_in_place_of_the_way_back_does_not_hold_a_call_up(tmp_path):
-    here = _separate(tmp_path / "module.git", tmp_path / "here")
-    os.mkfifo(tmp_path / "module.git" / "gitdir")
+@pytest.mark.parametrize("writer", [False, True])
+def test_a_pipe_in_place_of_the_way_back_does_not_hold_a_call_up(tmp_path, writer):
+    """With one that has nothing to say, a read gives None and not no bytes."""
+    here, pipe = (
+        _separate(tmp_path / "module.git", tmp_path / "here"),
+        tmp_path / "module.git/gitdir",
+    )
+    os.mkfifo(pipe)
+    held = os.open(pipe, os.O_RDWR) if writer else None
+    try:
+        assert task_store.locate(here) is None
+    finally:
+        if held is not None:
+            os.close(held)
+
+
+@pytest.mark.parametrize("where", ["environment", "home"])
+def test_only_the_git_dir_itself_says_which_worktree_it_has(tmp_path, monkeypatch, where):
+    """git does not go by a `core.worktree` from anywhere else. It was taken for the git
+    dir's own, and any project that a `.git` file led there from then had a list in it."""
+    here, home = _separate(tmp_path / "module.git", tmp_path / "here"), tmp_path / "home"
+    home.mkdir()
+    if where == "home":
+        (home / ".gitconfig").write_text(f"[core]\n\tworktree = {here}\n", encoding="utf-8")
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    else:
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.worktree")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(here))
+    assert task_store._ask_git(here, "config", "--get", "core.worktree") == os.fsencode(here)
     assert task_store.locate(here) is None
+
+
+def test_a_git_dir_with_a_config_for_each_worktree_names_its_own(tmp_path):
+    """`git sparse-checkout` moves a submodule's `core.worktree` there."""
+    git_dir, here = tmp_path / "module.git", tmp_path / "here"
+    _separate(git_dir, here)
+    _git("config", "extensions.worktreeConfig", "true", cwd=here)
+    _git("config", "--worktree", "core.worktree", "../here", cwd=here)
+    assert (git_dir / "config.worktree").exists()
+    assert task_store.locate(here) is not None
 
 
 @pytest.mark.parametrize(

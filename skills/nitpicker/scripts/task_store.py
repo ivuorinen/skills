@@ -167,15 +167,24 @@ def _names(git_dir: bytes, root: Path, top: bytes) -> bool:
 
     Of a linked worktree the file `gitdir` in there says where its `.git` file is, and of a
     submodule `core.worktree` says where it is. git keeps both right when it moves one.
+
+    It goes no further than git does: another directory at the old path of a worktree that
+    was moved by hand, with a `.git` file that leads here, is that worktree to git, which
+    lets a commit there move its branch, and so its list is the one found from there.
     """
     folder = Path(os.fsdecode(git_dir))
     try:
         with open(folder / "gitdir", "rb", opener=_unlinked) as f:
-            # More than any path is long.
-            way_back = f.read(2**16).removesuffix(b"\n").removesuffix(b"/.git")
+            # More than any path is long. None of a pipe that is held open and empty.
+            way_back = (f.read(2**16) or b"").removesuffix(b"\n").removesuffix(b"/.git")
     except OSError:
-        way_back = _ask_git(root, "config", "--get", "core.worktree")
-    if way_back is None or b"\0" in way_back:
+        said = _ask_git(root, "config", "--show-scope", "--get", "core.worktree") or b""
+        scope, _, way_back = said.partition(b"\t")
+        # One from the user's config or the environment is not said by the git dir, and git
+        # does not go by it.
+        if scope not in (b"local", b"worktree"):
+            return False
+    if b"\0" in way_back:
         return False
     return _real(folder / os.fsdecode(way_back)) == _real(Path(os.fsdecode(top)))
 
