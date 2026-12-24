@@ -172,7 +172,7 @@ passes.
 uv run --quiet scripts/bench-recall.py --run --repeat 5 \
   --usage-format claude-stream-json --skill-dir <checkout> \
   --agent-cmd "claude -p '/ivuorinen-skills:nitpicker {lens} {goal}' --plugin-dir {skill_dir} \
-    --output-format stream-json --verbose --permission-mode acceptEdits \
+    --model <id> --output-format stream-json --verbose --permission-mode acceptEdits \
     --allowedTools 'Read(/{skill_dir}/**)' mcp__plugin_ivuorinen-skills_nitpicker \
       'Bash(python3 {skill_dir}/skills/nitpicker/scripts/*)'" \
   --out benchmarks/baselines/<date>-<config>.json
@@ -195,6 +195,19 @@ managed settings name the plugin in `enabledPlugins` or a settings file sets
 compared needs the other format. Give the skill its plugin's name, as above. `/nitpicker`
 alone runs a personal skill of that name where there is one, and nothing looks for that
 either.
+
+Give the model by its full id, the same one for both runs. An alias, or no `--model`, can
+mean another model by the second run. `--compare` does not look at the models, so list
+those of each record before you commit it:
+
+```bash
+jq -c '[.rows[].models] | unique' benchmarks/baselines/<date>-<config>.json
+```
+
+Every entry has to hold the id of the command, or the result may not be about the skill:
+Claude Code runs its default where your settings do not allow that model. Another id is
+the one it uses in the background, or that of a subagent. Anything else does not belong
+in a record: the ids are read from the agent's output, and an agent can write there.
 
 Nobody is there to answer when Claude Code asks for a permission, so it refuses. Without
 the `--allowedTools` above, that is the skill's command files, its tools and its scripts, and

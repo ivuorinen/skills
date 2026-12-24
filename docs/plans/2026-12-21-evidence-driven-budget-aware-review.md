@@ -395,12 +395,14 @@ configurations include them and the comparison still isolates the protocol in C.
     it until E3 has compared the records. Run `bench-recall --run --repeat 5
     --usage-format claude-stream-json --skill-dir <checkout> --agent-cmd
     <template> --out benchmarks/baselines/<date>-<config>.json`, with the template
-    `benchmarks/README.md` gives, the container for each agent included, once against
+    `benchmarks/README.md` gives, the container for each agent and the full id of one
+    model included, once against
     the main checkout and once against the PR 3 checkout. Both runs happen on the same
     day, with the same image, `agent_cmd_digest` (the template names the image by its
     id, and `{skill_dir}`) and timeout. Verify: both
-    records are written, the corpus digests match, the skill digests differ, and the
-    model ids are recorded.
+    records are written, the corpus digests match, the skill digests differ, and every
+    row of both names the model of the template, listed as `benchmarks/README.md` says.
+    If not, stop: nothing is committed or compared.
 3. **E3. Compare and record.** Commit the records on the PR branch. Run `--compare base
     cand --acceptance benchmarks/acceptance.json` on them. Confirm that the
     `acceptance.json` commit comes before both records. Commit the comparison output on
