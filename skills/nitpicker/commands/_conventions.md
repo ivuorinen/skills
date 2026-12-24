@@ -48,12 +48,15 @@ Severity reflects actual risk, never preference.
   this run found them and, where the list is full, ask there which can be deleted. A
   full list takes no further entry and no further `anchors`, and still takes each other
   update that leaves an entry with no more than 2 KiB of text and links, or no more than it
-  had: where it refuses one, send it without the new anchors or with less text, a long
-  field the entry has already made shorter with it. Where a later change fails for
-  another reason, stop and ask the user. Where a create ends without an
-  answer, since the server stopped or the call was cut off, list the tasks before
-  sending it again: the step can be there, with this run in its `metadata.run`, and is
-  then taken over and not made twice. Keep
+  had. Where it refuses new anchors, send `anchors: []` in their place, never a part of
+  them. Where it refuses an update for its length, send a shorter note, or a shorter
+  `description` with it: the title and the `run` and `plan` in `metadata` stay as they are,
+  since a later run knows the step by them. Where that is not enough, or a later create is
+  refused because the list is full, stop and ask the user which entries can be deleted.
+  Where a later change fails for another reason, stop and ask the user too. Where a
+  create ends without an answer, since the server stopped or the call was cut off, list
+  the tasks before sending it again: the step can be there, with this run in its
+  `metadata.run`, and is then taken over and not made twice. Keep
   one list for the whole run: drive it through one server
   (the project-scope one when two expose the tools), and once seeded change it
   only with `np_task_create` and `np_task_update` — `np_todo_write` replaces

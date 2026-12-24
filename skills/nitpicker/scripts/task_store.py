@@ -543,11 +543,13 @@ class Store:
                     "the task list is full, and this change is not stored: it takes no further "
                     "task and no further anchors, and no more text and links in a task than "
                     f"{_TASK_BYTES} bytes as JSON, or than it has already. If this added anchors, "
-                    "send it without them. If it made a task longer, send less text: a field that "
-                    "is sent replaces what was there, so one that is long can be sent again "
-                    "shorter with it. If it added a task, use another tracker where this was the "
-                    "run's first change to the list, else ask the user which tasks can be "
-                    "deleted: an open one is a run's unfinished work."
+                    "send `anchors: []` in their place: with a part of them the task would read "
+                    "`current` after one of the others had changed. If it made a task longer, "
+                    "send a shorter note, or a shorter `description` with it, and leave the "
+                    "`subject` as it is, by which a later run knows the task. If it added a task, "
+                    "use another tracker where this was the run's first change to the list, else "
+                    "ask the user which tasks can be deleted: an open one is a run's unfinished "
+                    "work."
                 )
             if self.path is None:
                 self._memory = state

@@ -899,6 +899,21 @@ def test_a_full_list_takes_the_same_anchors_again_and_no_more(tmp_path, monkeypa
         task_store.edit(task_store.find(state, "2"), "s", {}, renewed)
 
 
+def test_an_entry_a_full_list_refused_an_anchor_for_can_do_without(tmp_path, monkeypatch):
+    """Sent without the new one, it kept those it had, and read `current` to the next run
+    when the file it could not name had changed."""
+    held, more = (task_store.anchors(tmp_path, names) for names in (["a.py"], ["a.py", "b.py"]))
+    path = _full_list(tmp_path, monkeypatch, 1, anchors=held)
+    store = task_store.Store(path, "s")
+    with pytest.raises(task_store.TaskStoreError) as refused, store.transaction() as state:
+        task_store.edit(task_store.find(state, "1"), "s", {}, more)
+    assert "`anchors: []`" in str(refused.value)
+    with store.transaction() as state:
+        task_store.edit(task_store.find(state, "1"), "s", {}, [])
+    task = store.read()["tasks"]["1"]
+    assert task_store.validation(task, tmp_path, "next") == "unverified"
+
+
 def test_the_links_of_a_task_count_too(tmp_path, monkeypatch):
     path = _full_list(tmp_path, monkeypatch, 2)
     monkeypatch.setattr(task_store, "_TASK_BYTES", 1)
