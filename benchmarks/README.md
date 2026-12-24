@@ -234,16 +234,21 @@ agent, with nothing in it but what was made for that one. Put this before the `c
 the command above:
 
 ```text
-docker run --rm --user <uid>:<gid> --env HOME=/tmp --env ANTHROPIC_API_KEY
-  --volume {dir}/..:{dir}/.. --volume {skill_dir}:{skill_dir}:ro --workdir {dir} <image>
+docker run --rm --init --user <uid>:<gid> --env HOME=/tmp --env ANTHROPIC_API_KEY
+  --volume {dir}/..:{dir}/.. --volume {skill_dir}:{skill_dir}:ro --workdir {dir}
+  <image> timeout -k 10 <seconds>
 ```
 
-The image needs `claude`, `git` and `python3`, and the container whatever `claude` signs in
-with, here an API key. Paths are the same inside and outside, since a git worktree and the
-check on the loaded plugin go by them. The agent can write to the copy of its case, with
-the repository made for that, and to nothing else of yours. What it started ends with the
-container. An agent that times out ends the run, and its container goes on until you stop
-it.
+The image needs `claude`, `git`, `python3` and `timeout`, and the container whatever
+`claude` signs in with, here an API key. Paths are the same inside and outside, since a git
+worktree and the check on the loaded plugin go by them. The agent can write to the copy of
+its case, with the repository made for that, and to nothing else of yours. What it started
+ends with the container.
+
+The bench ends the `docker` it started and not the container. `timeout` ends that, whatever
+became of the run, so an agent does not go on spending when nobody waits for it. Give it
+half a minute less than `BENCH_RECALL_TIMEOUT`, which is 900 when unset. Without `--init`
+the `timeout` of some images, Alpine's for one, ends nothing in a container.
 
 `--grade` reads the case files and the audited directories where they are, so
 leave both alone while it runs. It takes no `--out`: it cannot tell which corpus
