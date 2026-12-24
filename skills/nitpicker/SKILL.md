@@ -328,5 +328,5 @@ the only interface, and suffice.
 
 The mutate tools run **without** the interactive consent prompts of the
 `/nitpicker` command flow: git is the safety net — every change is a
-reviewable, revertible working-tree edit and nothing is pushed. Only a deleted
-task is gone for good.
+reviewable, revertible working-tree edit and nothing is pushed. Only the task list
+is outside git, with no undo.
