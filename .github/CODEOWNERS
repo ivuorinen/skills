@@ -3,9 +3,13 @@
 #
 # Requires "Require review from Code Owners" on protected branches to bind;
 # without that branch-protection setting this file is advisory only.
+#
+# There is no default owner: CodeRabbit's approval is enough for a file not named
+# here (`auto_approvals` in .coderabbit.yaml), and GitHub takes no app as an owner.
 
-# Default owner.
-*                               @ivuorinen
+# What decides who approves: CodeRabbit's settings, this file and the workflows.
+/.coderabbit.yaml               @ivuorinen
+/.github/                       @ivuorinen
 
 # Vendored-skill allowlist and the test that pins it. See
 # .claude/rules/vendored-skills.md — the allowlist and its assertion live in
@@ -17,8 +21,10 @@
 # must not weaken its own reviewer.
 /.claude/agents/                @ivuorinen
 
-# Hook and permission configuration, and the hooks it runs.
+# Hook and permission configuration, the hooks it runs, and the graphify pin.
 /.claude/settings.json          @ivuorinen
+/.claude/settings.local.json    @ivuorinen
+/.claude/skills/graphify/.graphify_version @ivuorinen
 /.mise/tasks/hook/              @ivuorinen
 
 # Licensing and third-party provenance.

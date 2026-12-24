@@ -7,6 +7,8 @@
 # with a positive include, turn the whole list into an allowlist that also drops
 # README and .claude — skipping the review entirely.
 reviews:
+  auto_approvals:
+    enabled: true
   path_filters:
     - "!docs/audit/**" # generated findings store + migrated v1 docs
     - "!docs/superpowers/**" # removed planning docs
