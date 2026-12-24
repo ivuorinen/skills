@@ -239,9 +239,10 @@ run removed, as the case file states them. The path must be a new file, so a run
 that fails cannot leave an older record to be read as its own, and a record another
 run wrote there meanwhile is not replaced. A path that cannot take a record is refused
 before any agent runs. A record that still cannot be written is printed to stdout, and
-so is one whose directory was moved or replaced during the run. A record appears at the
-path only when it is whole: a run killed before that leaves nothing there, and one killed
-after it leaves the whole record, so a rerun needs a new path.
+so is one whose directory was moved or replaced during the run. The run looks for the
+record at its path once it is written, and prints one that is not there. A record appears
+at the path only when it is whole: a run killed before that leaves nothing there, and one
+killed after it leaves the whole record, so a rerun needs a new path.
 
 `--keep` leaves each copy where its agent had it, in a `bench-recall-agent-*` directory
 under the system's temporary directory, to be looked at. The run names each on stderr as

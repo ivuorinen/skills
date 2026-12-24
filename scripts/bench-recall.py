@@ -1629,7 +1629,12 @@ def _publish(text: str, path: Path, checked: os.stat_result) -> None:
         try:
             with open(part, "x", encoding="utf-8", opener=within) as whole:
                 whole.write(text)
+                written = os.fstat(whole.fileno())
             os.link(part, path.name, src_dir_fd=into, dst_dir_fd=into)
+            # The directory can be moved between the look at it and the link, and the record
+            # is then in it and not at `path`, where it will be looked for.
+            if not os.path.samestat(os.lstat(path), written):
+                raise OSError(f"another file is at {path}")
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(part, dir_fd=into)

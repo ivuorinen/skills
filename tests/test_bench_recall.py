@@ -2143,6 +2143,27 @@ def test_a_record_goes_to_no_other_directory_than_the_one_that_was_checked(
     assert not out.exists() and [*(tmp_path / "aside").iterdir()] == []
 
 
+@pytest.mark.parametrize("moved", ["its directory", "the record", "the record, for another"])
+def test_a_record_that_is_not_at_its_path_is_printed(tmp_path, monkeypatch, capsys, moved):
+    """Its directory was moved once it had been checked, and the record with it. The run
+    exited 0, with nothing at the path and nothing printed."""
+    _audited_run(tmp_path, monkeypatch)
+    out, link = tmp_path / "records" / "x.json", os.link
+
+    def then_moved(src, dst, **at):
+        link(src, dst, **at)
+        if dst == out.name:
+            (out.parent if moved == "its directory" else out).rename(tmp_path / "aside")
+        if dst == out.name and moved == "the record, for another":
+            out.write_text("another", encoding="utf-8")
+
+    monkeypatch.setattr(_mod.os, "link", then_moved)
+    assert _mod.main(["--run", "--out", str(out)]) == 1
+    printed = capsys.readouterr()
+    assert "cannot write the run record" in printed.err
+    assert [r["id"] for r in json.loads(printed.out)["rows"]] == [CASE["id"]]
+
+
 def test_a_record_another_run_wrote_meanwhile_is_not_replaced(tmp_path, monkeypatch, capsys):
     """Both runs found the path free when they started, and the second to finish
     wrote over the first one's record and exited 0."""
