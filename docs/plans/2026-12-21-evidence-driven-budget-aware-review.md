@@ -396,9 +396,10 @@ configurations include them and the comparison still isolates the protocol in C.
     the PR 3 checkout. Both runs happen on the same day, with the same
     `agent_cmd_digest` (the template names `{skill_dir}`) and timeout. Verify: both
     records are written, the corpus digests match, and the model ids are recorded.
-3. **E3. Compare and record.** Run `--compare base cand --acceptance
+3. **E3. Compare and record.** Commit the records. In a new checkout of that commit, as
+    `benchmarks/README.md` says, run `--compare base cand --acceptance
     benchmarks/acceptance.json`. Confirm that the `acceptance.json` commit comes
-    before both records. Commit the records and the comparison output.
+    before both records. Commit the comparison output.
     - In one commit, take `security` out of `grandfathered` in
       `evals/pressure-records.json` and add one `security` record.
       `validate-evals.py` refuses a command that has two records or is in both

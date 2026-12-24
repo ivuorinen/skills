@@ -282,6 +282,8 @@ def _check_loaded(case_id: str, stdout: str, skill_dir: str) -> None:
     Managed settings that name a plugin keep the copy `--plugin-dir` gives from loading,
     and a settings file can turn it off. The installed one then runs, and the record would
     give the digest of the copy. The event a stream starts with lists what was loaded.
+
+    `skill_dir` has no link in it, and is not followed here: an agent can have made it one.
     """
     loaded = [
         plugin.get("path")
@@ -290,7 +292,7 @@ def _check_loaded(case_id: str, stdout: str, skill_dir: str) -> None:
         for plugin in event["plugins"]
         if isinstance(plugin, dict)
     ]
-    if skill_dir not in loaded and os.path.realpath(skill_dir) not in loaded:
+    if skill_dir not in loaded:
         raise RecallError(
             f"{case_id}: the agent did not load its copy of --skill-dir as a plugin, so another "
             "skill may have run; settings can keep it from loading (benchmarks/README.md)"
@@ -346,34 +348,43 @@ def _severity_meets(actual: str, floor: str) -> bool:
     return order.index(actual) <= order.index(floor)
 
 
-def _read_ends(path: Path) -> bool:
-    """Whether a read of `path` ends, and in the memory there is.
+def _read_left(path: Path) -> bytes:
+    """What is in a file an agent left; an OSError where it is no file, or over `_LEFT_BYTES`.
 
-    An agent can leave a pipe, which waits for a writer, or a file of any size. Ceiling: a
-    process it left running can change the file between this and the read.
+    An agent can leave a pipe, which waits for a writer, or a file of any size, and a process
+    it left running can put one there at any time. So this opens `path` once, without waiting,
+    and looks at what it opened.
     """
-    left = path.stat()
-    return (stat.S_ISREG(left.st_mode) or stat.S_ISDIR(left.st_mode)) and (
-        left.st_size <= _LEFT_BYTES
-    )
+
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+    with open(path, "rb", opener=opener) as left:
+        if stat.S_ISREG(os.fstat(left.fileno()).st_mode):
+            held = left.read(_LEFT_BYTES + 1)
+            if len(held) <= _LEFT_BYTES:
+                return held
+    raise OSError(f"it is no file, or larger than {_LEFT_BYTES} bytes")
 
 
 def _stored_findings(store_root: Path) -> list[dict]:
     """Every open finding under `store_root`, flattened to what grading reads.
 
-    Reads through `findings` rather than parsing the store here, so a change to
-    the on-disk format moves this harness with it instead of breaking it
-    quietly.
+    `findings` parses them, so a change to the on-disk format moves this harness
+    with it instead of breaking it quietly. Its `iter_open` is not used: it reads a
+    file to the end whatever that is, and gives no body. What it passes over is no
+    finding here either, but one that cannot be read is an error, since the case
+    would be graded without it.
     """
-    for path in store_root.glob("*/open/*.md"):
-        if not path.is_symlink() and not _read_ends(path):
-            raise RecallError(
-                f"{path} cannot be read as a finding: it is no file, or larger than "
-                f"{_LEFT_BYTES} bytes"
-            )
     out: list[dict] = []
-    for path, fm, title in findings.iter_open(store_root):
-        _fm, _title, body = findings.parse_finding(path.read_text(encoding="utf-8"))
+    for path in sorted(store_root.glob("*/open/*.md")):
+        if path.is_dir() or findings._symlink_in_store(store_root, path):
+            print(f"[info] {path} is no finding: a directory, or behind a link", file=sys.stderr)
+            continue
+        try:
+            fm, title, body = findings.parse_finding(_read_left(path).decode("utf-8"))
+        except (OSError, UnicodeDecodeError) as exc:
+            raise RecallError(f"{path} cannot be read as a finding: {exc}") from exc
         out.append(
             {
                 "id": fm.get("id", path.stem),
@@ -501,9 +512,7 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
             kept = (audited_dir / entry["file"]).resolve()
             if not kept.is_relative_to(audited_root):
                 raise OSError("resolves outside the audited tree")
-            if not _read_ends(kept):
-                raise OSError("no file, or too large to be the one of the case")
-            text = kept.read_text(encoding="utf-8", errors="replace")
+            text = _read_left(kept).decode("utf-8", errors="replace")
         except (OSError, RuntimeError):
             removed.append(f"{entry['file']} (gone)")
             continue
@@ -557,8 +566,7 @@ def _check_skill_dir(case_id: str, bare: set, skill_dir: str) -> None:
 def _argv(case: dict, agent_cmd: str, target: Path, skill_dir: str) -> list[str]:
     """The command that audits `case` in `target`; a `RecallError` if the template cannot give one.
 
-    `_run_all` builds every case's before it starts an agent: a template only a
-    pressure case refuses was otherwise found after the corpus cases had run.
+    A template can be one that only a pressure case refuses.
     """
     # A pressure case rides in with the goal rather than through a new template
     # placeholder: an operator's --agent-cmd carries {goal}, {lens} and {dir}, and
@@ -663,8 +671,14 @@ def _git(at: Path, *args: str) -> None:
         raise RecallError(f"git {args[0]} failed in {at}, so there is no copy to audit") from exc
 
 
-def _worktree(tree: _Tree, copy: Path) -> Path:
-    """`copy` with `tree` in it, made a git worktree of a new repository beside it.
+def _worktree(case: dict, workdir: Path) -> Path:
+    """An agent's copy of `case` in `workdir`, a git worktree of a new repository beside it.
+
+    The case root's `expected.json` stays behind. It names the defect's file,
+    lines and class and the decoys, so an agent that could read it would be
+    graded on the key rather than the skill; grading reads it from `case`, never
+    from the copy. Only the root one: a case's own sources may hold a file of
+    that name, and that one is repository content.
 
     The plugin's tools refuse to work outside a repository. A worktree of this one would
     give the agent every answer, which its history holds, and one repository for all copies
@@ -673,13 +687,14 @@ def _worktree(tree: _Tree, copy: Path) -> Path:
     The files are written and not checked out: git keeps no empty directory, and can
     change the end of a line.
     """
-    copy.parent.mkdir(parents=True, exist_ok=True)
+    copy = workdir / case["id"]
+    workdir.mkdir(parents=True, exist_ok=True)
     # A case can have any name, so the repository gets one that nothing has.
-    repository = Path(tempfile.mkdtemp(prefix="repository-", dir=copy.parent))
+    repository = Path(tempfile.mkdtemp(prefix="repository-", dir=workdir))
     _git(repository, "init", "--quiet", "--template=", "--initial-branch=main")
     _git(repository, "commit", "--quiet", "--allow-empty", "--message=Start")
     _git(repository, "worktree", "add", "--quiet", "--no-checkout", "-b", "work", str(copy))
-    _write_tree(tree, copy)
+    _write_tree({name: f for name, f in case["files"].items() if name != "expected.json"}, copy)
     _git(copy, "add", "--all", "--force")
     _git(copy, "commit", "--quiet", "--allow-empty", "--message=Add the project")
     return copy
@@ -725,17 +740,10 @@ def run_case(
     a run must not leave one inside the corpus, where the next retrieval bench
     would pack it as repository content.
 
-    The case root's `expected.json` stays behind. It names the defect's file,
-    lines and class and the decoys, so an agent that could read it would be
-    graded on the key rather than the skill; grading reads it from `case`, never
-    from the copy. Only the root one: a case's own sources may hold a file of
-    that name, and that one is repository content.
-
     Returned beside the copy: `wall_seconds`, `exit`, and the usage
     `parse_usage` read out of the agent's stdout. The stdout goes no further.
     """
-    given = {name: file for name, file in case["files"].items() if name != "expected.json"}
-    target = _worktree(given, workdir / case["id"])
+    target = _worktree(case, workdir)
     argv = _argv(case, agent_cmd, target, skill_dir)
     started = time.monotonic()
     try:
@@ -1013,7 +1021,7 @@ def _digest(tree: _Tree) -> str:
     two different trees can concatenate to the same stream."""
     digest = hashlib.sha256()
     for name, (kind, data) in sorted(tree.items()):
-        digest.update(f"{name}{kind}\0{len(data)}\0".encode())
+        digest.update(os.fsencode(f"{name}{kind}\0{len(data)}\0"))
         digest.update(data)
     return digest.hexdigest()
 
@@ -1340,8 +1348,13 @@ def _run_all(
     run read. Nothing confines an agent to its copies, so each is written from memory.
     With `keep` the copies stay, each named on stderr as its agent ends.
     """
+    # Each command and each copy is made once before any agent starts: a case that cannot
+    # have one was otherwise found when the agents of those before it had run.
     for case in cases:
-        _argv(case, agent_cmd, Path(case["id"]), "" if skill is None else "skill")
+        with tempfile.TemporaryDirectory(
+            prefix="bench-recall-check-", ignore_cleanup_errors=True
+        ) as tmp:
+            _argv(case, agent_cmd, _worktree(case, Path(tmp)), "" if skill is None else "skill")
     rows = []
     for rep, case in ((rep, case) for rep in range(1, repeat + 1) for case in cases):
         with (
@@ -1350,11 +1363,13 @@ def _run_all(
             ) as tmp,
             _agent_dir(f"repetition {rep}, case {case['id']}", keep) as work,
         ):
-            own = "" if skill is None else str(_write_tree(skill, Path(tmp, "skill")))
+            own = "" if skill is None else str(_write_tree(skill, Path(tmp).resolve() / "skill"))
             audited, run = run_case(
                 case, agent_cmd, work, timeout, usage_format=usage_format, skill_dir=own
             )
             rows.append(grade_case(case, audited) | run | {"repetition": rep})
+            # Told now: a run that stops later gets to tell none of them at its end.
+            print(f"[row] {json.dumps(rows[-1], separators=(',', ':'))}", file=sys.stderr)
     return rows
 
 

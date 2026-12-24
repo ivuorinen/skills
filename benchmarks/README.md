@@ -205,8 +205,9 @@ what your own settings allow.
 Each copy is a git worktree, since the plugin's tools refuse to work outside a repository.
 It is no worktree of this repository, whose history holds every answer. The run makes a
 repository for each copy, beside it, that has the files of that case in one commit and
-nothing else. It makes them without your git settings, so nothing is signed and no hook of
-yours runs. An agent's own git reads your settings as usual.
+nothing else. It makes one of every case before the first agent starts, so a case that git
+refuses ends the run there. It makes them without your git settings, so nothing is signed
+and no hook of yours runs. An agent's own git reads your settings as usual.
 
 An agent gets the environment of the run without `CLAUDE_PROJECT_DIR` and any `GIT_`
 variable. They can name another repository, and then its findings are filed there, or the
@@ -245,10 +246,13 @@ after it leaves the whole record, so a rerun needs a new path.
 `--keep` leaves each copy where its agent had it, in a `bench-recall-agent-*` directory
 under the system's temporary directory, to be looked at. The run names each on stderr as
 the agent ends, and says if it stopped there. It stops when an agent fails or times out, has
-put another directory or a link in the place of its copy, or has left a finding that is a
-pipe or larger than 4 MiB. A `must_keep` file that is either counts as removed.
+put another directory or a link in the place of its copy, or has left a finding that cannot
+be read: a pipe, one that is no text, or one larger than 4 MiB. A `must_keep` file that is a
+pipe or larger than that counts as removed.
 
-The grades of a run are its rows. `--grade` refuses the directories that `--keep` left: an
+The grades of a run are its rows. Each is printed on stderr after `[row]` as soon as there is
+one, so a run that stops has told what it had graded. Those lines are no record, and
+`--compare` does not take them. `--grade` refuses the directories that `--keep` left: an
 audit there can be unfinished, or changed since by a later agent or by whoever looked at it,
 and nothing in it would tell. To grade one again, copy it to a directory of your own as
 `<case-id>/`. What is graded is then what you put there. A finding or a link that names a
@@ -280,6 +284,19 @@ check fails or is unmeasurable, and 0 when every check passes. The candidate mus
 also hold every pressure case, as `--run` requires, whatever the baseline did; that
 is a fixed rule and not a registered value. `tokens_per_tp` is reported as a delta
 and never gated. Every configuration field that differs is printed.
+
+Nothing signs a record, so whoever can write one of the three files decides the result, and
+that can be an agent which is still running. Commit each record as its run ends, once its
+rows are the ones the run printed on stderr. Then compare in a new checkout of that commit,
+which holds what was committed and nothing else:
+
+```bash
+git worktree add <new directory> <commit>
+cd <new directory>
+```
+
+The result depends on the three files alone, so anyone can repeat it from the commit. That
+checks a result. It is no second evaluation, which the next section forbids.
 
 ### Pre-registration
 

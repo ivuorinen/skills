@@ -1187,22 +1187,44 @@ def test_run_all_grades_each_case_and_cleans_up(tmp_path, monkeypatch):
     assert seen and [*scratch.iterdir()] == [], "something of the run outlived it"
 
 
+def _told(said: str, mark: str) -> list[str]:
+    """The lines of `said` that start with `mark`, without it."""
+    return [line.removeprefix(mark) for line in said.splitlines() if line.startswith(mark)]
+
+
+def test_the_row_of_an_audit_is_told_before_the_next_agent_starts(tmp_path, monkeypatch, capsys):
+    """They were all told at the end, so a run that did not get there had graded for nothing."""
+    cases, said = [_corpus_case(tmp_path, name) for name in ("c", "d")], []
+
+    def act(copy: Path) -> None:
+        said.extend(_told(capsys.readouterr().err, "[row] "))
+        if copy.name == "d":
+            raise OSError(5, "Input/output error")
+        _audited(copy.parent, {})
+
+    _agent_that_does(monkeypatch, tmp_path, act)
+    with pytest.raises(_mod.RecallError, match="d: agent command failed to run"):
+        _mod._run_all(cases, "agent", keep=False)
+    (row,) = map(json.loads, said)
+    assert (row["id"], row["repetition"], row["found"], row["exit"]) == ("c", 1, True, 0)
+
+
 def test_run_all_keeps_the_copies_and_says_where_when_asked(tmp_path, monkeypatch, capsys):
     """`--keep` exists to make a bad run inspectable, so it must name the path. It does as
     each agent ends, since a run that is killed gets to say nothing at its end."""
     cases, said = [_corpus_case(tmp_path, name) for name in ("c", "d")], []
 
     def act(copy: Path) -> None:
-        said.append(capsys.readouterr().err)
+        said.append(_told(capsys.readouterr().err, "[info] "))
         _audited(copy.parent, {}) if copy.name == "c" else None
 
     _agent_that_does(monkeypatch, tmp_path, act)
     _mod._run_all(cases, "agent", keep=True)
-    said.append(capsys.readouterr().err)
+    said.append(_told(capsys.readouterr().err, "[info] "))
     left = {p.name: p.parent.resolve() for p in tmp_path.glob("bench-recall-agent-*/*")}
     assert (left["c"] / "c" / findings.DEFAULT_ROOT).is_dir()
-    ended = "[info] repetition 1, case {0}: the agent finished; its copy was in {1}\n"
-    assert said == ["", ended.format("c", left["c"]), ended.format("d", left["d"])]
+    ended = "repetition 1, case {0}: the agent finished; its copy was in {1}"
+    assert said == [[], [ended.format("c", left["c"])], [ended.format("d", left["d"])]]
 
 
 @pytest.mark.parametrize("stopped", ["failed", "timed-out", "interrupted", "never-started"])
@@ -1298,6 +1320,9 @@ def _leave(path: Path, what: str) -> None:
         path.unlink(missing_ok=True)
         os.mkfifo(path)
         return
+    if what == "no text":
+        path.write_bytes(b"\xff")
+        return
     path.touch()
     os.truncate(path, _mod._LEFT_BYTES + (what != "a file"))
 
@@ -1305,7 +1330,12 @@ def _leave(path: Path, what: str) -> None:
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
 @pytest.mark.parametrize(
     ("what", "removed"),
-    [("a pipe", ["app.py (gone)"]), ("too much", ["app.py (gone)"]), ("a file", [])],
+    [
+        ("a pipe", ["app.py (gone)"]),
+        ("too much", ["app.py (gone)"]),
+        ("no text", ["app.py: x = 1"]),
+        ("a file", []),
+    ],
 )
 def test_a_file_that_cannot_be_read_to_its_end_is_gone(tmp_path, monkeypatch, what, removed):
     """To open a pipe waits for a writer, so the run never ended. A file larger than the
@@ -1318,8 +1348,8 @@ def test_a_file_that_cannot_be_read_to_its_end_is_gone(tmp_path, monkeypatch, wh
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
-@pytest.mark.parametrize("what", ["a pipe", "too much"])
-def test_a_finding_that_cannot_be_read_to_its_end_stops_the_run(tmp_path, monkeypatch, what):
+@pytest.mark.parametrize("what", ["a pipe", "too much", "no text"])
+def test_a_finding_that_cannot_be_read_stops_the_run(tmp_path, monkeypatch, what):
     left = findings.DEFAULT_ROOT / "security" / "open" / "security-00000000.md"
     _agent_that_does(monkeypatch, tmp_path, lambda copy: _leave(copy / left, what))
     with pytest.raises(
@@ -1328,8 +1358,53 @@ def test_a_finding_that_cannot_be_read_to_its_end_stops_the_run(tmp_path, monkey
         _mod._run_all([_corpus_case(tmp_path)], "agent", keep=False)
 
 
+def test_a_finding_is_graded_as_it_was_at_one_time(tmp_path, monkeypatch):
+    """A process an agent left running can write to it. It was read twice, so one finding was
+    graded by the severity it had first and by the text it had then."""
+    audited = _audited(tmp_path, {"title": "T", "body": _BODY_NO_CLASS_WORDS})
+    (left,) = (audited / findings.DEFAULT_ROOT).glob("*/open/*.md")
+    plain = findings.parse_finding
+
+    def then_written(text: str):
+        left.write_text(text.replace("no class words", "an injection"), encoding="utf-8")
+        return plain(text)
+
+    monkeypatch.setattr(findings, "parse_finding", then_written)
+    row = _mod.grade_case(CASE, audited)
+    assert (row["found"], row["class_signal"]) == (True, False)
+
+
+def test_a_link_put_there_after_the_look_is_not_followed(tmp_path):
+    (tmp_path / "there").write_text("x", encoding="utf-8")
+    (tmp_path / "link").symlink_to("there")
+    assert _mod._read_left(tmp_path / "there") == b"x"
+    with pytest.raises(OSError, match="link"):
+        _mod._read_left(tmp_path / "link")
+
+
+def test_no_more_is_read_of_a_file_than_it_may_hold(tmp_path, monkeypatch):
+    """It can grow after it was looked at."""
+    audited, look = _audited(tmp_path, {}), os.fstat
+    (left,) = (audited / findings.DEFAULT_ROOT).glob("*/open/*.md")
+
+    def then_grown(fd: int):
+        seen = look(fd)
+        os.truncate(left, 16 * _mod._LEFT_BYTES)
+        return seen
+
+    monkeypatch.setattr(_mod.os, "fstat", then_grown)
+    tracemalloc.start()
+    try:
+        with pytest.raises(_mod.RecallError, match="cannot be read as a finding"):
+            _mod.grade_case(CASE, audited)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * _mod._LEFT_BYTES
+
+
 @pytest.mark.parametrize("what", ["nowhere", os.devnull, "a directory"])
-def test_an_entry_the_store_passes_over_stops_no_run(tmp_path, monkeypatch, what):
+def test_an_entry_the_store_passes_over_stops_no_run(tmp_path, monkeypatch, capsys, what):
     """It reads through no link, so where one leads is no matter."""
 
     def act(copy: Path) -> None:
@@ -1339,6 +1414,7 @@ def test_an_entry_the_store_passes_over_stops_no_run(tmp_path, monkeypatch, what
     _agent_that_does(monkeypatch, tmp_path, act)
     (row,) = _mod._run_all([_corpus_case(tmp_path)], "agent", keep=False)
     assert (row["found"], row["findings_filed"]) == (True, 1)
+    assert "odd.md is no finding" in capsys.readouterr().err
 
 
 def test_an_agent_is_given_no_open_file_of_the_run(tmp_path, monkeypatch):
@@ -1578,10 +1654,23 @@ def test_a_repository_that_cannot_be_made_is_an_error_and_no_traceback(
     assert "Error: " in said and "git" in said
 
 
+@pytest.mark.parametrize("where", ["", "sub/"])
+def test_a_case_git_refuses_stops_the_run_before_any_agent(tmp_path, monkeypatch, where):
+    """Its copy was made as its turn came, and every case before it had been run for nothing."""
+    cases = [_corpus_case(tmp_path, name) for name in ("c", "d")]
+    cases[1]["files"] |= {
+        f"{where}.gitattributes": (_mod._FILE, b"*.txt working-tree-encoding=UTF-16\n"),
+        f"{where}a.txt": (_mod._FILE, b"no UTF-16"),
+    }
+    monkeypatch.setattr(_mod.subprocess, "run", lambda *_a, **_k: pytest.fail("an agent ran"))
+    with pytest.raises(_mod.RecallError, match=r"git add failed in .*/d, so there is no copy"):
+        _mod._run_all(cases, "agent", keep=False)
+
+
 def test_a_run_that_keeps_nothing_names_no_copy(tmp_path, monkeypatch, capsys):
     _agent_that_does(monkeypatch, tmp_path, lambda _copy: None)
     _mod._run_all([_corpus_case(tmp_path)], "agent", keep=False)
-    assert capsys.readouterr().err == ""
+    assert _told(capsys.readouterr().err, "[info] ") == []
 
 
 def test_an_id_as_long_as_a_file_name_can_be_is_run_and_graded(tmp_path, monkeypatch):
@@ -1722,8 +1811,8 @@ def test_repeat_runs_every_case_that_many_times_in_separate_copies(tmp_path, mon
     rows = _mod._run_all([CASE], "agent", keep=True, repeat=3)
     assert [r["repetition"] for r in rows] == [1, 2, 3]
     assert len(set(seen)) == 3, "each repetition audits its own copy"
-    assert capsys.readouterr().err.splitlines() == [
-        f"[info] repetition {rep}, case c: the agent finished; its copy was in {workdir}"
+    assert _told(capsys.readouterr().err, "[info] ") == [
+        f"repetition {rep}, case c: the agent finished; its copy was in {workdir}"
         for rep, workdir in enumerate(seen, 1)
     ]
 
@@ -1819,15 +1908,34 @@ def test_a_skill_the_agent_did_not_load_is_not_measured(tmp_path, monkeypatch, e
     assert _mod._run_all([case], "agent x x", False, usage_format="claude-stream-json")
 
 
-@pytest.mark.parametrize("named", ["as given", "resolved"])
-def test_a_skill_the_agent_loaded_is_measured(tmp_path, monkeypatch, named):
-    """The temporary directory is behind a link on macOS, and either path is the copy's."""
+def test_a_skill_that_took_the_place_of_the_copy_is_not_measured(tmp_path, monkeypatch):
+    """The path of the copy was followed when the agent had ended, to wherever it led then."""
+    other = tmp_path.resolve() / "other"
+    other.mkdir()
+
+    def fake(argv, **_k):
+        shutil.rmtree(argv[2])
+        Path(argv[2]).symlink_to(other)
+        return _mod.subprocess.CompletedProcess(
+            argv, 0, _stream(_start(_installed(str(other)))), ""
+        )
+
+    monkeypatch.setattr(_mod.subprocess, "run", fake)
+    template, skill = "agent --plugin-dir {skill_dir}", {"SKILL.md": ("", b"# s\n")}
+    case = _corpus_case(tmp_path)
+    with pytest.raises(_mod.RecallError, match="c: the agent did not load its copy of --skill-dir"):
+        _mod._run_all([case], template, False, usage_format="claude-stream-json", skill=skill)
+
+
+def test_a_skill_the_agent_loaded_is_measured(tmp_path, monkeypatch):
+    """The temporary directory is behind a link on macOS, and an agent can name what it loaded
+    by the path without one. So that is the path it is given."""
     (tmp_path / "real").mkdir()
     (tmp_path / "link").symlink_to("real")
 
     def fake(argv, **_k):
-        path = argv[2] if named == "as given" else str(Path(argv[2]).resolve())
-        said = _stream({"type": "system"}, _start(_installed(), _installed(path)))
+        path = Path(argv[2]).resolve()
+        said = _stream({"type": "system"}, _start(_installed(), _installed(str(path))))
         return _mod.subprocess.CompletedProcess(argv, 0, said, "")
 
     monkeypatch.setattr(_mod.subprocess, "run", fake)
@@ -2088,6 +2196,16 @@ def test_the_corpus_digest_follows_the_bytes_not_the_location(tmp_path):
     assert _mod.corpus_digest([here]) == _mod.corpus_digest([there])
     (Path(there["dir"]) / "app.py").write_text("x = 2\n", encoding="utf-8")
     assert _mod.corpus_digest([here]) != _mod.corpus_digest([_held(there)])
+
+
+def test_the_corpus_digest_takes_a_name_that_is_no_text(tmp_path):
+    """A file system can hold one. The run ended in a traceback before its first agent."""
+    case = _corpus_case(tmp_path)
+    named = [
+        _mod.corpus_digest([case | {"files": {os.fsdecode(name): (_mod._FILE, b"")}}])
+        for name in (b"\xfe", b"\xff")
+    ]
+    assert named[0] != named[1]
 
 
 def test_the_corpus_digest_says_which_case_a_file_is_of(tmp_path):
