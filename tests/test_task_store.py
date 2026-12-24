@@ -225,6 +225,19 @@ def test_a_git_dir_with_a_config_for_each_worktree_names_its_own(tmp_path):
     assert task_store.locate(here) is not None
 
 
+@pytest.mark.parametrize("value", ["../here", "../other"])
+def test_what_the_git_dir_says_is_not_hidden_by_the_environment(tmp_path, monkeypatch, value):
+    """git gives the last value it has, and one from there comes after the git dir's own."""
+    here = _separate(tmp_path / "module.git", tmp_path / "here")
+    _git("config", "core.worktree", value, cwd=here)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.worktree")
+    monkeypatch.setenv(
+        "GIT_CONFIG_VALUE_0", str(tmp_path / "other" if value == "../here" else here)
+    )
+    assert (task_store.locate(here) is None) is (value == "../other")
+
+
 @pytest.mark.parametrize(
     "held",
     [b"", b"\n", b"\0/.git\n", b"\xff/.git\n", b"x" * 2**17],

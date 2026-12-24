@@ -178,12 +178,15 @@ def _names(git_dir: bytes, root: Path, top: bytes) -> bool:
             # More than any path is long. None of a pipe that is held open and empty.
             way_back = (f.read(2**16) or b"").removesuffix(b"\n").removesuffix(b"/.git")
     except OSError:
-        said = _ask_git(root, "config", "--show-scope", "--get", "core.worktree") or b""
-        scope, _, way_back = said.partition(b"\t")
+        asked = ("config", "-z", "--show-scope", "--get-all", "core.worktree")
+        said = (_ask_git(root, *asked) or b"").split(b"\0")
         # One from the user's config or the environment is not said by the git dir, and git
-        # does not go by it.
-        if scope not in (b"local", b"worktree"):
+        # does not go by it. Of its own the last one counts, as it does to git.
+        scopes = (b"local", b"worktree")
+        own = [v for scope, v in zip(said[::2], said[1::2], strict=False) if scope in scopes]
+        if not own:
             return False
+        way_back = own[-1]
     if b"\0" in way_back:
         return False
     return _real(folder / os.fsdecode(way_back)) == _real(Path(os.fsdecode(top)))
