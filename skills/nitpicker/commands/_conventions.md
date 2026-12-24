@@ -116,8 +116,9 @@ Severity reflects actual risk, never preference.
   leave out one that names another run or plan by then. Only then ask the user whether
   that run has stopped and no other has gone on with it, naming when it began and when
   one of its tasks was last updated. Ask even where the request says so: that was said
-  before this read, and another run may have taken them over since. If it is still at work, or there is nobody to ask, leave its tasks
-  as they are and seed every step anew: what it did is in the tree. If it has stopped,
+  before this read, and another run may have taken them over since. If it is still at
+  work, or there is nobody to ask, leave its tasks as they are and seed every step anew:
+  what it did is in the tree. If it has stopped,
   take each of them over instead of seeding that step again, in the order of their ids.
   Where the server refuses one because it has changed since that read, another run is
   at work on them: do not read it again to get the update through. If it is the first,
