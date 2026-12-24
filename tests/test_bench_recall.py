@@ -47,6 +47,19 @@ CASE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _no_real_agent(monkeypatch):
+    """The default agent is a real one, which costs money. A fault that led `--grade` to the
+    run started it from here, once for each test that grades."""
+    monkeypatch.setattr(_mod, "DEFAULT_AGENT_CMD", f"no-agent-in-tests {_mod.DEFAULT_AGENT_CMD}")
+
+
+def test_no_test_can_start_the_default_agent(tmp_path, monkeypatch, capsys):
+    _corpus_tree(tmp_path, monkeypatch)
+    assert _mod.main(["--run"]) == 1
+    assert "agent command failed to run (No such file or directory)" in capsys.readouterr().err
+
+
 def _audited(tmp_path: Path, *filed: dict) -> Path:
     """A case directory holding a findings store with `filed` in it.
 
