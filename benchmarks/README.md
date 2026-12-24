@@ -314,8 +314,13 @@ check out its revision, and put back any change to a case file that was not
 committed when it ran. If the case files are committed before a run, its revision
 is enough.
 
-The agent's output and its session id are parsed and dropped, and the command is
-recorded as a digest. Keep credentials out of the template all the same, and
+The agent's output is parsed and dropped, its session id with it, but for the
+numbers and the model ids that a row takes from it. Read what a run printed before
+you share it, a log of its stderr included. An agent can have put text of its own
+there: as a model id in a `[row]` line, as the name of a file in an `[info]` line,
+and in its own stderr.
+
+The command is recorded as a digest. Keep credentials out of the template all the same, and
 pass them through the environment: when the agent exits with an error, the first
 500 characters of its stderr are printed, and an agent can repeat its arguments
 there.
