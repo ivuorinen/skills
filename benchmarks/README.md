@@ -247,8 +247,9 @@ ends with the container.
 
 The bench ends the `docker` it started and not the container. `timeout` ends that, whatever
 became of the run, so an agent does not go on spending when nobody waits for it. Give it
-half a minute less than `BENCH_RECALL_TIMEOUT`, which is 900 when unset. Without `--init`
-the `timeout` of some images, Alpine's for one, ends nothing in a container.
+half a minute less than `BENCH_RECALL_TIMEOUT`, which is 900 when unset and has to be
+more than 30 here, since `timeout 0` sets no limit. Without `--init` the `timeout` of
+some images, Alpine's for one, ends nothing in a container.
 
 This keeps the agents of the run to their copies, and no other agent. What one without a
 container left running before can still write to all of it. So start such a run on a machine
