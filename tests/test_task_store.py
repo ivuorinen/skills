@@ -805,7 +805,7 @@ def test_a_run_that_only_read_has_no_room_on_a_full_list(tmp_path, monkeypatch):
     """Every session can read what others left open. As long as that was enough, each new
     one could add to a full list, and nobody was asked what can go."""
     path = _path(tmp_path)
-    _write(path, [_record("1"), _record("2")])
+    _write(path, [_record("1", blocks=["2"]), _record("2", blocked_by=["1"])])
     run, other = task_store.Store(path, "run"), task_store.Store(path, "other")
     monkeypatch.setattr(task_store, "_LIST_BYTES", task_store._size(run.read()) // 2)
 
@@ -821,7 +821,7 @@ def test_a_run_that_only_read_has_no_room_on_a_full_list(tmp_path, monkeypatch):
     refused()
     with run.transaction() as state:
         task_store.delete(state, task_store.find(state, "2"))
-    refused()  # a change to another task says nothing of this one
+    refused()  # it took a link out of this one, and did not update it
     for store in (run, other):
         store.saw(task_store.find(store.read(), "1"))
         with store.transaction() as state:
@@ -829,6 +829,22 @@ def test_a_run_that_only_read_has_no_room_on_a_full_list(tmp_path, monkeypatch):
     refused()  # the other one has taken it over since
     with other.transaction() as state:
         task_store.add(state, "other", "step")
+    assert [*run.read()["tasks"]] == ["1", "3"]
+
+
+def test_a_link_another_session_drops_leaves_a_run_its_room(tmp_path, monkeypatch):
+    """The row is another one then, and the run is still the last to have worked on it."""
+    path = _path(tmp_path)
+    _write(path, [_record("1", blocks=["2"]), _record("2", blocked_by=["1"])])
+    run, other = task_store.Store(path, "run"), task_store.Store(path, "other")
+    run.saw(task_store.find(run.read(), "1"))
+    with run.transaction() as state:
+        task_store.edit(task_store.find(state, "1"), "run", {"status": "in_progress"})
+    with other.transaction() as state:
+        task_store.delete(state, task_store.find(state, "2"))
+    monkeypatch.setattr(task_store, "_LIST_BYTES", task_store._size(run.read()))
+    with run.transaction() as state:
+        task_store.add(state, "run", "step")
     assert [*run.read()["tasks"]] == ["1", "3"]
 
 

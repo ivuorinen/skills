@@ -46,8 +46,8 @@ Severity reflects actual risk, never preference.
   the list, a create or an update that takes an entry over, fails because the list
   cannot be written or is full, and say in the summary that the entries there are as
   this run found them and, where the list is full, ask there which can be deleted. A
-  full list keeps room for each session that has made or taken over an entry still
-  open there, and the runs of one session share it.
+  full list keeps room for each session that was the last to make or update an entry
+  still open there, and the runs of one session share it.
   Where a later change fails all the same, stop and ask the user. Where a create ends
   without an answer, since the server stopped or the call was cut off, list the tasks
   before sending it again: the step can be there, with this run in its `metadata.run`,
