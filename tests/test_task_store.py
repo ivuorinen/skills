@@ -672,27 +672,48 @@ def test_a_change_is_refused_whole_where_it_adds_too_much(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize(
-    "change",
+    ("change", "made"),
     [
-        lambda state, task: task_store.edit(task, "another", {"status": "completed"}),
-        lambda state, task: task_store.edit(task, "another", {"status": "in_progress"}),
-        lambda state, task: task_store.edit(task, "another", {"subject": "short"}),
-        lambda state, task: task_store.delete(state, task),
-        lambda state, task: (
-            task_store.delete(state, task),
-            task_store.add(state, "another", "task 1"),
+        (
+            lambda state, task: task_store.edit(task, "another", {"status": "completed"}),
+            {"1": {"status": "completed"}},
+        ),
+        (
+            lambda state, task: task_store.edit(
+                task, "another", {"status": "completed", "metadata": {"resumed": "found done"}}
+            ),
+            {"1": {"status": "completed", "metadata": {"resumed": "found done"}}},
+        ),
+        (
+            lambda state, task: task_store.edit(task, "another", {"status": "in_progress"}),
+            {"1": {"status": "in_progress"}},
+        ),
+        (
+            lambda state, task: task_store.edit(task, "another", {"subject": "short"}),
+            {"1": {"subject": "short"}},
+        ),
+        (lambda state, task: task_store.delete(state, task), {}),
+        (
+            lambda state, task: (
+                task_store.delete(state, task),
+                task_store.add(state, "another", "task 1"),
+            ),
+            {"10": {"subject": "task 1", "status": "pending"}},
         ),
     ],
-    ids=["closed", "taken over", "shortened", "deleted", "replaced"],
+    ids=["closed", "closed with how", "taken over", "shortened", "deleted", "replaced"],
 )
-def test_a_full_list_takes_what_adds_nothing(tmp_path, monkeypatch, change):
+def test_a_full_list_takes_what_adds_nothing(tmp_path, monkeypatch, change, made):
     """The work in it can be finished, and nothing unfinished has to go for that."""
     path = _full_list(tmp_path, monkeypatch, 9, revision=9)
+    others = task_store.Store(path, "another").read()["tasks"]
+    del others["1"]
     with task_store.Store(path, "another").transaction() as state:
         change(state, task_store.find(state, "1"))
     left = task_store.Store(path, "another").read()["tasks"]
-    assert left.get("1") != _record("1")
-    assert {str(i) for i in range(2, 10)} <= {*left}
+    changed = {tid: left.pop(tid) for tid in made}
+    assert changed == {tid: changed[tid] | row for tid, row in made.items()}
+    assert left == others
 
 
 @pytest.mark.parametrize(
@@ -705,8 +726,23 @@ def test_a_full_list_takes_what_adds_nothing(tmp_path, monkeypatch, change):
             task, "another", {}, [{"path": "a", "fingerprint": "b"}]
         ),
         lambda state, task: task_store.link(task, task_store.find(state, "2")),
+        lambda state, task: (
+            task_store.edit(task, "another", {"status": "completed"}),
+            task_store.add(state, "another", "task 1"),
+        ),
+        lambda state, task: task_store.edit(
+            task, "another", {"status": "completed", "description": "x" * 5_000}
+        ),
     ],
-    ids=["a task", "a text", "metadata", "an anchor", "a link"],
+    ids=[
+        "a task",
+        "a text",
+        "metadata",
+        "an anchor",
+        "a link",
+        "a task for a closed one",
+        "a long closing",
+    ],
 )
 def test_a_full_list_takes_nothing_more(tmp_path, monkeypatch, change):
     path = _full_list(tmp_path, monkeypatch, 2)
@@ -716,6 +752,22 @@ def test_a_full_list_takes_nothing_more(tmp_path, monkeypatch, change):
         task_store.Store(path, "another").transaction() as state,
     ):
         change(state, task_store.find(state, "1"))
+    assert path.read_bytes() == held
+
+
+def test_a_full_list_is_told_once_how_a_task_ended(tmp_path, monkeypatch):
+    """A run that closes a step says how in the same update. That was refused, so the step
+    stayed open or its outcome was left out. What is closed already grows no more."""
+    path = _full_list(tmp_path, monkeypatch, 2)
+    with task_store.Store(path, "s").transaction() as state:
+        how = {"status": "completed", "metadata": {"closed": "x" * 1_000}}
+        task_store.edit(task_store.find(state, "1"), "s", how)
+    held = path.read_bytes()
+    with (
+        pytest.raises(task_store.TaskStoreError, match=_FULL),
+        task_store.Store(path, "s").transaction() as state,
+    ):
+        task_store.edit(task_store.find(state, "1"), "s", {"metadata": {"closed": "x" * 1_001}})
     assert path.read_bytes() == held
 
 

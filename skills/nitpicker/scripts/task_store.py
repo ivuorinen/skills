@@ -51,6 +51,8 @@ RETENTION = timedelta(days=7)
 # A list over this size takes no change that adds to it. What sessions leave open has no
 # other end, and each session reads, lists and writes back all of it.
 _LIST_BYTES = 2**20
+# What closing a task may still add to it: a run says in that update how the step ended.
+_CLOSING_BYTES = 4096
 # What a change of status or a new id writes. It is not counted, so a full list can still be
 # worked off, and an entry replaced by one like it.
 _UNCOUNTED = {"id": "", "status": "", "revision": 0}
@@ -336,9 +338,22 @@ def _dump(state: State) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
-def _size(state: State) -> int:
-    """About how much the tasks in `state` take, without `_UNCOUNTED`."""
-    return len(json.dumps([task | _UNCOUNTED for task in state["tasks"].values()]))
+def _sizes(state: State) -> dict[str, int]:
+    """About how much each task in `state` takes, without `_UNCOUNTED`."""
+    return {tid: len(json.dumps(task | _UNCOUNTED)) for tid, task in state["tasks"].items()}
+
+
+def _outgrown(state: State, held: dict[str, int], were_open: set[str]) -> bool:
+    """Whether `state` is over `_LIST_BYTES` and takes more than the `held` before it.
+
+    A task closed since then has `_CLOSING_BYTES` that are not counted. No other row has
+    them, so nothing else is let in with it.
+    """
+    size = 0
+    for tid, own in _sizes(state).items():
+        closed = tid in were_open and state["tasks"][tid]["status"] == "completed"
+        size += max(own - _CLOSING_BYTES, min(own, held[tid])) if closed else own
+    return size > max(sum(held.values()), _LIST_BYTES)
 
 
 def _version(task: dict) -> str:
@@ -459,22 +474,23 @@ class Store:
         `session`. They are found by comparing, since a link and a deletion both write to
         rows no caller named.
 
-        A change that adds to a list over `_LIST_BYTES` is a TaskStoreError, and nothing
-        of it is stored.
+        A change by which the list is `_outgrown` is a TaskStoreError, and nothing of it is
+        stored.
         """
         with self._lock():
             state = self.read()
-            held = _size(state)
+            held = _sizes(state)
+            were_open = {t for t, task in state["tasks"].items() if task["status"] != "completed"}
             before = {tid: _version(task) for tid, task in state["tasks"].items()}
             unseen = {tid for tid, version in before.items() if self._seen.get(tid) != version}
             yield state
             _prune(state)
-            if _size(state) > max(held, _LIST_BYTES):
+            if _outgrown(state, held, were_open):
                 raise TaskStoreError(
                     f"the task list is full: at {_LIST_BYTES} bytes it takes no change that adds "
-                    "to it, and this one is not stored. A status can still be changed, and a "
-                    "completed task can be deleted. An open one is a run's unfinished work: ask "
-                    "the user before one of those goes."
+                    "to it, and this one is not stored. A task can still be closed, with a short "
+                    "note on how it ended, and a completed one can be deleted. An open one is a "
+                    "run's unfinished work: ask the user before one of those goes."
                 )
             for tid, task in state["tasks"].items():
                 if task["session"] != self.session and _version(task) != before.get(tid):
