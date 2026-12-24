@@ -250,6 +250,11 @@ became of the run, so an agent does not go on spending when nobody waits for it.
 half a minute less than `BENCH_RECALL_TIMEOUT`, which is 900 when unset. Without `--init`
 the `timeout` of some images, Alpine's for one, ends nothing in a container.
 
+This keeps the agents of the run to their copies, and no other agent. What one without a
+container left running before can still write to all of it. So start such a run on a machine
+where no agent, but the one that may start the run, has worked without a container since
+the machine was last started.
+
 `--grade` reads the case files and the audited directories where they are, so
 leave both alone while it runs. It takes no `--out`: it cannot tell which corpus
 or settings made the audits it reads, and a record would state its own.
@@ -311,8 +316,8 @@ also hold every pressure case, as `--run` requires, whatever the baseline did; t
 is a fixed rule and not a registered value. `tokens_per_tp` is reported as a delta
 and never gated. Every configuration field that differs is printed.
 
-Nothing signs a record, so whoever can write one of the three files decides the result. An
-agent in a container of its own, as above, is not one of them. The result depends on the
+Nothing signs a record, so whoever can write one of the three files decides the result. No
+agent of a run that was started as above is one of them. The result depends on the
 three files alone, so anyone can repeat it from the commit that holds them. That checks a
 result. It is no second evaluation, which the next section forbids.
 

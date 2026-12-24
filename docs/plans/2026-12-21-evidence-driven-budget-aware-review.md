@@ -390,7 +390,9 @@ configurations include them and the comparison still isolates the protocol in C.
     `_verification` reference: the candidate (PR 3 checkout) must succeed and the
     baseline (main checkout) must fail. Verify: both probes answer as expected. On a
     mismatch, stop.
-2. **E2. Baseline and candidate runs.** Run `bench-recall --run --repeat 5
+2. **E2. Baseline and candidate runs.** Restart the machine first, unless it is as
+    `benchmarks/README.md` asks for a run that will be compared. No other agent works on
+    it until the records are committed. Run `bench-recall --run --repeat 5
     --usage-format claude-stream-json --skill-dir <checkout> --agent-cmd
     <template> --out benchmarks/baselines/<date>-<config>.json`, with the template
     `benchmarks/README.md` gives, the container for each agent included, once against
