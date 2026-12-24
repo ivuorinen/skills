@@ -267,7 +267,7 @@ def _events(stdout: str) -> tuple[list[dict], int]:
             continue
         try:
             event = json.loads(line)
-        except json.JSONDecodeError:
+        except _retrieval.NOT_JSON:
             event = None
         if isinstance(event, dict):
             events.append(event)
@@ -754,7 +754,8 @@ def run_case(
                 cwd=str(target),
                 env=_agent_env(),
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
     except subprocess.TimeoutExpired as exc:
@@ -1093,7 +1094,7 @@ def run_record(
 def _read_json(path: Path) -> object:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, *_retrieval.NOT_JSON) as exc:
         raise RecallError(f"cannot read {path}: {exc}") from exc
 
 

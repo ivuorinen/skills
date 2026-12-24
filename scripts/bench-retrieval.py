@@ -69,6 +69,11 @@ MIN_MRR = 0.40  # observed 0.4305
 MIN_PRECISION = 0.15  # observed 0.1612
 
 
+# What reading a text as JSON can raise. JSONDecodeError is only one ValueError of it:
+# bytes that are no UTF-8 are another, and so is a number of more than 4300 digits.
+NOT_JSON = (ValueError, RecursionError)
+
+
 class BenchError(Exception):
     """A malformed case or a bad argument."""
 
@@ -220,7 +225,7 @@ def _case_meta(path: Path) -> dict:
     """
     try:
         meta = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+    except NOT_JSON as exc:
         raise BenchError(f"{path.parent.name}: expected.json is not valid JSON ({exc})") from exc
     # An object, before the keys. `json.loads` returns whatever the file holds,
     # and `null`, `42` and `[[]]` all reach `set(meta)` as a TypeError naming no

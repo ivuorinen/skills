@@ -295,7 +295,12 @@ def test_a_missing_expected_file_is_rejected(tmp_path, monkeypatch):
         _mod.load_cases()
 
 
-def test_invalid_json_in_a_case_is_a_named_bench_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "content",
+    [b"{not json", b'"\xff"', b"1" * 5000, b"[" * 100_000],
+    ids=["prose", "not-utf8", "a-number-too-long", "too-deep"],
+)
+def test_invalid_json_in_a_case_is_a_named_bench_error(tmp_path, monkeypatch, content):
     """`main` catches BenchError and PackError; JSONDecodeError is neither.
 
     It ended the run in a traceback that names no case — the same failure the
@@ -303,7 +308,7 @@ def test_invalid_json_in_a_case_is_a_named_bench_error(tmp_path, monkeypatch):
     """
     corpus = tmp_path / "corpus"
     (corpus / "bad").mkdir(parents=True)
-    (corpus / "bad" / "expected.json").write_text("{not json", encoding="utf-8")
+    (corpus / "bad" / "expected.json").write_bytes(content)
     monkeypatch.setattr(_mod, "CORPUS", corpus)
     with pytest.raises(_mod.BenchError, match=r"bad: expected\.json is not valid JSON"):
         _mod.load_cases()

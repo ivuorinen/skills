@@ -525,8 +525,8 @@ def test_a_result_that_names_no_models_leaves_the_models_null(named):
 
 @pytest.mark.parametrize(
     "lost",
-    ["not json at all", "[1, 2]", json.dumps(_result(**_FULL))[:-1]],
-    ids=["prose", "array", "cut-result"],
+    ["not json at all", "[1, 2]", json.dumps(_result(**_FULL))[:-1], "1" * 5000, "[" * 100_000],
+    ids=["prose", "array", "cut-result", "a-number-too-long", "too-deep"],
 )
 def test_an_unreadable_line_is_counted_and_nulls_every_count(lost):
     """What the line held is unknown, and it may have been a `result` event.
@@ -550,6 +550,16 @@ def test_a_line_separator_inside_the_result_text_does_not_split_the_event(char):
     stdout = json.dumps(event, ensure_ascii=False) + "\n"
     usage = _mod.parse_usage(stdout, "claude-stream-json")
     assert (usage["input_tokens"], usage["usage_parse_errors"]) == (100, 0)
+
+
+def test_an_agent_that_prints_no_utf8_does_not_end_the_run(tmp_path):
+    """One byte of it was a traceback, after every agent before it had been paid for."""
+    case = CASE | {"dir": tmp_path / "src"}
+    (tmp_path / "src").mkdir()
+    _, run = _mod.run_case(
+        case, r"printf '\377'", tmp_path / "work", usage_format="claude-stream-json"
+    )
+    assert (run["exit"], run["usage_parse_errors"]) == (0, 1)
 
 
 def test_usage_format_none_reads_nothing():
@@ -3103,6 +3113,23 @@ def test_an_unreadable_record_is_a_runtime_error(tmp_path, capsys):
     )
     assert code == 1
     assert "cannot read" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("which", ["cand", "accept"])
+@pytest.mark.parametrize(
+    "content",
+    [b'"\xff"', b"1" * 5000, b"[" * 100_000],
+    ids=["not-utf8", "a-number-too-long", "too-deep"],
+)
+def test_a_file_json_cannot_read_is_a_runtime_error(tmp_path, capsys, which, content):
+    """Only a JSONDecodeError was caught, and none of these is one."""
+    paths = {name: tmp_path / name for name in ("base", "cand", "accept")}
+    for name, path in paths.items():
+        path.write_text(json.dumps(_ACCEPT if name == "accept" else _record()), encoding="utf-8")
+    paths[which].write_bytes(content)
+    base, cand, accept = map(str, paths.values())
+    assert _mod.main(["--compare", base, cand, "--acceptance", accept]) == 1
+    assert f"cannot read {paths[which]}" in capsys.readouterr().err
 
 
 def test_the_committed_registration_loads(tmp_path, capsys):
