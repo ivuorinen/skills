@@ -108,10 +108,12 @@ Severity reflects actual risk, never preference.
   with them never run.
 - **Resume from the tree, not from the list.** The nitpicker list outlives the
   session, so a run can begin beside open tasks of another one. That one may have
-  stopped or may still be at work on them, and the list cannot say which. At the
-  run's first tracker read, look for the open tasks whose `metadata.run` names this
-  run's command and target (`execute-plan` goes by `metadata.plan`). Where they are
-  of several runs, look only at those of the one that began last. Read each whole with
+  stopped or may still be at work on them, and the list cannot say which. Nor can the
+  server tell two runs of one session apart, so a session never has two at work at
+  once on the same command and target. At the run's first tracker read, look for the
+  open tasks whose `metadata.run` names this run's command and target (`execute-plan`
+  goes by `metadata.plan`). Where they are of several runs, look only at those of the
+  one that began last. Read each whole with
   `np_task_get`, which updating or linking another session's task needs anyway, and
   leave out one that names another run or plan by then. Only then ask the user whether
   that run has stopped and no other has gone on with it, naming when it began and when
