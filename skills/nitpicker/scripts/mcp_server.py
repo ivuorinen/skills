@@ -1705,8 +1705,9 @@ def _task_update(args: dict) -> dict:
     A task another session made or changed is refused until np_task_get has
     returned it as it now is; `Store.seen` says why. So is one only linked to, or
     linked to a task that is deleted: its row gains or loses the link. The listing
-    does not count: it leaves the description and the anchors out. Such a task needs the
-    `list_id` as well, which `_require_list` explains.
+    does not count: it leaves the description and the anchors out. A task the call names
+    needs the `list_id` as well, which `_require_list` explains. One that only loses its
+    link to a deleted task is not named, so no number can have meant another one.
     """
     tid = args["task_id"]
     store, root = _tasks()
