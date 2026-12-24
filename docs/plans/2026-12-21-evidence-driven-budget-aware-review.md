@@ -384,12 +384,12 @@ configurations include them and the comparison still isolates the protocol in C.
 
 ### Phase E — Measure (on PR 3's head before merge; it spends API budget, so it runs only on the owner's explicit go-ahead at that point)
 
-1. **E1. Probe which skill is loaded.** Build the image that `benchmarks/README.md` asks
-    for. Run one probe per configuration with the command of E2. Its container holds no
-    installed plugin that could shadow `--plugin-dir`. Ask each to read the
-    `_verification` reference: the candidate (PR 3 checkout) must succeed and the
-    baseline (main checkout) must fail. Verify: both probes answer as expected. On a
-    mismatch, stop.
+1. **E1. Try one case with each skill.** Build the image that `benchmarks/README.md`
+    asks for. Run the command of E2 on one corpus case, once per checkout, with
+    `--case <id> --repeat 1 --keep` and without `--out`. This is also the check on which
+    skill is loaded: a run ends with an error at an agent that did not load its copy as
+    a plugin, and the container holds no installed one. Verify: both runs exit 0, their
+    rows hold token counts, and the audits they kept have findings. If not, stop.
 2. **E2. Baseline and candidate runs.** Restart the machine first, unless it is as
     `benchmarks/README.md` asks for a run that will be compared. No other agent works on
     it until the records are committed. Run `bench-recall --run --repeat 5
@@ -399,7 +399,8 @@ configurations include them and the comparison still isolates the protocol in C.
     the main checkout and once against the PR 3 checkout. Both runs happen on the same
     day, with the same image, `agent_cmd_digest` (the template names the image by its
     id, and `{skill_dir}`) and timeout. Verify: both
-    records are written, the corpus digests match, and the model ids are recorded.
+    records are written, the corpus digests match, the skill digests differ, and the
+    model ids are recorded.
 3. **E3. Compare and record.** Commit the records on the PR branch. Run `--compare base
     cand --acceptance benchmarks/acceptance.json` on them. Confirm that the
     `acceptance.json` commit comes before both records. Commit the comparison output on
