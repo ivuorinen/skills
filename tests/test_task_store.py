@@ -733,10 +733,29 @@ def test_a_symlinked_list_is_refused(tmp_path, linked):
     store = task_store.Store(path, "s")
     with pytest.raises(task_store.TaskStoreError, match="is a symlink"):
         store.read()
-    # The store lock refuses the linked directory before the read does.
-    with pytest.raises(Exception, match="symlink"), store.transaction() as state:
+    with pytest.raises(task_store.TaskStoreError, match="symlink"), store.transaction() as state:
         task_store.add(state, "s", "written through the link")
     assert (elsewhere / "tasks.json").read_bytes() == original
+
+
+@pytest.mark.parametrize("replaced", ["repo", "repo/.git"])
+def test_a_list_that_a_link_put_in_later_leads_from_is_refused(tmp_path, replaced):
+    """The server keeps the path it found. Once a link stood in for the project or its git
+    dir, a listing gave the tasks of the project it led to."""
+    mine, other = (
+        task_store.Store(task_store.locate(_repo(tmp_path / name)), "s")
+        for name in ("repo", "other")
+    )
+    with other.transaction() as state:
+        task_store.add(state, "s", "theirs")
+    (tmp_path / replaced).rename(tmp_path / "gone")
+    (tmp_path / replaced).symlink_to(tmp_path / replaced.replace("repo", "other"))
+    held = {path: path.stat().st_mtime_ns for path in other.path.parent.iterdir()}
+    with pytest.raises(task_store.TaskStoreError, match="is a symlink"):
+        mine.read()
+    with pytest.raises(task_store.TaskStoreError, match="is a symlink"), mine.transaction():
+        pass
+    assert {path: path.stat().st_mtime_ns for path in other.path.parent.iterdir()} == held
 
 
 @pytest.mark.parametrize("piped", ["tasks.json", ".lock"])
@@ -1062,7 +1081,7 @@ def test_a_full_list_takes_nothing_past_that_room(tmp_path, monkeypatch, change)
 
 @pytest.mark.parametrize("status", ["completed", "pending"])
 def test_updated_says_when_a_task_was_last_updated(status):
-    """Whatever the update was. How old a result is, a later run has from `metadata.run`."""
+    """Whatever the update was. Which tree a result is for, `metadata.tree` says."""
     old = "2026-01-01T00:00:00+00:00"
     task = _record(status=status, updated=old)
     task_store.edit(task, "s", {"owner": "me"})

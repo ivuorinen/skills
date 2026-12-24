@@ -356,17 +356,28 @@ def _unlinked(path: str, flags: int) -> int:
     return os.open(path, flags | _O_NOFOLLOW | _O_NONBLOCK)
 
 
+def _direct(path: Path) -> None:
+    """A TaskStoreError where `path` goes through a symlink, at any part of it.
+
+    `locate` found it with every link followed, and it is kept for as long as the server
+    runs. So a link in it is one that was put in since, and leads to another project's list
+    or to one that was planted.
+    """
+    if _real(path) != path:
+        raise TaskStoreError(
+            f"{path}: it or a folder it is in is a symlink, and the task list is never read "
+            "through one. If the project was moved, restart the server."
+        )
+
+
 def _load(path: Path) -> State | None:
     """The state in `path`; None when the file does not exist yet.
 
-    A symlink at the file or its directory is refused rather than followed:
-    git never creates one there, so one is a planted redirect. So is anything else
-    that is not a file: a pipe would be read until something wrote to it, under the
-    lock every other session waits for.
+    A symlink is refused, as `_direct` says. So is anything else that is not a file: a
+    pipe would be read until something wrote to it, under the lock every other session
+    waits for.
     """
-    for p in (path.parent, path):
-        if p.is_symlink():
-            raise TaskStoreError(f"{p}: is a symlink; the task list is never read through one")
+    _direct(path)
     try:
         with open(path, "rb", opener=_unlinked) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
@@ -509,6 +520,8 @@ class Store:
         """This list's own lock. The folder holds a list for each root in the worktree."""
         if self.path is None:
             return contextlib.nullcontext()
+        # The lock is a file too, made where there is none.
+        _direct(self.path)
         which = self.path.stem.removeprefix("tasks")
         return findings.store_lock(self.path.parent, f".lock{which}")
 
