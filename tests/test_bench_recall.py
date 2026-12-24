@@ -1267,7 +1267,7 @@ def test_a_copy_whose_agent_did_not_finish_is_not_graded(tmp_path, monkeypatch, 
     stopped_on = f"[info] repetition 1, case c: the run stopped here; the copy was in {left}\n"
     assert capsys.readouterr().err == stopped_on
     assert _mod.main(["--grade", str(left)]) == 1
-    assert "is where an agent had its copy" in capsys.readouterr().err
+    assert "is named like the directories --run gives" in capsys.readouterr().err
 
 
 def _agent_that_does(monkeypatch, tmp_path, act) -> None:
@@ -1497,7 +1497,7 @@ def test_an_audit_copied_out_of_a_run_is_graded(tmp_path, monkeypatch):
     _agent_that_does(monkeypatch, tmp_path, lambda copy: _audited(copy.parent, {}))
     (row,) = _mod._run_all([case], "agent", keep=True)
     (left,) = tmp_path.resolve().glob("bench-recall-agent-*")
-    with pytest.raises(_mod.RecallError, match="is where an agent had its copy"):
+    with pytest.raises(_mod.RecallError, match="is named like the directories --run gives"):
         _mod._grade_dir([case], left)
     shutil.copytree(left / "c", tmp_path / "batch" / "c")
     (again,) = _mod._grade_dir([case], tmp_path.resolve() / "batch")
@@ -1554,7 +1554,7 @@ def test_the_directory_an_agent_had_is_refused_from_inside_it_too(tmp_path, monk
     there = tmp_path / "bench-recall-agent-x"
     _audited(there, {})
     monkeypatch.chdir(there)
-    with pytest.raises(_mod.RecallError, match="is where an agent had its copy"):
+    with pytest.raises(_mod.RecallError, match="is named like the directories --run gives"):
         _mod._grade_dir([CASE], Path())
 
 

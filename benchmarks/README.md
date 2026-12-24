@@ -300,13 +300,15 @@ The grades of a run are its rows. Each is printed on stderr after `[row]` as soo
 one, so a run that stops has told what it had graded. Those lines are no record, and
 `--compare` does not take them. `--grade` refuses the directories that `--keep` left: an
 audit there can be unfinished, or changed since by a later agent or by whoever looked at it,
-and nothing in it would tell. To grade one again, copy it to a directory of your own as
-`<case-id>/`. What is graded is then what you put there. A finding or a link that names a
-file by its full path does not lead into that copy, so it can lose a credit that it had in
-the run. `--grade` follows no link: it refuses a directory behind one and an audit that is
-one, and says where each leads. An audit of your own in another place is graded where it
-is: `--grade <dir> --case <case-id>`, with the directory that holds `<case-id>/`. One that
-`--keep` left, or that has another name, has to be copied first, as above.
+and nothing in it would tell. It knows them by their name alone, so do not begin the name of
+a directory of your own with `bench-recall-agent-`. To grade one again, copy it to a
+directory of your own as `<case-id>/`. What is graded is then what you put there. A finding
+or a link that names a file by its full path does not lead into that copy, so it can lose a
+credit that it had in the run. `--grade` follows no link: it refuses a directory behind one
+and an audit that is one, and says where each leads. An audit of your own in another place
+is graded where it is: `--grade <dir> --case <case-id>`, with the directory that holds
+`<case-id>/`. One that `--keep` left, or that has another name, has to be copied first, as
+above.
 
 An audit holds no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:

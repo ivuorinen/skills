@@ -1328,7 +1328,8 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
     A link is refused, on the way to `root` and in it. Someone else can have made it, and
     then they chose which audit is graded under the name that was asked for. So is the
     directory of an agent: its audit can be unfinished, or changed by a later one, and the
-    run has graded what could be.
+    run has graded what could be. It is known by its name alone, since whatever the run
+    left in it to tell it by, an agent could have changed.
     """
     real = os.path.realpath(root)
     if real != os.path.normpath(root.absolute()):
@@ -1336,8 +1337,9 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
     root = Path(real)
     if root.name.startswith(_AGENT_DIR):
         raise RecallError(
-            f"{root} is where an agent had its copy, finished or not, and the run has graded it "
-            "if it was; to grade it again, copy it to a directory of your own"
+            f"{root} is named like the directories --run gives its agents; an audit in one can be "
+            "unfinished, and the run has graded it if it was not. To grade what is there, copy it "
+            "to a directory with another name"
         )
     rows = []
     for case in cases:
