@@ -5939,6 +5939,33 @@ def test_closure_a_run_that_reopens_a_closed_runs_step_takes_it(tmp_path, monkey
     assert "audit" not in text
 
 
+def test_closure_a_command_loaded_again_takes_over_the_steps_it_opens(
+    tmp_path, monkeypatch, capsys
+):
+    """A run that stopped is resumed by taking its open steps over. They stayed with the
+    run that had stopped, and the one that did all of them read as never seeded."""
+    t = _Transcript().read("cr").create("1").create("2").create("3").update("1", "completed")
+    t.read("cr").update("2", "in_progress")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "cr: 1 of 3 steps still open (task ids 3)" in text
+    assert "cr: 1 of 1 steps still open (task ids 2)" in text
+    t.update("2", "completed").update("3", "in_progress").update("3", "completed")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+@pytest.mark.parametrize("status", ["completed", "deleted", "pending"])
+def test_closure_a_step_that_was_not_taken_over_stays_where_it_is(
+    tmp_path, monkeypatch, capsys, status
+):
+    """Only setting it in_progress takes one over. That it closed or went says nothing of
+    who did the work, so the command loaded again still has to seed its own."""
+    t = _Transcript().read("cr").create("1").read("cr").update("1", status)
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "cr: loaded, but no process step was seeded" in text
+
+
 def test_closure_an_open_runs_step_stays_with_it(tmp_path, monkeypatch, capsys):
     """An audit that deep-runs a command goes on working its own steps."""
     t = _Transcript().read("audit").create("1").read("security").update("1", "in_progress")

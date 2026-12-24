@@ -172,15 +172,22 @@ class _Session:
         """The run whose step `key` is, if any."""
         return next((r for r in self.runs if key in r["tasks"]), None)
 
-    def _keeps(self, holder: dict | None, run: dict) -> bool:
+    def _keeps(self, holder: dict | None, run: dict, opened: bool) -> bool:
         """True when a step that is opened stays with `holder` and does not go to `run`.
 
         A command reuses an entry whose subject is its step, so reopening a step of an
-        earlier run that closed passes it to `run`. A run still open keeps its own.
+        earlier run that closed passes it to `run`. A run still open keeps its own,
+        unless its command was loaded again and `opened` it, by setting it in_progress: a
+        session has no two runs at work on one command and target, so the later one has
+        taken the step over. Ceiling: a load does not say its target, so of two targets
+        the later run takes the step as well.
         """
-        return holder is run or (holder is not None and not self._closed(holder))
+        if holder is None or holder is run:
+            return holder is run
+        taken_over = opened and holder["command"] == run["command"]
+        return not self._closed(holder) and not taken_over
 
-    def _adopt(self, server: str, key: _Key) -> None:
+    def _adopt(self, server: str, key: _Key, opened: bool) -> None:
         """Make a task that is opened a step of the latest run, unless another `_keeps` it.
 
         The steps a resuming run has taken up are not all of its steps, so it goes on
@@ -188,7 +195,7 @@ class _Session:
         next was left in progress without a reminder.
         """
         run, holder = self._latest(server), self._holder(key)
-        if run is None or self._keeps(holder, run):
+        if run is None or self._keeps(holder, run, opened):
             return
         inherited = holder is not None or key not in self.made
         if self._closed(run) and not (run["resuming"] and inherited):
@@ -260,7 +267,7 @@ class _Session:
         """
         key, new = self._key(server, args.get("task_id", "")), args.get("status")
         if new in _OPEN:
-            self._adopt(server, key)
+            self._adopt(server, key, new == "in_progress")
         elif key not in self.status:
             return
         if new == "deleted":
