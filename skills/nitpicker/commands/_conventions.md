@@ -45,8 +45,8 @@ Severity reflects actual risk, never preference.
   before reporting. Use the harness's tracker too when the run's first change to
   the list, a create or an update that takes an entry over, fails because the list
   cannot be written or is full, and say in the summary that the entries there are as
-  this run found them. A full list keeps room for a run that has begun on it. Where
-  that is used up as well, stop and ask the user which entries can be deleted. Keep
+  this run found them. A full list keeps room for each run that has begun on it.
+  Where a later change fails all the same, stop and ask the user. Keep
   one list for the whole run: drive it through one server
   (the project-scope one when two expose the tools), and once seeded change it
   only with `np_task_create` and `np_task_update` — `np_todo_write` replaces

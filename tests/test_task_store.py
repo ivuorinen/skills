@@ -781,10 +781,44 @@ def test_a_run_that_has_begun_can_finish_on_a_full_list(tmp_path, monkeypatch, h
             task_store.add(state, late.session, "step")
 
 
-def test_no_run_takes_a_list_past_twice_its_size(tmp_path, monkeypatch):
-    """Each time a task was closed it could take 4 KiB more, and it could be opened again."""
+def test_what_another_run_adds_leaves_a_run_its_room(tmp_path, monkeypatch):
+    """They shared it. Once one had used it up, the other could neither add a step nor say
+    how one that it had done ended."""
+    path = _path(tmp_path)
+    _write(path, [_record("1"), _record("2")])
+    this, other = task_store.Store(path, "run 1"), task_store.Store(path, "run 2")
+    for run, tid in ((this, "1"), (other, "2")):
+        run.saw(task_store.find(run.read(), tid))
+    monkeypatch.setattr(task_store, "_LIST_BYTES", task_store._size(this.read()))
+    with pytest.raises(task_store.TaskStoreError, match=_FULL):
+        for _ in range(100):
+            with other.transaction() as state:
+                task_store.add(state, "run 2", "step")
+    with this.transaction() as state:
+        task_store.add(state, "run 1", "step")
+    with this.transaction() as state:
+        ended = {"status": "completed", "metadata": {"closed": "how it ended"}}
+        task_store.edit(task_store.find(state, "1"), "run 1", ended)
+    assert this.read()["tasks"]["1"]["metadata"] == {"closed": "how it ended"}
+
+
+def test_what_a_run_takes_out_again_does_not_count(tmp_path, monkeypatch):
+    """Or one that works long enough on a full list is refused there after all."""
     monkeypatch.setattr(task_store, "_LIST_BYTES", 5_000)
     store = task_store.Store(_path(tmp_path), "s")
+    with store.transaction() as state:
+        task_store.add(state, "s", "step")
+    for text in ("x" * 7_000, "") * 10:
+        with store.transaction() as state:
+            task_store.edit(task_store.find(state, "1"), "s", {"description": text})
+    assert store.read()["tasks"]["1"]["revision"] == 20
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_no_run_takes_a_list_past_twice_its_size(tmp_path, monkeypatch, persistent):
+    """Each time a task was closed it could take 4 KiB more, and it could be opened again."""
+    monkeypatch.setattr(task_store, "_LIST_BYTES", 5_000)
+    store = task_store.Store(_path(tmp_path) if persistent else None, "s")
     with store.transaction() as state:
         task_store.add(state, "s", "step")
     text = ""

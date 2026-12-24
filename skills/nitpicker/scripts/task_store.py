@@ -49,9 +49,9 @@ FILE_NAME = "tasks.json"
 # with a link to a task that is kept.
 RETENTION = timedelta(days=7)
 # A list over this size takes no change that adds to it, unless the session knows an open
-# task there: a run that has begun has as much again for its other steps and how each ended.
-# What sessions leave open has no other end, and each session reads, lists and writes back
-# all of it.
+# task there: each that does has as much again of its own, for the other steps of its run
+# and how each ended. What sessions leave open has no other end, and each session reads,
+# lists and writes back all of it.
 _LIST_BYTES = 2**20
 # What a change of status or a new id writes. It is not counted, so a full list can still be
 # worked off, and an entry replaced by one like it.
@@ -388,6 +388,8 @@ class Store:
         self._memory = _empty(self._list_id)
         self._next_id = 1
         self._seen: dict[str, str] = {}
+        # How far over `_LIST_BYTES` this process has taken the list, less what it took out.
+        self._over = 0
 
     @property
     def persistent(self) -> bool:
@@ -461,13 +463,15 @@ class Store:
         `session`. They are found by comparing, since a link and a deletion both write to
         rows no caller named.
 
-        A change that adds to a list over its limit is a TaskStoreError, and nothing of it
-        is stored. The limit is `_LIST_BYTES`, or twice that where this process had `seen`
-        an open task as it was before the change.
+        A change that takes the list over `_LIST_BYTES`, or further over, is a
+        TaskStoreError, and nothing of it is stored. Not so where this process had `seen`
+        an open task as it was before the change: it can add as much again, whatever others
+        added. Shared, that room was gone before each run could say how its work ended. So
+        there is no limit to what all of them add.
         """
         with self._lock():
             state = self.read()
-            held = _size(state)
+            held = max(_size(state), _LIST_BYTES)
             begun = any(
                 t["status"] != "completed" and self.seen(t) for t in state["tasks"].values()
             )
@@ -475,11 +479,12 @@ class Store:
             unseen = {tid for tid, version in before.items() if self._seen.get(tid) != version}
             yield state
             _prune(state)
-            if _size(state) > max(held, _LIST_BYTES * (2 if begun else 1)):
+            over = self._over + _size(state) - held
+            if over > max(self._over, _LIST_BYTES if begun else 0):
                 raise TaskStoreError(
                     f"the task list is full, and this change is not stored: over {_LIST_BYTES} "
                     "bytes only a session that has made or read an open task there can add to "
-                    "it, and over twice that nobody can. Use another tracker if this was the "
+                    "it, and none more than that many. Use another tracker if this was the "
                     "run's first change to the list. If not, ask the user which tasks can be "
                     "deleted: an open one is a run's unfinished work."
                 )
@@ -493,6 +498,7 @@ class Store:
                 self._next_id = state["next_id"]
                 # Should this file go, the list that follows is another one.
                 self._list_id = secrets.token_hex(4)
+            self._over = max(0, over)
         for tid, task in state["tasks"].items():
             if tid not in unseen:
                 self.saw(task)
