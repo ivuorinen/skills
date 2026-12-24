@@ -394,19 +394,21 @@ configurations include them and the comparison still isolates the protocol in C.
     `benchmarks/README.md` asks for a run that will be compared. No other agent works on
     it until E3 has compared the records. Run `bench-recall --run --repeat 5
     --usage-format claude-stream-json --skill-dir <checkout> --agent-cmd
-    <template> --out benchmarks/baselines/<date>-<config>.json`, with the template
+    <template> --out benchmarks/baselines/<date>-<config>.json 2> <log>`, with the template
     `benchmarks/README.md` gives, the container for each agent and the full id of one
     model included, once against
     the main checkout and once against the PR 3 checkout. Both runs happen on the same
     day, with the same image, `agent_cmd_digest` (the template names the image by its
     id, and `{skill_dir}`) and timeout. Verify: both
-    records are written, the corpus digests match, the skill digests differ, and every
-    row of both names the model of the template, listed as `benchmarks/README.md` says.
+    records are written and hold the rows their runs printed, the corpus digests match,
+    the skill digests differ, and every row of both names the model of the template,
+    the rows and the models checked as `benchmarks/README.md` says.
     If not, stop: nothing is committed or compared.
-3. **E3. Compare and record.** Commit the records on the PR branch. Run `--compare base
-    cand --acceptance benchmarks/acceptance.json` on them. Confirm that the
-    `acceptance.json` commit comes before both records. Commit the comparison output on
-    the same branch, and push it.
+3. **E3. Compare and record.** Commit the records on the PR branch, and push it. The
+    rest is done in a new clone of the pushed branch, so that the result is the one
+    everybody gets from it. Confirm there that the `acceptance.json` commit comes before
+    both records, and run `--compare base cand --acceptance benchmarks/acceptance.json`.
+    Commit the comparison output on the same branch, and push it.
     - In one commit, take `security` out of `grandfathered` in
       `evals/pressure-records.json` and add one `security` record.
       `validate-evals.py` refuses a command that has two records or is in both

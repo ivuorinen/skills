@@ -184,8 +184,9 @@ uv run --quiet scripts/bench-recall.py --compare <base>.json <cand>.json \
 in memory. The case files, the digests and the copies each agent gets come from there, so
 nothing that is written during a run changes what a later copy is made from. Links are
 followed, so a copy holds the files they named. One that leads out of its case, or out of
-the skill, ends the run before any agent starts. `{skill_dir}` is a copy made for each
-agent.
+the skill, ends the run before any agent starts. One that leads to nothing is left out,
+wherever it points: no agent gets it, and the digest is the same as without it.
+`{skill_dir}` is a copy made for each agent.
 
 The record names the skill the agents were given, so they have to run that one. With
 `--usage-format claude-stream-json` the run ends at the first agent that did not load its
@@ -268,7 +269,16 @@ This keeps the agents of the run to their copies, and no other agent. What one w
 container left running before can still write to all of it. So start such a run on a machine
 where no agent, but the one that may start the run, has worked without a container since
 the machine was last started, and let no other begin before the records are compared.
-`--compare` reads the files that are there, and a commit does not protect those.
+
+`--compare` reads the files that are there, and a commit does not protect those. So the
+result that counts is the one from a new clone of the pushed branch, where the records and
+`acceptance.json` are the ones everybody gets. Before you commit a record, see that it
+holds the rows its run printed. This prints nothing when it does, with `<log>` the stderr
+of the run:
+
+```bash
+diff <(jq -cS '.rows[]' <record>.json) <(sed -n 's/^\[row\] //p' <log> | jq -cS .)
+```
 
 `--grade` reads the case files and the audited directories where they are, so
 leave both alone while it runs. It takes no `--out`: it cannot tell which corpus

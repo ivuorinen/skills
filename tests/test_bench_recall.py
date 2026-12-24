@@ -2536,6 +2536,7 @@ def test_the_skill_copy_holds_what_its_links_named(tmp_path, monkeypatch):
     (skill / "docs" / "linked").symlink_to(shared)
     (skill / "docs" / "loop").symlink_to("..")
     (skill / "dangling.md").symlink_to("nowhere.md")
+    (skill / "gone.md").symlink_to(tmp_path / "gone.md")
     _, held = _mod._frozen("", str(skill))
     files = {name: data for name, (kind, data) in held.items() if kind != "/"}
     named = ["SKILL.md", "absolute.md", "docs/linked/rules.md", "shared/rules.md"]
