@@ -242,7 +242,7 @@ Installing this plugin registers a stdio MCP server (`nitpicker`) from the
 project scope from `.mcp.json`. It is stdlib-only Python 3.11+
 (`scripts/mcp_server.py`), starts automatically, and exposes 23 tools:
 
-Every tool name carries the `np_` prefix, recognizable without its server qualifier.
+Every tool name carries the `np_` prefix.
 
 | Scope | Tools |
 | --- | --- |
@@ -254,23 +254,21 @@ Every tool name carries the `np_` prefix, recognizable without its server qualif
 | Pull requests — read (network) | `np_pr_comments`, `np_pr_status` |
 | Task tracking — per project root | `np_task_create`, `np_task_get`, `np_task_update`, `np_task_list`, `np_todo_write` |
 
-Arguments and edge cases arrive with `tools/list`; below is what it cannot carry.
+Arguments and edge cases arrive with `tools/list`; below is the rest.
 
 The task tools are the tracker `_conventions.md`'s task-list rule names first:
 Claude Code's `TaskCreate`/`TaskGet`/`TaskUpdate`/`TaskList`/`TodoWrite`, on
-every harness that runs this server — Claude Code provides its own only on some
-models, and other Agent Skills hosts provide none. The list is a file in
-`<git dir>/nitpicker/`: one per project root and worktree, shared by both
-registered servers, kept across restarts. The first task call starts an empty one,
-`np_task_list` too. Outside git, on Windows, and where the git dir holds no list and
-none can be started there, it is in-memory (`persistent: false`).
-A list never reuses an id. They answer with `structuredContent` against a published
-`outputSchema`, with the same JSON in the text block for older clients.
+every harness that runs this server — Claude Code has its own only on some
+models, and other hosts have none. The list is a file in `<git dir>/nitpicker/`:
+one per project root and worktree, shared by both registered servers, kept across
+restarts. Outside git, on Windows, or where none can be started there, it is
+in-memory (`persistent: false`). A list never reuses an id. They answer with
+`structuredContent` against a published `outputSchema`, with the same JSON in the
+text block for older clients.
 
 `np_context_pack` is the portable half of the context discipline: it answers
 with coordinates — path, line range, enclosing symbol, why it matched — never
-with file bodies, so an agent decides what to open without reading the
-repository to find out. Its modes are the acquisition ladder in
+with file bodies, so an agent picks what to open before reading any of it. Its modes are the acquisition ladder in
 `_conventions.md`: `inventory` (Level A), `symbols` and `diff` (Level B),
 `evidence` (Level C). Level D is a direct read the caller performs after the
 pack has narrowed it to a few lines. `self_test: true` runs the known-positive
@@ -319,17 +317,16 @@ file and appends to an append-only ledger — neither half reversible here), on
 `np_task_update` (`status: deleted` removes a task) and on `np_todo_write` (it
 replaces its own entries; an empty list is refused), `idempotentHint` true only
 on those two task reads and on `np_write_index` (`INDEX.md` is generated from the
-store). These are hints a client
-weighs before calling, not access control; the root confinement above is the
-actual boundary.
+store). These are hints and no access control; the root confinement above is the
+boundary.
 
 **Preference, not dependency.** Where these tools exist, commands prefer them
 over the bundled CLIs and over a direct read of any bundled file;
 `_conventions.md` holds the ladder and `_findings-store` the CLI-only
 exceptions. The server is Claude-native, so in Copilot, pi, or CI the CLIs are
-the only interface and are fully sufficient.
+the only interface, and suffice.
 
 The mutate tools run **without** the interactive consent prompts of the
 `/nitpicker` command flow: git is the safety net — every change is a
-reviewable, revertible working-tree edit and nothing is pushed. Except the
-task list: a deleted task is gone.
+reviewable, revertible working-tree edit and nothing is pushed. Only a deleted
+task is gone for good.
