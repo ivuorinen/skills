@@ -45,7 +45,8 @@ Severity reflects actual risk, never preference.
   before reporting. Use the harness's tracker too when the run's first change to
   the list, a create or an update that takes an entry over, fails because the list
   cannot be written or is full, and say in the summary that the entries there are as
-  this run found them. A full list keeps room for each run that has begun on it.
+  this run found them and, where the list is full, ask there which can be deleted. A
+  full list keeps room for each run that has begun on it.
   Where a later change fails all the same, stop and ask the user. Keep
   one list for the whole run: drive it through one server
   (the project-scope one when two expose the tools), and once seeded change it
@@ -62,7 +63,8 @@ Severity reflects actual risk, never preference.
   entries end with the server. Send that `list_id` with each `np_task_update` too, which
   then refuses to change another list's task. Take over an earlier session's entry with
   a first update that sets it `in_progress`, even when it already is. An entry this
-  run neither made nor took over is not its to change, close or delete. A server
+  run neither made nor took over is not its to change, close or delete, except to
+  delete one that the user names. A server
   still running from before an upgrade answers without a `list_id`, refuses it and
   `anchors`, and keeps a list of its own that shows none of the entries here. A run
   that begins on one seeds every step there, sends neither, and says in its summary
