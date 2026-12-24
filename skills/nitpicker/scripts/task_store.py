@@ -9,9 +9,10 @@ The list now lives at `<git dir>/nitpicker/tasks.json`, the git dir from
 `git rev-parse --absolute-git-dir` in the allowed project root. It is inside
 git's own directory, so it is never committed and never shows in `git status`,
 and each worktree has its own. A project root below the top of its worktree has
-a file of its own beside that one. Outside a git repository, or where git cannot be
-run or files cannot be locked, the store is the process, as before, and the
-tools say so with `persistent: false`.
+a file of its own beside that one, and so has a root whose git dir is not the `.git`
+directory in it: a linked worktree, a submodule. Outside a git repository, or where
+git cannot be run or files cannot be locked, the store is the process, as before, and
+the tools say so with `persistent: false`.
 
 Every mutation reads the file and writes it back under `findings.store_lock`
 through `findings._atomic_write`, the one writer every store file goes
@@ -202,6 +203,11 @@ def locate(root: Path) -> Path | None:
     path there. Sharing one let a server confined to a nested project change the
     wider project's tasks, and check their anchors against the wrong files.
 
+    Where the git dir is not the `.git` directory at that top, it is a digest of the
+    whole path of `root`. A `.git` file or link can lead to any project's git dir, and
+    a server confined to this one then read and changed the tasks of that one. So the
+    list of a linked worktree or a submodule stays behind when that is moved.
+
     None also when git is missing, on a platform without `fcntl` (Windows), where nothing
     would lock the shared file, and where no list can be `_started`: the caller then keeps
     the list in memory and reports `persistent: false`, which is the honest answer each
@@ -212,8 +218,10 @@ def locate(root: Path) -> Path | None:
     git_dir, prefix = _rev_parse(root, "--absolute-git-dir"), _rev_parse(root, "--show-prefix")
     if git_dir is None or prefix is None:
         return None
-    # Empty at the top of the worktree.
-    name = f"tasks-{hashlib.sha256(prefix).hexdigest()[:16]}.json" if prefix else FILE_NAME
+    here = os.fsencode(os.path.realpath(root)) + b"/"
+    # `prefix` is empty at the top of the worktree, and ends in a slash below it.
+    key = prefix if git_dir == here.removesuffix(prefix) + b".git" else here
+    name = f"tasks-{hashlib.sha256(key).hexdigest()[:16]}.json" if key else FILE_NAME
     path = Path(os.fsdecode(git_dir)) / "nitpicker" / name
     return path if _started(path) else None
 

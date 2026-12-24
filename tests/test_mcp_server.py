@@ -2389,7 +2389,7 @@ def test_a_malformed_task_file_is_an_error_and_is_left_alone(tmp_path):
     assert tasks_file.read_text(encoding="utf-8") == "{not json"
 
 
-@pytest.mark.parametrize("broken", ["tasks.json", ".lock"])
+@pytest.mark.parametrize("broken", ["tasks", ".lock"])
 def test_a_task_file_error_does_not_echo_a_git_dir_outside_the_root(
     tmp_path, monkeypatch, capsys, broken
 ):
@@ -2407,18 +2407,19 @@ def test_a_task_file_error_does_not_echo_a_git_dir_outside_the_root(
         subprocess.run(["git", *args], env=env, check=True, capture_output=True)
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", linked)
     mod = _load()
-    store = mod.task_store.locate(Path(linked)).parent
+    file = mod.task_store.locate(Path(linked))
     if broken == ".lock":
-        (store / broken).unlink()
-        (store / broken).mkdir()
+        file = file.with_name(file.stem.replace("tasks", ".lock"))
+        file.unlink()
+        file.mkdir()
     else:
-        (store / broken).write_text("{not json", encoding="utf-8")
+        file.write_text("{not json", encoding="utf-8")
     result = _call(mod, "np_task_create", {"subject": "x"})
     assert result["isError"] is True
     text = result["content"][0]["text"]
-    assert f"<git dir>/nitpicker/{broken}" in text
+    assert f"<git dir>/nitpicker/{file.name}" in text
     assert str(tmp_path) not in text
-    assert str(store / broken) in capsys.readouterr().err
+    assert str(file) in capsys.readouterr().err
 
 
 def test_task_text_is_redacted_before_it_reaches_the_file(tmp_path):

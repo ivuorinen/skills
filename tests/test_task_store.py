@@ -86,16 +86,58 @@ def test_the_list_lives_in_the_git_dir(tmp_path):
     assert path.resolve() == (repo / ".git" / "nitpicker" / "tasks.json").resolve()
 
 
-def test_each_worktree_gets_its_own_list(tmp_path):
-    main = _repo(tmp_path / "main")
+def _with_worktree(tmp_path: Path) -> tuple[Path, Path]:
+    """A repository, and a second worktree of it."""
+    main, linked = _repo(tmp_path / "main"), tmp_path / "wt"
     identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
     no_side_effects = ("-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null")
     _git(*identity, *no_side_effects, "commit", "-q", "--allow-empty", "-m", "x", cwd=main)
-    _git("worktree", "add", "-q", str(tmp_path / "wt"), cwd=main)
-    in_main, in_worktree = task_store.locate(main), task_store.locate(tmp_path / "wt")
+    _git("worktree", "add", "-q", str(linked), cwd=main)
+    return main, linked
+
+
+def test_each_worktree_gets_its_own_list(tmp_path):
+    main, linked = _with_worktree(tmp_path)
+    in_main, in_worktree = task_store.locate(main), task_store.locate(linked)
     assert in_main is not None and in_worktree is not None
     assert in_main != in_worktree
     assert "worktrees" in in_worktree.parts
+    assert in_worktree == task_store.locate(linked)
+
+
+@pytest.mark.parametrize("how", ["file", "link", "nested", "worktree", "bare"])
+def test_a_git_that_leads_to_another_project_does_not_give_its_list(tmp_path, how):
+    """git goes where a `.git` file or link says. The server is confined to its own
+    project, and there it read the tasks of the other one and could change them."""
+    main, linked = _with_worktree(tmp_path)
+    bare = tmp_path / "bare.git"
+    _git("init", "-q", "--bare", str(bare), cwd=tmp_path)
+    here = main / "nested" if how == "nested" else tmp_path / "here"
+    here.mkdir()
+    leads_to = {
+        "nested": Path("../.git"),
+        "worktree": main / ".git" / "worktrees" / "wt",
+        "bare": bare,
+    }.get(how, main / ".git")
+    if how == "link":
+        (here / ".git").symlink_to(leads_to)
+    else:
+        (here / ".git").write_text(f"gitdir: {leads_to}\n", encoding="utf-8")
+    theirs = {task_store.locate(root) for root in (main, linked, bare)}
+    path = task_store.locate(here)
+    assert path is not None and path == task_store.locate(here)
+    assert path not in theirs
+
+
+def test_a_project_that_is_moved_or_linked_to_keeps_its_list(tmp_path):
+    """Its git dir goes with it, so the open tasks in there are still its own."""
+    repo, moved, link = _repo(tmp_path / "repo"), tmp_path / "moved", tmp_path / "link"
+    (repo / "a").mkdir()
+    names = [task_store.locate(root).name for root in (repo, repo / "a")]
+    repo.rename(moved)
+    link.symlink_to(moved)
+    for now in (moved, link):
+        assert names == [task_store.locate(root).name for root in (now, now / "a")]
 
 
 def test_each_project_root_in_a_worktree_gets_its_own_list(tmp_path):
