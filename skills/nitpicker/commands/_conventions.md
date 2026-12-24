@@ -139,10 +139,12 @@ Severity reflects actual risk, never preference.
   read the task and let its result stand, reported as an earlier session's that this
   run has not checked. Every session on the project can write to the list, and it does
   not say which one closed a task. Take it
-  over like an open one only where what it covers has changed since it was closed, which
-  its `updated` says, by a commit or an edit not yet committed, or where this run needs
-  something from that step that it left nowhere. Leave every other open task as it is,
-  however stale, and say in the summary that it is open and not this run's.
+  over like an open one only where what it covers has changed since that run began, or
+  where this run needs something from that step that it left nowhere. Its `metadata.run`
+  says when that was. Do not go by when the task was closed: a change can have come between
+  the check and that. Count a commit, one that a pull or a switch of branch brought in
+  since (`git reflog` says when), and an edit not yet committed. Leave every other open
+  task as it is, however stale, and say in the summary that it is open and not this run's.
   Check a task taken over whose `validation` is not `current` against the real state
   before any work on it: run the check it records, or re-read its anchors. Work the
   tree already holds is never redone, and finding it there is not evidence that it
