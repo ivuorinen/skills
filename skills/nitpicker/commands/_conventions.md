@@ -75,8 +75,9 @@ Severity reflects actual risk, never preference.
   removed with `np_task_update` `status: deleted` while `pending` or
   `in_progress` counts as open in that readback even though the list no longer
   shows it — close it as `completed` instead. **Where the session
-  exposes no task tracker, print the numbered steps with a one-line outcome each
-  in the response instead, before reporting.** Print it as its own visible block ahead of the command's output,
+  exposes no task tracker, or none that takes this run's entries, print the numbered
+  steps with a one-line outcome each in the response instead, before reporting.**
+  Print it as its own visible block ahead of the command's output,
   never inside it and never hidden: a command's output format — "nothing
   else", "and stop", a copy-paste-ready artifact — governs the output, not this
   record, so the two do not compete and neither is bent to fit the other. A
