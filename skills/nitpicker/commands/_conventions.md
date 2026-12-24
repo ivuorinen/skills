@@ -109,11 +109,11 @@ Severity reflects actual risk, never preference.
   run's first tracker read, look for the open tasks whose `metadata.run` names this
   run's command and target (`execute-plan` goes by `metadata.plan`). Where they are
   of several runs, look only at those of the one that began last. Read each whole with
-  `np_task_get`, which updating or linking another session's task needs anyway. Only
-  then ask the user whether that run has stopped and no other has gone on with it,
-  naming when it began and when one of its tasks was last updated. Ask even where the
-  request says so: that was said before this read, and another run may have taken them
-  over since. If it is still at work, or there is nobody to ask, leave its tasks
+  `np_task_get`, which updating or linking another session's task needs anyway, and
+  leave out one that names another run or plan by then. Only then ask the user whether
+  that run has stopped and no other has gone on with it, naming when it began and when
+  one of its tasks was last updated. Ask even where the request says so: that was said
+  before this read, and another run may have taken them over since. If it is still at work, or there is nobody to ask, leave its tasks
   as they are and seed every step anew: what it did is in the tree. If it has stopped,
   take each of them over instead of seeding that step again, in the order of their ids.
   Where the server refuses one because it has changed since that read, another run is
