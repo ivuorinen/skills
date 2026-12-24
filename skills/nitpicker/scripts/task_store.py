@@ -49,10 +49,15 @@ FILE_NAME = "tasks.json"
 # out of the file. An open one is kept however old it is: it is the record of unfinished
 # work. So is a completed one with a link to a task that is kept.
 RETENTION = timedelta(days=7)
-# A list takes no further task where that makes it larger than this. What sessions leave
-# open has no other end, and each session reads, lists and writes back all of it. A change
-# to the tasks that are there is always taken: it can be how the work on one ended.
-_LIST_BYTES = 2**20
+# A list takes no change that makes it larger than this, by what `_size` says of its tasks.
+# What sessions leave open has no other end, and each session reads, lists and writes back
+# all of it.
+_LIST_BYTES = 2**21
+# What each task is counted as at least, so that this much of its text and links is taken on
+# a full list too: it can be how the work on it ended.
+_TASK_BYTES = 2**11
+# What an anchor is counted as beside its path, whether its file is there or not.
+_ANCHOR_BYTES = 2**7
 GIT_TIMEOUT = 10
 _CUT_SHORT = "git did not finish, so it is not known where the task list is. Send the call again."
 # No more than this is read of a file, and a larger one has no fingerprint.
@@ -347,8 +352,24 @@ def _load(path: Path) -> State | None:
 
 
 def _dump(state: State) -> str:
+    """The file's text. Not indented: that took many times as long, and more the deeper
+    `metadata` is nested, so the size of a value did not say what it adds to the file."""
     payload = {"schema": SCHEMA, **state, "tasks": [*state["tasks"].values()]}
-    return json.dumps(payload, indent=2) + "\n"
+    return json.dumps(payload) + "\n"
+
+
+def _size(state: State) -> int:
+    """What the tasks in `state` count as toward `_LIST_BYTES`.
+
+    That is what callers can make longer: text, links and anchors. The rest of a row is
+    some 500 bytes. Counted on top of `_TASK_BYTES` it would take that room away again.
+    """
+    size = 0
+    for task in state["tasks"].values():
+        own = [task[key] for key in (*TEXT_FIELDS, "blocks", "blocked_by")]
+        size += max(len(json.dumps(own)), _TASK_BYTES)
+        size += sum(len(json.dumps(a["anchor"])) + _ANCHOR_BYTES for a in task["anchors"])
+    return size
 
 
 def _version(task: dict) -> str:
@@ -473,30 +494,34 @@ class Store:
         `session`. They are found by comparing, since a link and a deletion both write to
         rows no caller named.
 
-        A change that leaves more tasks than there were, on a list that is then over
-        `_LIST_BYTES`, is a TaskStoreError, and nothing of it is stored. That holds for every
-        session alike, one with work on that list too.
+        A change that makes the list larger, where it is then over `_LIST_BYTES`, is a
+        TaskStoreError, and nothing of it is stored. That holds for every session alike. What
+        a task takes within `_TASK_BYTES` never makes the list larger.
         """
         with self._lock():
             state = self.read()
-            before = {tid: _version(task) for tid, task in state["tasks"].items()}
+            before, size = (
+                {tid: _version(task) for tid, task in state["tasks"].items()},
+                _size(state),
+            )
             unseen = {tid for tid, version in before.items() if self._seen.get(tid) != version}
             yield state
             for tid, task in state["tasks"].items():
                 if task["session"] != self.session and _version(task) != before.get(tid):
                     task["session"] = ""
-            text = _dump(state)
-            if len(state["tasks"]) > len(before) and len(text) > _LIST_BYTES:
+            if max(size, _LIST_BYTES) < _size(state):
                 raise TaskStoreError(
-                    f"the task list is full, and this change is not stored: over {_LIST_BYTES} "
-                    "bytes it takes no further task, only changes to those it has. Use another "
-                    "tracker if this was the run's first change to the list. If not, ask the user "
-                    "which tasks can be deleted: an open one is a run's unfinished work."
+                    "the task list is full, and this change is not stored: it takes no further "
+                    "task and no further anchors, and a task there can have up to "
+                    f"{_TASK_BYTES} bytes of text and links as JSON. If this made one longer, "
+                    "send less text. If it added a task, use another tracker where this was the "
+                    "run's first change to the list, else ask the user which tasks can be "
+                    "deleted: an open one is a run's unfinished work."
                 )
             if self.path is None:
                 self._memory = state
             else:
-                findings._atomic_write(self.path, text, mode=0o600)
+                findings._atomic_write(self.path, _dump(state), mode=0o600)
                 self._next_id = state["next_id"]
                 # Should this file go, the list that follows is another one.
                 self._list_id = secrets.token_hex(4)

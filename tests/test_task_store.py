@@ -719,22 +719,97 @@ def _full_list(tmp_path, monkeypatch, size: int, **over) -> Path:
     return path
 
 
+@pytest.mark.parametrize("persistent", [True, False])
+def test_no_change_takes_a_list_past_its_size(tmp_path, persistent):
+    """A full list took every update, however long, so it had an end in tasks and none in
+    bytes. Every session reads all of it, and writes it back at each change."""
+    store = task_store.Store(_path(tmp_path) if persistent else None, "s")
+    with store.transaction() as state:
+        for _ in range(8):
+            task_store.add(state, "s", "step")
+    refused = 0
+    for size in (task_store._LIST_BYTES // 6, task_store._LIST_BYTES // 2):
+        for tid in range(1, 9):
+            try:
+                with store.transaction() as state:
+                    task = task_store.find(state, str(tid))
+                    task_store.edit(task, "s", {"description": "x" * size})
+            except task_store.TaskStoreError as exc:
+                assert _FULL in str(exc)
+                refused += 1
+    assert refused
+    assert len(task_store._dump(store.read())) < task_store._LIST_BYTES + 8 * 1_000
+
+
+def test_every_task_of_a_full_list_has_room_for_how_it_ended(tmp_path, monkeypatch):
+    """It is counted when the task is made, so no other task can have used it up."""
+    monkeypatch.setattr(task_store, "_LIST_BYTES", 20 * task_store._TASK_BYTES)
+    store = task_store.Store(_path(tmp_path), "s")
+    with store.transaction() as state:
+        for _ in range(20):
+            task_store.add(state, "s", "step")
+    with pytest.raises(task_store.TaskStoreError, match=_FULL), store.transaction() as state:
+        task_store.add(state, "s", "step")
+    note = {"run": "audit", "closed": "y" * (task_store._TASK_BYTES - 200)}
+    for tid in [*store.read()["tasks"]]:
+        with store.transaction() as state:
+            changes = {"status": "completed", "metadata": note}
+            task_store.edit(task_store.find(state, tid), "s", changes)
+    assert [t["metadata"] for t in store.read()["tasks"].values()] == [note] * 20
+
+
+def test_a_full_list_takes_the_same_anchors_again_and_no_more(tmp_path, monkeypatch):
+    names = [f"src/{i}.py" for i in range(50)]
+    store = task_store.Store(_path(tmp_path), "s")
+    with store.transaction() as state:
+        task_store.add(state, "s", "step", anchors=task_store.anchors(tmp_path, names))
+        task_store.add(state, "s", "bare")
+    monkeypatch.setattr(task_store, "_LIST_BYTES", 1)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/0.py").write_text("made since\n", encoding="utf-8")
+    renewed = task_store.anchors(tmp_path, names)
+    with store.transaction() as state:
+        task_store.edit(task_store.find(state, "1"), "s", {"status": "completed"}, renewed)
+    with pytest.raises(task_store.TaskStoreError, match=_FULL), store.transaction() as state:
+        task_store.edit(task_store.find(state, "2"), "s", {}, renewed)
+
+
+def test_the_links_of_a_task_count_too(tmp_path, monkeypatch):
+    path = _full_list(tmp_path, monkeypatch, 2)
+    monkeypatch.setattr(task_store, "_TASK_BYTES", 1)
+    store = task_store.Store(path, "s")
+    with pytest.raises(task_store.TaskStoreError, match=_FULL), store.transaction() as state:
+        task_store.link(task_store.find(state, "1"), task_store.find(state, "2"))
+
+
+def test_a_nested_value_takes_no_more_of_the_file_than_it_is_long(tmp_path):
+    """Indented, each level of it added its own depth to every line: 100 levels were
+    counted as 700 bytes and took 22,000."""
+    nested: dict = {}
+    for _ in range(100):
+        nested = {"a": nested}
+    path = _path(tmp_path)
+    with task_store.Store(path, "s").transaction() as state:
+        task_store.add(state, "s", "step", metadata=nested)
+    assert path.stat().st_size < len(json.dumps(nested)) + 1_000
+
+
 @pytest.mark.parametrize("sessions", [1, 1000], ids=["one session", "a new one each time"])
 def test_what_is_left_open_does_not_grow_without_end(tmp_path, monkeypatch, sessions):
     """An open task is kept however old it is, and every session reads, lists and writes
     all of them. A restart did not clear what a loop had left. A session with an open task
     there had room of its own, and kept that on another list with a task of the same id.
     """
-    monkeypatch.setattr(task_store, "_LIST_BYTES", 5_000)
+    monkeypatch.setattr(task_store, "_LIST_BYTES", 10 * task_store._TASK_BYTES)
     path, made = _path(tmp_path), 0
     stores = [task_store.Store(path, f"session {i}") for i in range(sessions)]
     with pytest.raises(task_store.TaskStoreError, match=_FULL):
         for made in range(1000):
             with stores[made % sessions].transaction() as state:
                 task_store.add(state, "s", "step")
-    assert 5 < made < 50
+    assert made == 10
     assert len(stores[0].read()["tasks"]) == made, "the refused one is not in"
-    assert path.stat().st_size <= 5_000
+    assert path.stat().st_size <= task_store._LIST_BYTES
 
 
 @pytest.mark.parametrize("persistent", [True, False])
@@ -767,9 +842,9 @@ def test_a_change_is_refused_whole_where_it_adds_too_much(tmp_path, monkeypatch,
         ),
         (
             lambda state, task: task_store.edit(
-                task, "another", {"status": "completed", "metadata": {"closed": "y" * 9_000}}
+                task, "another", {"status": "completed", "metadata": {"closed": "y" * 1_500}}
             ),
-            {"1": {"status": "completed", "metadata": {"closed": "y" * 9_000}}},
+            {"1": {"status": "completed", "metadata": {"closed": "y" * 1_500}}},
         ),
         (
             lambda state, task: task_store.link(task, task_store.find(state, "2")),
@@ -794,7 +869,7 @@ def test_a_change_is_refused_whole_where_it_adds_too_much(tmp_path, monkeypatch,
         "replaced",
     ],
 )
-def test_a_full_list_takes_what_adds_no_task(tmp_path, monkeypatch, change, made):
+def test_a_full_list_takes_what_is_within_the_room_of_a_task(tmp_path, monkeypatch, change, made):
     """The work in it can be finished and how it ended be said, whoever began it. Nothing
     unfinished has to go for that."""
     path = _full_list(tmp_path, monkeypatch, 9, revision=9)
@@ -817,10 +892,11 @@ def test_a_full_list_takes_what_adds_no_task(tmp_path, monkeypatch, change, made
             task_store.edit(task, "another", {"status": "completed"}),
             task_store.add(state, "another", "task 1"),
         ),
+        lambda state, task: task_store.edit(task, "another", {"description": "y" * 9_000}),
     ],
-    ids=["a task", "a task for a closed one"],
+    ids=["a task", "a task for a closed one", "a long text"],
 )
-def test_a_full_list_takes_no_further_task(tmp_path, monkeypatch, change):
+def test_a_full_list_takes_nothing_past_that_room(tmp_path, monkeypatch, change):
     path = _full_list(tmp_path, monkeypatch, 2)
     held = path.read_bytes()
     with (
@@ -846,8 +922,7 @@ def test_updated_says_since_when_a_task_is_closed(status, change):
 def test_what_has_expired_makes_room_first(tmp_path, monkeypatch):
     old = (datetime.now(UTC) - timedelta(days=8)).isoformat(timespec="seconds")
     path = _full_list(tmp_path, monkeypatch, 20, status="completed", updated=old)
-    monkeypatch.setattr(task_store, "_LIST_BYTES", 5_000)
-    assert path.stat().st_size > 5_000
+    monkeypatch.setattr(task_store, "_LIST_BYTES", 10 * task_store._TASK_BYTES)
     with task_store.Store(path, "s").transaction() as state:
         task_store.add(state, "s", "step")
     assert [*task_store.Store(path, "s").read()["tasks"]] == ["21"]

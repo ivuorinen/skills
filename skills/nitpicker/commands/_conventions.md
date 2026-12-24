@@ -46,8 +46,9 @@ Severity reflects actual risk, never preference.
   the list, a create or an update that takes an entry over, fails because the list
   cannot be written or is full, and say in the summary that the entries there are as
   this run found them and, where the list is full, ask there which can be deleted. A
-  full list takes no further entry, and still takes each update to one that is there.
-  Where a later change fails, stop and ask the user. Where a create ends without an
+  full list takes no further entry, and still takes each update that leaves an entry with
+  no more than 2 KiB of text and links: where it refuses a longer one, send less text.
+  Where a later change fails for another reason, stop and ask the user. Where a create ends without an
   answer, since the server stopped or the call was cut off, list the tasks before
   sending it again: the step can be there, with this run in its `metadata.run`, and is
   then taken over and not made twice. Keep
