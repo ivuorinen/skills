@@ -155,8 +155,10 @@ Severity reflects actual risk, never preference.
   and nothing else. The store writes `<email>`, `[REDACTED]` or `***` for what looks
   like an address or a credential. In a `plan`, a `run` or a step's title such a mark
   matches nothing, not even this run's own, since another plan's path or another step
-  can read the same: leave the entry as it is and seed the step anew. Ask the user
-  first where it can be from a create of this run that ended without an answer.
+  can read the same: leave the entry as it is and seed the step anew. Where it can be
+  from a create of this run that ended without an answer, ask the user first. If they
+  say it is, take it over and do not make the step twice. If they cannot tell, seed the
+  step anew and name the entry in the summary, so that they can have it deleted.
   Pass `anchors` to `np_task_create` wherever a step names files, so the next
   run can tell. Where the server refuses them, seed the step with none: it has no
   project root to check them in, there are more than it takes, or one is a file still
