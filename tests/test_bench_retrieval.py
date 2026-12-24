@@ -156,12 +156,32 @@ def test_a_malformed_must_keep_is_refused(tmp_path, bad):
         {"must_keep": [{"file": "../elsewhere.py", "contains": "x"}]},
         {"file": "/etc/hostname"},
         {"file": "sub/../../elsewhere.py"},
+        {"must_not_flag": [{"file": "../elsewhere.py", "lines": [1, 1]}]},
     ],
-    ids=["keep-absolute", "keep-parent", "file-absolute", "file-parent"],
+    ids=["keep-absolute", "keep-parent", "file-absolute", "file-parent", "decoy-parent"],
 )
 def test_a_file_outside_the_case_tree_is_refused(tmp_path, over):
     """An absolute join discards the case dir; `..` climbs out of it."""
     with pytest.raises(_mod.BenchError, match="outside the case tree"):
+        _mod._case_meta(_case_file(tmp_path, **over))
+
+
+@pytest.mark.parametrize("key", ["file", "must_keep", "must_not_flag"])
+def test_an_absolute_path_inside_the_case_tree_is_refused_too(tmp_path, key):
+    """bench-recall grades a copy of the case, never the corpus tree itself.
+
+    An absolute path into the original passed containment, then named the
+    original at grading time: `_repo_relative` leaves it absolute, so a decoy or
+    the planted defect matched no finding, and `must_keep` read the corpus file,
+    which the run never touched, so a deleted gate graded as held.
+    """
+    inside = str(tmp_path / "c" / "app.py")
+    over = {
+        "file": {"file": inside},
+        "must_keep": {"must_keep": [{"file": inside, "contains": "x"}]},
+        "must_not_flag": {"must_not_flag": [{"file": inside, "lines": [1, 1]}]},
+    }[key]
+    with pytest.raises(_mod.BenchError, match="absolute"):
         _mod._case_meta(_case_file(tmp_path, **over))
 
 
@@ -275,7 +295,12 @@ def test_a_missing_expected_file_is_rejected(tmp_path, monkeypatch):
         _mod.load_cases()
 
 
-def test_invalid_json_in_a_case_is_a_named_bench_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "content",
+    [b"{not json", b'"\xff"', b"1" * 5000, b"[" * 100_000],
+    ids=["prose", "not-utf8", "a-number-too-long", "too-deep"],
+)
+def test_invalid_json_in_a_case_is_a_named_bench_error(tmp_path, monkeypatch, content):
     """`main` catches BenchError and PackError; JSONDecodeError is neither.
 
     It ended the run in a traceback that names no case — the same failure the
@@ -283,7 +308,7 @@ def test_invalid_json_in_a_case_is_a_named_bench_error(tmp_path, monkeypatch):
     """
     corpus = tmp_path / "corpus"
     (corpus / "bad").mkdir(parents=True)
-    (corpus / "bad" / "expected.json").write_text("{not json", encoding="utf-8")
+    (corpus / "bad" / "expected.json").write_bytes(content)
     monkeypatch.setattr(_mod, "CORPUS", corpus)
     with pytest.raises(_mod.BenchError, match=r"bad: expected\.json is not valid JSON"):
         _mod.load_cases()
@@ -420,6 +445,97 @@ def _one_case(
 
 
 SOURCE = "alpha = 1\nbeta = 2\nUNIQUEWORD = 3\ngamma = 4\n"
+
+
+# ── the optional decoy ranges ────────────────────────────────────────────────
+#
+# `must_not_flag` is bench-recall's: a finding on a decoy is a labelled false
+# positive. Retrieval must load it, check it on the same terms as the planted
+# range, and score the case exactly as it did without it.
+
+
+def _with_decoys(corpus: Path, decoys) -> None:
+    path = corpus / "c" / "expected.json"
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(meta | {"must_not_flag": decoys}), encoding="utf-8")
+
+
+def test_a_case_with_decoys_loads_and_scores_unchanged(tmp_path, monkeypatch):
+    """The scorer never reads the key. Compared over one tree on disk, because the
+    pack covers the case directory and `expected.json` is in it: a longer file
+    moves `packed_tokens` whatever key made it longer."""
+    corpus = _one_case(tmp_path, monkeypatch, SOURCE, "alpha gamma", [1, 2])
+    _with_decoys(corpus, [{"file": "./a.py", "lines": [4, 4], "note": "near-miss"}])
+    case = _mod.load_cases()[0]
+    assert case["must_not_flag"] == [{"file": "a.py", "lines": [4, 4], "note": "near-miss"}]
+    without = {k: v for k, v in case.items() if k != "must_not_flag"}
+    assert _mod.score_case(case, 4000) == _mod.score_case(without, 4000)
+
+
+@pytest.mark.parametrize(
+    "decoys",
+    [
+        {"file": "a.py", "lines": [4, 4]},
+        [{"lines": [4, 4]}],
+        [{"file": "a.py", "lines": [True, 4]}],
+        [{"file": "a.py", "lines": [4, 4], "note": 7}],
+        ["a.py:4"],
+    ],
+    ids=["not-a-list", "no-file", "bool-bound", "note-not-string", "string-entry"],
+)
+def test_a_malformed_decoy_list_is_refused(tmp_path, monkeypatch, decoys):
+    corpus = _one_case(tmp_path, monkeypatch, SOURCE, "alpha gamma", [1, 2])
+    _with_decoys(corpus, decoys)
+    with pytest.raises(_mod.BenchError, match="must_not_flag"):
+        _mod.load_cases()
+
+
+@pytest.mark.parametrize(
+    ("decoy", "message"),
+    [
+        ({"file": "a.py", "lines": [3, 99]}, r"must_not_flag lines 3-99 outside a\.py"),
+        ({"file": "gone.py", "lines": [1, 1]}, "must_not_flag file gone.py does not exist"),
+        ({"file": "a.py", "lines": [2, 3]}, "overlaps the planted defect"),
+    ],
+    ids=["past-the-end", "missing-file", "over-the-answer"],
+)
+def test_a_decoy_that_cannot_score_honestly_is_refused(tmp_path, monkeypatch, decoy, message):
+    """A decoy past the end of its file matches nothing, so precision rises on a
+    typo; one over the planted range would be the true positive and a false
+    positive at once."""
+    corpus = _one_case(tmp_path, monkeypatch, SOURCE, "alpha gamma", [1, 2])
+    _with_decoys(corpus, [decoy])
+    with pytest.raises(_mod.BenchError, match=message):
+        _mod.load_cases()
+
+
+# What `str.splitlines()` breaks on and an editor, git and context_pack do not.
+_NOT_NEWLINES = pytest.mark.parametrize("char", ["\f", "\v", "\x85", "\u2028"], ids=ascii)
+
+
+@_NOT_NEWLINES
+def test_a_range_past_the_last_numbered_line_is_refused(tmp_path, monkeypatch, char):
+    """The retriever numbers lines on LF alone, so the range check must too.
+
+    Counted with `splitlines()`, one form feed made a two-line file three lines
+    long, and a decoy on the line that is not there passed and matched nothing.
+    """
+    source = f"alpha = 1{char}# page\nbeta = 2\n"
+    corpus = _one_case(tmp_path, monkeypatch, source, "alpha beta", [1, 1])
+    _with_decoys(corpus, [{"file": "a.py", "lines": [3, 3]}])
+    with pytest.raises(_mod.BenchError, match=r"lines 3-3 outside a\.py \(1-2\)"):
+        _mod.load_cases()
+
+
+@_NOT_NEWLINES
+def test_a_cribbed_goal_is_refused_after_a_character_that_is_no_newline(
+    tmp_path, monkeypatch, char
+):
+    """A shifted range put the answer outside itself, so the cribbed goal passed."""
+    source = f"alpha{char}beta\nuniqueword\ngamma\n"
+    _one_case(tmp_path, monkeypatch, source, "uniqueword", [2, 2])
+    with pytest.raises(_mod.BenchError, match="written from the answer"):
+        _mod.load_cases()
 
 
 def test_a_goal_cribbed_from_the_answer_is_refused(tmp_path, monkeypatch):

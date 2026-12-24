@@ -1,0 +1,5 @@
+{
+  "precision_margin": 0.05,
+  "critical_recall_max_drop": 0.0,
+  "repeat": 5
+}

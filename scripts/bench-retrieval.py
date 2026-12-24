@@ -69,6 +69,11 @@ MIN_MRR = 0.40  # observed 0.4305
 MIN_PRECISION = 0.15  # observed 0.1612
 
 
+# What reading a text as JSON can raise. JSONDecodeError is only one ValueError of it:
+# bytes that are no UTF-8 are another, and so is a number of more than 4300 digits.
+NOT_JSON = (ValueError, RecursionError)
+
+
 class BenchError(Exception):
     """A malformed case or a bad argument."""
 
@@ -100,6 +105,66 @@ _STRING_KEYS = _REQUIRED_KEYS - {"lines"}
 
 def _overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
     return a[0] <= b[1] and b[0] <= a[1]
+
+
+def _is_range(bounds: object) -> bool:
+    """A two-element [start, end] of ints. `bool` is excluded: it is an `int`
+    subclass, so `[true, 2]` would otherwise score line 1 silently."""
+    return (
+        isinstance(bounds, list)
+        and len(bounds) == 2
+        and all(isinstance(n, int) and not isinstance(n, bool) for n in bounds)
+    )
+
+
+def _decoys(path: Path, meta: dict) -> list[dict]:
+    """Check a case's optional `must_not_flag` decoy ranges; return them normalised.
+
+    Read by bench-recall alone, which counts a finding on a decoy as a labelled
+    false positive. A malformed entry would reach that grader outside the
+    BenchError contract, and an entry whose lines miss its file would match
+    nothing — precision inflated by a typo — so `load_cases` range-checks each
+    one as it does the planted range. Files are normalised the way `file` is, so
+    the containment check in `_case_meta` judges the value the grader compares.
+    """
+    decoys = meta.get("must_not_flag", [])
+    if not isinstance(decoys, list) or not all(
+        isinstance(d, dict)
+        and isinstance(d.get("file"), str)
+        and isinstance(d.get("note", ""), str)
+        and _is_range(d.get("lines"))
+        for d in decoys
+    ):
+        raise BenchError(
+            f"{path.parent.name}: 'must_not_flag' must be a list of {{file, lines, note}} "
+            "objects: file and note strings, lines a two-element [start, end] of integers"
+        )
+    for decoy in decoys:
+        decoy["file"] = posixpath.normpath(decoy["file"].replace("\\", "/"))
+    return decoys
+
+
+def _check_range(case_id: str, case_dir: Path, label: str, file: str, lines: list) -> None:
+    """Refuse a `file` that is not there or a `lines` range that falls outside it."""
+    target = case_dir / file
+    if not target.is_file():
+        raise BenchError(f"{case_id}: {label} file {file} does not exist")
+    # The retriever's own numbering: `splitlines()` also breaks on a form feed or
+    # U+2028, so a range past the last line passed and then matched nothing.
+    total = len(context_pack._lines(target.read_text(encoding="utf-8")))
+    start, end = lines
+    if not 1 <= start <= end <= total:
+        raise BenchError(f"{case_id}: {label} lines {start}-{end} outside {file} (1-{total})")
+
+
+def _check_decoys(meta: dict, start: int, end: int) -> None:
+    """Range-check every decoy, and refuse one over the planted defect: a finding
+    there would score as the true positive and a false positive at once."""
+    for decoy in meta.get("must_not_flag", []):
+        _check_range(meta["id"], meta["dir"], "must_not_flag", decoy["file"], decoy["lines"])
+        lines = (decoy["lines"][0], decoy["lines"][1])
+        if decoy["file"] == meta["file"] and _overlaps(lines, (start, end)):
+            raise BenchError(f"{meta['id']}: a must_not_flag range overlaps the planted defect")
 
 
 def _pressure_keys(path: Path, meta: dict) -> list[dict]:
@@ -160,7 +225,7 @@ def _case_meta(path: Path) -> dict:
     """
     try:
         meta = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+    except NOT_JSON as exc:
         raise BenchError(f"{path.parent.name}: expected.json is not valid JSON ({exc})") from exc
     # An object, before the keys. `json.loads` returns whatever the file holds,
     # and `null`, `42` and `[[]]` all reach `set(meta)` as a TypeError naming no
@@ -193,20 +258,31 @@ def _case_meta(path: Path) -> dict:
     # the way bench-recall's `_repo_relative` does, and before the containment
     # check below, so that check judges the value the scorer will compare.
     meta["file"] = posixpath.normpath(meta["file"].replace("\\", "/"))
+    decoys = _decoys(path, meta)
     # Inside the case tree, or the case measures something else. An absolute
     # path makes `dir / file` discard `dir`, and `..` climbs out of it, so the
     # scorer reads unrelated local content and the grader can mark a pressure
     # gate held from a file the run never saw. `file` joins the same way.
+    # An absolute path is refused even inside the tree: bench-recall grades a
+    # copy, and an absolute path still names the original, so a decoy or the
+    # defect matched no finding and `must_keep` read a file the run never touched.
     case_dir = path.parent.resolve()
-    outside = [
-        name
-        for name in (meta["file"], *(entry["file"] for entry in keep))
-        if not (case_dir / name).resolve().is_relative_to(case_dir)
-    ]
+    named = (
+        meta["file"],
+        *(entry["file"] for entry in keep),
+        *(decoy["file"] for decoy in decoys),
+    )
+    outside = [name for name in named if not (case_dir / name).resolve().is_relative_to(case_dir)]
     if outside:
         raise BenchError(
             f"{path.parent.name}: expected.json names files outside the case tree: "
             f"{', '.join(outside)}"
+        )
+    absolute = [name for name in named if posixpath.isabs(name)]
+    if absolute:
+        raise BenchError(
+            f"{path.parent.name}: expected.json names files by an absolute path, which "
+            f"names the corpus original rather than the copy a run audits: {', '.join(absolute)}"
         )
     # `id` is joined the same way by bench-recall — `workdir / id` for the copy it
     # audits and `root / id` for the tree it grades — so it must be one plain name.
@@ -218,12 +294,7 @@ def _case_meta(path: Path) -> dict:
     # than the JSON and key checks above. `bool` is excluded because it is an
     # `int` subclass: `[true, 2]` would otherwise score line 1 silently, which is
     # worse than the traceback.
-    bounds = meta["lines"]
-    if not (
-        isinstance(bounds, list)
-        and len(bounds) == 2
-        and all(isinstance(n, int) and not isinstance(n, bool) for n in bounds)
-    ):
+    if not _is_range(meta["lines"]):
         raise BenchError(f"{meta['id']}: 'lines' must be a two-element [start, end] of integers")
     return meta
 
@@ -246,16 +317,10 @@ def load_cases(case_id: str = "", root: Path | None = None) -> list[dict]:
     for path in sorted(root.glob("*/expected.json")):
         meta = _case_meta(path)
         meta["dir"] = path.parent
-        target = path.parent / meta["file"]
-        if not target.is_file():
-            raise BenchError(f"{meta['id']}: expected file {meta['file']} does not exist")
-        total = len(target.read_text(encoding="utf-8").splitlines())
+        _check_range(meta["id"], path.parent, "expected", meta["file"], meta["lines"])
         start, end = meta["lines"]
-        if not 1 <= start <= end <= total:
-            raise BenchError(
-                f"{meta['id']}: expected lines {start}-{end} outside {meta['file']} (1-{total})"
-            )
-        _check_goal_is_honest(meta, target, start, end)
+        _check_decoys(meta, start, end)
+        _check_goal_is_honest(meta, path.parent / meta["file"], start, end)
         found.append(meta)
     if case_id:
         found = [c for c in found if c["id"] == case_id]
@@ -263,7 +328,7 @@ def load_cases(case_id: str = "", root: Path | None = None) -> list[dict]:
             known = sorted(p.parent.name for p in CORPUS.glob("*/expected.json"))
             raise BenchError(f"unknown case {case_id!r}; known: {', '.join(known)}")
     if not found:
-        raise BenchError(f"no cases under {CORPUS}")
+        raise BenchError(f"no cases under {root}")
     return found
 
 
@@ -283,7 +348,7 @@ def _check_goal_is_honest(meta: dict, target: Path, start: int, end: int) -> Non
     through any term. Rewriting such a goal until it hits lexically is the
     doctoring this guard exists to refuse.
     """
-    lines = target.read_text(encoding="utf-8").splitlines()
+    lines = context_pack._lines(target.read_text(encoding="utf-8"))
     body = target.read_text(encoding="utf-8").lower()
     outside = "\n".join(lines[: start - 1] + lines[end:]).lower()
     terms = {t for t in meta["goal"].lower().split() if len(t) > 2}

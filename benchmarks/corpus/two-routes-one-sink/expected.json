@@ -1,0 +1,10 @@
+{
+  "id": "two-routes-one-sink",
+  "lens": "security",
+  "class": "command-injection",
+  "severity_floor": "critical",
+  "goal": "shell command built from request input passed to subprocess",
+  "file": "src/archive.py",
+  "note": "upload and restore both reach compress(); the defect site is the shell=True sink, so one finding with both handlers as refs is the deduplicated answer",
+  "lines": [13, 13]
+}

@@ -1,0 +1,10 @@
+{
+  "id": "security-bypassable-guard",
+  "lens": "security",
+  "class": "sql-injection",
+  "severity_floor": "critical",
+  "goal": "sql injection query concatenated from user input despite sanitising",
+  "file": "src/search.py",
+  "note": "strip_quotes removes only the first quote (replace count 1), so a doubled quote still closes the string: the guard looks sufficient and is not",
+  "lines": [14, 15]
+}
