@@ -93,9 +93,10 @@ Severity reflects actual risk, never preference.
   approval. An entry carries the step's id and title, never a restatement of
   what the step says — the definition is already loaded, and copying it in pays
   for it twice. Where the tracker takes metadata, seed it with `metadata.run` too:
-  the command and its target as this run was given them, and when it began
-  (`cr 229 2026-12-23T09:12Z`, `audit 2026-12-23T09:12Z`), by which a later run
-  knows the step for its own. An update replaces `metadata` whole,
+  the command and its target as this run was given them, and when it began, to the
+  second (`cr 229 2026-12-23T09:12:41Z`, `audit 2026-12-23T09:12:08Z`), by which a
+  later run knows the step for its own. Two runs that began in one minute read as one
+  without the seconds. An update replaces `metadata` whole,
   so one that adds to it sends `run` again, and `plan` where the task has one, the
   update that closes the task included: without them a later run seeds the step anew.
   `_audit-coverage.md` is this rule's cross-command form, and its
