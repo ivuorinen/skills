@@ -614,6 +614,7 @@ def edit(task: dict, session: str, changes: dict, anchors: list[dict] | None = N
     Fingerprinted on every update, a task given a new owner read `current` to the next
     run, and nobody had looked at what had changed.
     """
+    was = task["status"]
     for key, value in changes.items():
         if key in TEXT_FIELDS:
             value = redacted(value)
@@ -624,9 +625,10 @@ def edit(task: dict, session: str, changes: dict, anchors: list[dict] | None = N
     # Counted, so that one which repeats what is there changes the row too. In the second
     # of the last one it did not, and of two sessions taking a task over both were let.
     task["revision"] += 1
-    # Of a completed task it says when that was last said of it. A later run looks for what
-    # has changed since, and any other update would make an old result read as a new one.
-    if task["status"] != "completed" or "status" in changes:
+    # Of a completed task it says since when it is that. A later run looks for what has
+    # changed since, and any other update would make an old result read as a new one, one
+    # that says `completed` again too: a run that checks a result opens the task first.
+    if not was == task["status"] == "completed":
         task["updated"] = now()
 
 

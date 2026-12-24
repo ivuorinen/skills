@@ -978,15 +978,18 @@ def test_a_full_list_takes_nothing_past_that_room(tmp_path, monkeypatch, change)
 
 
 @pytest.mark.parametrize("status", ["completed", "pending"])
-@pytest.mark.parametrize("change", [{"owner": "me"}, {"status": "completed"}])
+@pytest.mark.parametrize(
+    "change", [{"owner": "me"}, {"status": "completed"}, {"status": "in_progress"}]
+)
 def test_updated_says_since_when_a_task_is_closed(status, change):
     """A later run goes by it for what has changed since the result. Once it had a new
-    owner, an old one read as newer than a change that nobody had checked."""
+    owner, or was said to be closed again, an old one read as newer than a change that
+    nobody had checked. A run that has checked it has opened it for that."""
     old = "2026-01-01T00:00:00+00:00"
     task = _record(status=status, updated=old)
     task_store.edit(task, "s", change)
     assert task["revision"] == 1
-    assert (task["updated"] == old) is (status == "completed" and "owner" in change)
+    assert (task["updated"] == old) is (task["status"] == status == "completed")
 
 
 def test_what_has_expired_makes_room_first(tmp_path, monkeypatch):
