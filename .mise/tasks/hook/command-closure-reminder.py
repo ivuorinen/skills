@@ -363,11 +363,14 @@ _HANDLERS = {
 def _blocks(lines: list[str]):
     """Every content block of the main thread, in order.
 
-    Subagent entries (`isSidechain`) are another agent's run, so they are skipped.
+    Subagent entries (`isSidechain`) are another agent's run, so they are skipped. So is
+    every entry that is no turn: an `api-request-blob` holds messages that are here already.
     """
     for raw in lines:
         entry = _json(raw)
         if not isinstance(entry, dict) or entry.get("isSidechain"):
+            continue
+        if entry.get("type") not in ("assistant", "user"):
             continue
         content = (entry.get("message") or {}).get("content")
         if isinstance(content, list):

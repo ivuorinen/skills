@@ -5673,7 +5673,8 @@ def test_command_closure_reminder_runs_as_a_script(tmp_path, monkeypatch, capsys
 
 def test_closure_skips_malformed_lines_and_foreign_tools(tmp_path, monkeypatch, capsys):
     t = _Transcript().call("mcp__other__np_task_create", {}, {"task": {"id": "9"}})
-    t.lines += ["not json", json.dumps({"message": {"content": "plain"}}), json.dumps([1])]
+    prompt = {"type": "user", "message": {"content": "plain"}}
+    t.lines += ["not json", json.dumps(prompt), json.dumps([1])]
     t.read("cr").create("1").update("1", "completed")
     assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
 
@@ -5698,6 +5699,17 @@ def _todos(t, statuses, prefix=_NP):
     tasks = [{"id": i, "status": s} for i, s in statuses.items()]
     todos = [{"content": "s", "active_form": "s", "status": s} for s in statuses.values()]
     return t.call(f"{prefix}np_todo_write", {"todos": todos}, {"tasks": tasks})
+
+
+def test_closure_an_entry_that_repeats_a_message_is_not_a_second_one(tmp_path, monkeypatch, capsys):
+    """Claude Code also writes `api-request-blob` entries, which hold messages again."""
+    t = _Transcript().read("cr").create("1")
+    copies = [json.loads(line) | {"type": "api-request-blob"} for line in t.lines]
+    t.lines += [json.dumps(entry) for entry in copies]
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert text.count("  cr: ") == 1
+    assert "cr: 1 of 1 steps still open (task ids 1)" in text
 
 
 def test_closure_steps_seeded_by_todo_write_belong_to_the_run(tmp_path, monkeypatch, capsys):
