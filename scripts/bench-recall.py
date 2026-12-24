@@ -1202,7 +1202,8 @@ def _acceptance_at(path: Path) -> dict:
     """The pre-registered acceptance values, validated strictly.
 
     An unknown key is refused rather than ignored: a misspelt margin that read as
-    absent would compare against a default nobody registered.
+    absent would compare against a default nobody registered. So is a margin of 1 or
+    more, which no candidate can miss.
     """
     data = _read_json(path)
     if not isinstance(data, dict):
@@ -1211,8 +1212,8 @@ def _acceptance_at(path: Path) -> dict:
     if unknown or missing:
         raise UsageError(f"{path}: unknown keys {unknown}, missing keys {missing}")
     margins = (data["precision_margin"], data["critical_recall_max_drop"])
-    if not all(type(m) in (int, float) and m >= 0 for m in margins):
-        raise UsageError(f"{path}: margins must be non-negative numbers")
+    if not all(type(m) in (int, float) and 0 <= m < 1 for m in margins):
+        raise UsageError(f"{path}: margins must be numbers from 0 to below 1")
     if type(data["repeat"]) is not int or data["repeat"] < 1:
         raise UsageError(f"{path}: repeat must be a whole number of at least 1")
     return data

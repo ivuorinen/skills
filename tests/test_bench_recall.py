@@ -3027,13 +3027,32 @@ def test_a_repeat_the_rows_do_not_hold_is_a_usage_error(tmp_path, capsys, rows):
         _ACCEPT | {"precision_margn": 0.05},
         {k: v for k, v in _ACCEPT.items() if k != "repeat"},
         _ACCEPT | {"precision_margin": -0.1},
+        _ACCEPT | {"precision_margin": 1},
+        _ACCEPT | {"precision_margin": 5},
+        _ACCEPT | {"critical_recall_max_drop": float("inf")},
+        _ACCEPT | {"critical_recall_max_drop": float("nan")},
+        _ACCEPT | {"critical_recall_max_drop": 10**400},
         _ACCEPT | {"critical_recall_max_drop": True},
         _ACCEPT | {"repeat": 0},
         [1, 2],
     ],
-    ids=["unknown-key", "missing-key", "negative", "bool", "zero-repeat", "not-an-object"],
+    ids=[
+        "unknown-key",
+        "missing-key",
+        "negative",
+        "all-of-it",
+        "percent",
+        "infinite",
+        "not-a-number",
+        "no-float-holds-it",
+        "bool",
+        "zero-repeat",
+        "not-an-object",
+    ],
 )
 def test_a_malformed_acceptance_file_is_a_usage_error(tmp_path, capsys, accept):
+    """No rate falls by more than 1, so with a margin of that a candidate that found
+    nothing passed. So did one of 5, for 5 %."""
     assert _compare_files(tmp_path, _record(), _record(), accept) == 2
     assert "Error:" in capsys.readouterr().err
 

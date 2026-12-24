@@ -355,6 +355,9 @@ result. It is no second evaluation, which the next section forbids.
   fall at all.
 - `repeat` (5): both runs repeat every case this many times.
 
+The rates go from 0 to 1, so 0.05 is five percentage points. A margin of 1 or more is
+refused, since every candidate would pass it.
+
 The values are committed **before** the candidate run, and the commit that
 registers them must precede both run records. Each registration is evaluated
 once. Re-running a comparison to flip its result is forbidden. Changing a value
