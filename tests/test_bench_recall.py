@@ -2143,6 +2143,26 @@ def test_a_record_goes_to_no_other_directory_than_the_one_that_was_checked(
     assert not out.exists() and [*(tmp_path / "aside").iterdir()] == []
 
 
+def test_a_record_goes_to_the_directory_that_was_tried(tmp_path, monkeypatch, capsys):
+    """The run looked the directory up again after it had tried it. What was put there in
+    between, by an agent an earlier run had left, was then the one that was checked."""
+    _audited_run(tmp_path, monkeypatch)
+    out, look = tmp_path / "records" / "x.json", _mod._out_problem
+
+    def then_replaced(path):
+        found = look(path)
+        out.parent.rename(tmp_path / "aside")
+        out.parent.mkdir()
+        return found
+
+    monkeypatch.setattr(_mod, "_out_problem", then_replaced)
+    assert _mod.main(["--run", "--out", str(out)]) == 1
+    printed = capsys.readouterr()
+    assert "is not the directory it was" in printed.err
+    assert [r["id"] for r in json.loads(printed.out)["rows"]] == [CASE["id"]]
+    assert [*out.parent.iterdir()] == []
+
+
 @pytest.mark.parametrize("moved", ["its directory", "the record", "the record, for another"])
 def test_a_record_that_is_not_at_its_path_is_printed(tmp_path, monkeypatch, capsys, moved):
     """Its directory was moved once it had been checked, and the record with it. The run

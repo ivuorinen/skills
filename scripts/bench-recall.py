@@ -1538,8 +1538,10 @@ def load_all_cases(case_id: str = "", copied: Path | None = None) -> list[dict]:
     return cases
 
 
-def _out_problem(out: str) -> str:
-    """Why `--out` cannot take this run's record, or "". Checked before any agent runs.
+def _out_problem(out: str) -> tuple[str, os.stat_result | None]:
+    """Why `--out` cannot take this run's record, or "" and the directory it goes to.
+
+    Checked before any agent runs.
 
     A run that fails writes no record. An older one at the same path would then be
     compared as if it were this run's. A link that leads nowhere takes the path too.
@@ -1548,19 +1550,19 @@ def _out_problem(out: str) -> str:
     either was found when the record was written, with the budget of the run spent.
     """
     if not out:
-        return ""
+        return "", None
     path = Path(out)
     try:
         with contextlib.suppress(FileNotFoundError):
             os.lstat(path)
-            return f"--out {out} already exists; name a new file, or remove that one"
+            return f"--out {out} already exists; name a new file, or remove that one", None
         path.parent.mkdir(parents=True, exist_ok=True)
-        tried = path.with_name(_unused_name())
-        _publish("", tried, path.parent.stat())
+        tried, checked = path.with_name(_unused_name()), path.parent.stat()
+        _publish("", tried, checked)
         tried.unlink()
     except OSError as exc:
-        return f"--out {out} cannot be written ({exc.strerror}); name another file"
-    return ""
+        return f"--out {out} cannot be written ({exc.strerror}); name another file", None
+    return "", checked
 
 
 def _run_usage_problem(args: argparse.Namespace) -> str:
@@ -1673,12 +1675,13 @@ def main(argv: list[str] | None = None) -> int:
     timeout = _agent_timeout() if args.run else DEFAULT_TIMEOUT
     if timeout is None:
         return 2
-    problem = _run_usage_problem(args) if args.run else _grade_usage_problem(args)
-    if problem := problem or _out_problem(args.out):
+    problem, checked = _run_usage_problem(args) if args.run else _grade_usage_problem(args), None
+    if not problem:
+        problem, checked = _out_problem(args.out)
+    if problem:
         print(f"Error: {problem}", file=sys.stderr)
         return 2
     try:
-        checked = Path(args.out).parent.stat() if args.out else None
         record, rows = _measure(args, timeout)
         totals = aggregate(rows)
         if checked is not None:
