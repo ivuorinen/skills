@@ -44,9 +44,9 @@ import findings
 SCHEMA = 1
 STATUSES = ("pending", "in_progress", "completed")
 FILE_NAME = "tasks.json"
-# A completed task older than this is dropped on the next write. An open one is
-# kept however old it is: it is the record of unfinished work. So is a completed one
-# with a link to a task that is kept.
+# A completed task older than this is no longer on the list, and the next write takes it
+# out of the file. An open one is kept however old it is: it is the record of unfinished
+# work. So is a completed one with a link to a task that is kept.
 RETENTION = timedelta(days=7)
 # A list takes no further task where that makes it larger than this. What sessions leave
 # open has no other end, and each session reads, lists and writes back all of it. A change
@@ -358,7 +358,7 @@ def _prune(state: State) -> None:
     `delete` takes a task's links out of the rows at their other end. Those can be
     another session's, which has not read the change and did not ask for one, so a task
     linked to one that stays does too. Found from those that stay, so each task's links
-    are gone through once: this runs at every change, with the list locked.
+    are gone through once: this runs at every read, and in a change the list is locked.
     """
     cutoff = datetime.now(UTC) - RETENTION
     old = {
@@ -409,10 +409,14 @@ class Store:
         return state
 
     def read(self) -> State:
-        """The current state, as a copy: a change lands only through `transaction`."""
-        if self.path is None:
-            return copy.deepcopy(self._memory)
-        return self._stored(self.path)
+        """The current state, as a copy: a change lands only through `transaction`.
+
+        What has expired is left out here and not at the write. There, a change to such a
+        task was accepted and dropped in one call.
+        """
+        state = copy.deepcopy(self._memory) if self.path is None else self._stored(self.path)
+        _prune(state)
+        return state
 
     def saw(self, task: dict) -> None:
         """Record that this process's caller knows `task` as it now is."""
@@ -470,7 +474,6 @@ class Store:
             before = {tid: _version(task) for tid, task in state["tasks"].items()}
             unseen = {tid for tid, version in before.items() if self._seen.get(tid) != version}
             yield state
-            _prune(state)
             for tid, task in state["tasks"].items():
                 if task["session"] != self.session and _version(task) != before.get(tid):
                     task["session"] = ""

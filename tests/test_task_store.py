@@ -648,9 +648,22 @@ def test_retention_drops_an_old_completed_task_and_keeps_an_old_open_one(tmp_pat
         ],
     )
     store = task_store.Store(path, "s")
+    assert [*store.read()["tasks"]] == ["2", "3"]
     with store.transaction():
         pass
-    assert [*store.read()["tasks"]] == ["2", "3"]
+    stored = json.loads(path.read_text(encoding="utf-8"))["tasks"]
+    assert [task["id"] for task in stored] == ["2", "3"]
+
+
+def test_an_expired_task_is_gone_before_a_change_to_it(tmp_path):
+    """It went after the change and with the same write. So the call was answered with the
+    task as changed, and the next one said that there is none."""
+    path = _path(tmp_path)
+    old = (datetime.now(UTC) - task_store.RETENTION - timedelta(hours=1)).isoformat()
+    _write(path, [_record("1", status="completed", updated=old)])
+    store = task_store.Store(path, "s")
+    with pytest.raises(ValueError, match="no task with id '1'"), store.transaction() as state:
+        task_store.edit(task_store.find(state, "1"), "s", {"owner": "me"})
 
 
 _FULL = "the task list is full"
@@ -790,10 +803,12 @@ def test_updated_says_since_when_a_task_is_closed(status, change):
 
 def test_what_has_expired_makes_room_first(tmp_path, monkeypatch):
     old = (datetime.now(UTC) - timedelta(days=8)).isoformat(timespec="seconds")
-    path = _full_list(tmp_path, monkeypatch, 2, status="completed", updated=old)
+    path = _full_list(tmp_path, monkeypatch, 20, status="completed", updated=old)
+    monkeypatch.setattr(task_store, "_LIST_BYTES", 5_000)
+    assert path.stat().st_size > 5_000
     with task_store.Store(path, "s").transaction() as state:
         task_store.add(state, "s", "step")
-    assert [*task_store.Store(path, "s").read()["tasks"]] == ["3"]
+    assert [*task_store.Store(path, "s").read()["tasks"]] == ["21"]
 
 
 def test_an_update_that_repeats_what_is_there_is_an_update(tmp_path, monkeypatch):
@@ -847,7 +862,7 @@ def test_retention_changes_no_task_it_keeps(tmp_path):
         ],
     )
     mine, other = task_store.Store(path, "s"), task_store.Store(path, "s")
-    before = mine.read()["tasks"]
+    before = {task["id"]: task for task in json.loads(path.read_text(encoding="utf-8"))["tasks"]}
     mine.saw(before["3"])
     with other.transaction():
         pass
