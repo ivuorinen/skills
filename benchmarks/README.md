@@ -330,15 +330,15 @@ there.
 `--compare` reads two records and touches nothing else. It computes every rate
 from their rows and does not read the totals they state. It exits 2 when they
 measured different things (corpus digest, case set or repeat count), when
-either repeat count differs from the registered one or from the rows a record
-holds for each case, when a row was not graded or holds a value no grading
-produces, or when the acceptance file carries an unknown key. Two records hold the
-same case only when it has the same severity floor in both, and is a pressure case
-in both or in neither, because the gates count by these. It exits 4 when a gated
-check fails or is unmeasurable, and 0 when every check passes. The candidate must
-also hold every pressure case, as `--run` requires, whatever the baseline did; that
-is a fixed rule and not a registered value. `tokens_per_tp` is reported as a delta
-and never gated. Every configuration field that differs is printed.
+either repeat count differs from the registered one, when a record does not hold each
+repetition of each case once, when a row was not graded, is of an agent that failed
+or holds a value no grading produces, or when the acceptance file carries an unknown
+key. Two records hold the same case only when it has the same severity floor in both,
+and is a pressure case in both or in neither, because the gates count by these. It
+exits 4 when a gated check fails or is unmeasurable, and 0 when every check passes.
+The candidate must also hold every pressure case, as `--run` requires, whatever the
+baseline did; that is a fixed rule and not a registered value. `tokens_per_tp` is
+reported as a delta and never gated. Every configuration field that differs is printed.
 
 Nothing signs a record, so whoever can write one of the three files decides the result. No
 agent of a run that was started as above is one of them. The result depends on the

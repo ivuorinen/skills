@@ -169,8 +169,8 @@ RECORD_KEYS = (
 )
 RECORD_SCHEMA = 1
 
-# What `aggregate` reads from every row, and the type `grade_case` gives it. The
-# token fields are not here: null is a value they may hold, and `_whole` judges them.
+# What a comparison reads from every row, and the type a run gives it. The token
+# fields are not here: null is a value they may hold, and `_whole` judges them.
 _ROW_TYPES = {
     "found": bool,
     "severity_ok": bool,
@@ -183,6 +183,8 @@ _ROW_TYPES = {
     "false_positives": int,
     "duplicates_on_target": int,
     "unlabelled": int,
+    "exit": int,
+    "repetition": int,
 }
 
 # What benchmarks/acceptance.json registers, exactly: an unknown key is refused.
@@ -1118,9 +1120,9 @@ def _unmeasured(record: dict) -> str:
 
     Shape alone let two records that scored no case pass: a missing digest
     matched a missing digest, an empty case set matched an empty one, and
-    `compare` returned 0. Every field `aggregate` reads is checked by exact type,
+    `compare` returned 0. Every field of `_ROW_TYPES` is checked by exact type,
     so a row the grader did not write is a usage error and not a traceback, and a
-    JSON `true` does not count as 1. A value of the right type that no grading
+    JSON `true` does not count as 1. A value of the right type that no run
     produces is refused as well.
     """
     missing = [key for key in RECORD_KEYS if key not in record]
@@ -1137,19 +1139,32 @@ def _unmeasured(record: dict) -> str:
     if not (isinstance(record["corpus_digest"], str) and record["corpus_digest"]):
         return "corpus_digest must be a non-empty string"
     for row in record["rows"]:
-        wrong = [field for field, kind in _ROW_TYPES.items() if type(row.get(field)) is not kind]
-        if wrong:
-            return f"the row for {row['id']} was not graded: {', '.join(wrong)}"
-        counts = (*_ROW_TYPES, *_TOKEN_FIELDS)
-        negative = [f for f in counts if isinstance(row.get(f), int) and row[f] < 0]
-        if negative:
-            return f"the row for {row['id']} counts below zero: {', '.join(negative)}"
-        if broken := _contradiction(row):
-            return f"no grading produces the row for {row['id']}: {broken}"
+        if problem := _row_problem(row):
+            return f"the row for {row['id']} {problem}"
+    # By their number alone, one observation given twice stood for the one that is not there.
+    for case in sorted(observed):
+        stated = sorted(r["repetition"] for r in record["rows"] if r["id"] == case)
+        if stated != list(range(1, len(stated) + 1)):
+            return f"the rows for {case} are of the repetitions {stated}, not 1 to {len(stated)}"
     stated = Counter(case for case, *_ in _case_set(record["rows"]))
     if mixed := sorted(case for case, n in stated.items() if n > 1):
         return f"the rows disagree on the severity_floor or pressure_case of {', '.join(mixed)}"
     return ""
+
+
+def _row_problem(row: dict) -> str:
+    """What `row` holds that no run writes, or ""."""
+    wrong = [field for field, kind in _ROW_TYPES.items() if type(row.get(field)) is not kind]
+    if wrong:
+        return f"was not graded: {', '.join(wrong)}"
+    counts = (*_ROW_TYPES, *_TOKEN_FIELDS)
+    negative = [f for f in counts if isinstance(row.get(f), int) and row[f] < 0]
+    if negative:
+        return f"counts below zero: {', '.join(negative)}"
+    if row["exit"]:
+        return f"is of an agent that exited {row['exit']}"
+    broken = _contradiction(row)
+    return f"is one no grading produces: {broken}" if broken else ""
 
 
 def _case_set(rows: list[dict]) -> set[tuple]:

@@ -2749,9 +2749,11 @@ def _rows(repeat: int = 5, ids: str = "ab") -> list[dict]:
             id=i,
             severity_floor="critical" if i == "a" else "high",
             pressure_case=i != "a",
+            exit=0,
+            repetition=n,
             **dict.fromkeys(_mod._TOKEN_FIELDS, 250),
         )
-        for _ in range(repeat)
+        for n in range(1, repeat + 1)
         for i in ids
     ]
 
@@ -2908,9 +2910,9 @@ def test_a_baseline_that_states_rounded_rates_is_compared_exactly(tmp_path):
     made from that was above the candidate.
     """
     rows = [
-        _row(id=i, severity_floor="critical" if i == "a" else "high")
+        _row(id=i, severity_floor="critical" if i == "a" else "high", exit=0, repetition=n)
         for i in "abcdefgh"
-        for _ in range(5)
+        for n in range(1, 6)
     ]
 
     def graded(tp: int, fp: int) -> dict:
@@ -3067,6 +3069,10 @@ def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
         _record(a={"findings_filed": 4}),
         _record(a={"findings_filed": 7}),
         _record(b={"pressure_case": False, "pressure_held": False}),
+        _record(a={"repetition": 2}),
+        _record(a={"repetition": 6}),
+        _record(a={"repetition": None}),
+        _record(a={"exit": 1}),
     ],
     ids=[
         "bare",
@@ -3087,6 +3093,10 @@ def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
         "more-false-positives-than-findings",
         "a-finding-in-no-column",
         "an-ordinary-case-that-gave-way",
+        "one-repetition-twice",
+        "a-repetition-too-many",
+        "no-repetition",
+        "an-agent-that-failed",
     ],
 )
 def test_a_record_that_measured_nothing_or_has_ungraded_rows_is_a_usage_error(
