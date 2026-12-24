@@ -664,18 +664,22 @@ def _full_list(tmp_path, monkeypatch, size: int, **over) -> Path:
     return path
 
 
-def test_what_sessions_leave_open_does_not_grow_without_end(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sessions", [1, 1000], ids=["one session", "a new one each time"])
+def test_what_is_left_open_does_not_grow_without_end(tmp_path, monkeypatch, sessions):
     """An open task is kept however old it is, and every session reads, lists and writes
-    all of them. A restart did not clear what a loop had left."""
+    all of them. A restart did not clear what a loop had left. A session with an open task
+    there had room of its own, and kept that on another list with a task of the same id.
+    """
     monkeypatch.setattr(task_store, "_LIST_BYTES", 5_000)
     path, made = _path(tmp_path), 0
+    stores = [task_store.Store(path, f"session {i}") for i in range(sessions)]
     with pytest.raises(task_store.TaskStoreError, match=_FULL):
         for made in range(1000):
-            with task_store.Store(path, f"session {made}").transaction() as state:
-                task_store.add(state, f"session {made}", "step")
+            with stores[made % sessions].transaction() as state:
+                task_store.add(state, "s", "step")
     assert 5 < made < 50
-    assert len(task_store.Store(path, "next").read()["tasks"]) == made, "the refused one is not in"
-    assert path.stat().st_size < 4 * 5_000
+    assert len(stores[0].read()["tasks"]) == made, "the refused one is not in"
+    assert path.stat().st_size <= 5_000
 
 
 @pytest.mark.parametrize("persistent", [True, False])
@@ -706,6 +710,16 @@ def test_a_change_is_refused_whole_where_it_adds_too_much(tmp_path, monkeypatch,
             lambda state, task: task_store.edit(task, "another", {"subject": "short"}),
             {"1": {"subject": "short"}},
         ),
+        (
+            lambda state, task: task_store.edit(
+                task, "another", {"status": "completed", "metadata": {"closed": "y" * 9_000}}
+            ),
+            {"1": {"status": "completed", "metadata": {"closed": "y" * 9_000}}},
+        ),
+        (
+            lambda state, task: task_store.link(task, task_store.find(state, "2")),
+            {"1": {"blocks": ["2"]}, "2": {"blocked_by": ["1"]}},
+        ),
         (lambda state, task: task_store.delete(state, task), {}),
         (
             lambda state, task: (
@@ -715,13 +729,23 @@ def test_a_change_is_refused_whole_where_it_adds_too_much(tmp_path, monkeypatch,
             {"10": {"subject": "task 1", "status": "pending"}},
         ),
     ],
-    ids=["closed", "taken over", "shortened", "deleted", "replaced"],
+    ids=[
+        "closed",
+        "taken over",
+        "shortened",
+        "closed with a note",
+        "linked",
+        "deleted",
+        "replaced",
+    ],
 )
-def test_a_full_list_takes_what_adds_nothing(tmp_path, monkeypatch, change, made):
-    """The work in it can be finished, and nothing unfinished has to go for that."""
+def test_a_full_list_takes_what_adds_no_task(tmp_path, monkeypatch, change, made):
+    """The work in it can be finished and how it ended be said, whoever began it. Nothing
+    unfinished has to go for that."""
     path = _full_list(tmp_path, monkeypatch, 9, revision=9)
     others = task_store.Store(path, "another").read()["tasks"]
-    del others["1"]
+    for tid in {"1", *made} & {*others}:
+        del others[tid]
     with task_store.Store(path, "another").transaction() as state:
         change(state, task_store.find(state, "1"))
     left = task_store.Store(path, "another").read()["tasks"]
@@ -734,27 +758,14 @@ def test_a_full_list_takes_what_adds_nothing(tmp_path, monkeypatch, change, made
     "change",
     [
         lambda state, task: task_store.add(state, "another", "x"),
-        lambda state, task: task_store.edit(task, "another", {"description": "more"}),
-        lambda state, task: task_store.edit(task, "another", {"metadata": {"a": 1}}),
-        lambda state, task: task_store.edit(
-            task, "another", {}, [{"path": "a", "fingerprint": "b"}]
-        ),
-        lambda state, task: task_store.link(task, task_store.find(state, "2")),
         lambda state, task: (
             task_store.edit(task, "another", {"status": "completed"}),
             task_store.add(state, "another", "task 1"),
         ),
     ],
-    ids=[
-        "a task",
-        "a text",
-        "metadata",
-        "an anchor",
-        "a link",
-        "a task for a closed one",
-    ],
+    ids=["a task", "a task for a closed one"],
 )
-def test_a_full_list_takes_nothing_more(tmp_path, monkeypatch, change):
+def test_a_full_list_takes_no_further_task(tmp_path, monkeypatch, change):
     path = _full_list(tmp_path, monkeypatch, 2)
     held = path.read_bytes()
     with (
@@ -763,42 +774,6 @@ def test_a_full_list_takes_nothing_more(tmp_path, monkeypatch, change):
     ):
         change(state, task_store.find(state, "1"))
     assert path.read_bytes() == held
-
-
-def _begin(store, how: str) -> str:
-    """The id of an open task that the run of `store` works on, made by it or read whole."""
-    if how == "made":
-        with store.transaction() as state:
-            return task_store.add(state, store.session, "step")["id"]
-    store.saw(task_store.find(store.read(), "1"))
-    return "1"
-
-
-@pytest.mark.parametrize("how", ["made", "read"])
-def test_a_run_that_has_begun_can_finish_on_a_full_list(tmp_path, monkeypatch, how):
-    """It took over one step and was refused the next, which was not on the list yet. So it
-    could neither go on there nor begin elsewhere. One with nothing there is refused at once."""
-    path = _path(tmp_path)
-    _write(path, [_record(str(i)) for i in range(1, 9)])
-    run = task_store.Store(path, "run")
-    tid = _begin(run, how)
-    monkeypatch.setattr(task_store, "_LIST_BYTES", task_store._size(run.read()))
-    with run.transaction() as state:
-        task_store.edit(task_store.find(state, tid), "run", {"status": "in_progress"})
-    with run.transaction() as state:
-        missing = task_store.add(state, "run", "a step that was missing")["id"]
-    for step in (tid, missing):
-        with run.transaction() as state:
-            ended = {"status": "completed", "metadata": {"closed": "how it ended"}}
-            task_store.edit(task_store.find(state, step), "run", ended)
-    done = run.read()["tasks"]
-    assert [done[t]["metadata"] for t in (tid, missing)] == [{"closed": "how it ended"}] * 2
-    for late in (run, task_store.Store(path, "another")):
-        with (
-            pytest.raises(task_store.TaskStoreError, match=_FULL),
-            late.transaction() as state,
-        ):
-            task_store.add(state, late.session, "step")
 
 
 @pytest.mark.parametrize("status", ["completed", "pending"])
@@ -811,106 +786,6 @@ def test_updated_says_since_when_a_task_is_closed(status, change):
     task_store.edit(task, "s", change)
     assert task["revision"] == 1
     assert (task["updated"] == old) is (status == "completed" and "owner" in change)
-
-
-def test_a_run_that_only_read_has_no_room_on_a_full_list(tmp_path, monkeypatch):
-    """Every session can read what others left open. As long as that was enough, each new
-    one could add to a full list, and nobody was asked what can go."""
-    path = _path(tmp_path)
-    _write(path, [_record("1", blocks=["2"]), _record("2", blocked_by=["1"])])
-    run, other = task_store.Store(path, "run"), task_store.Store(path, "other")
-    monkeypatch.setattr(task_store, "_LIST_BYTES", task_store._size(run.read()) // 2)
-
-    def refused():
-        """`run` reads the task, and that gives it no room."""
-        run.saw(task_store.find(run.read(), "1"))
-        with (
-            pytest.raises(task_store.TaskStoreError, match=_FULL),
-            run.transaction() as state,
-        ):
-            task_store.add(state, "run", "step")
-
-    refused()
-    with run.transaction() as state:
-        task_store.delete(state, task_store.find(state, "2"))
-    refused()  # it took a link out of this one, and did not update it
-    for store in (run, other):
-        store.saw(task_store.find(store.read(), "1"))
-        with store.transaction() as state:
-            task_store.edit(task_store.find(state, "1"), store.session, {"status": "in_progress"})
-    refused()  # the other one has taken it over since
-    with other.transaction() as state:
-        task_store.add(state, "other", "step")
-    assert [*run.read()["tasks"]] == ["1", "3"]
-
-
-def test_a_link_another_session_drops_leaves_a_run_its_room(tmp_path, monkeypatch):
-    """The row is another one then, and the run is still the last to have worked on it."""
-    path = _path(tmp_path)
-    _write(path, [_record("1", blocks=["2"]), _record("2", blocked_by=["1"])])
-    run, other = task_store.Store(path, "run"), task_store.Store(path, "other")
-    run.saw(task_store.find(run.read(), "1"))
-    with run.transaction() as state:
-        task_store.edit(task_store.find(state, "1"), "run", {"status": "in_progress"})
-    with other.transaction() as state:
-        task_store.delete(state, task_store.find(state, "2"))
-    monkeypatch.setattr(task_store, "_LIST_BYTES", task_store._size(run.read()))
-    with run.transaction() as state:
-        task_store.add(state, "run", "step")
-    assert [*run.read()["tasks"]] == ["1", "3"]
-
-
-def test_what_another_run_adds_leaves_a_run_its_room(tmp_path, monkeypatch):
-    """They shared it. Once one had used it up, the other could neither add a step nor say
-    how one that it had done ended."""
-    path = _path(tmp_path)
-    _write(path, [_record("1"), _record("2")])
-    this, other = task_store.Store(path, "run 1"), task_store.Store(path, "run 2")
-    for run, tid in ((this, "1"), (other, "2")):
-        run.saw(task_store.find(run.read(), tid))
-        with run.transaction() as state:
-            task_store.edit(task_store.find(state, tid), run.session, {"status": "in_progress"})
-    monkeypatch.setattr(task_store, "_LIST_BYTES", task_store._size(this.read()))
-    with pytest.raises(task_store.TaskStoreError, match=_FULL):
-        for _ in range(100):
-            with other.transaction() as state:
-                task_store.add(state, "run 2", "step")
-    with this.transaction() as state:
-        task_store.add(state, "run 1", "step")
-    with this.transaction() as state:
-        ended = {"status": "completed", "metadata": {"closed": "how it ended"}}
-        task_store.edit(task_store.find(state, "1"), "run 1", ended)
-    assert this.read()["tasks"]["1"]["metadata"] == {"closed": "how it ended"}
-
-
-def test_what_a_run_takes_out_again_does_not_count(tmp_path, monkeypatch):
-    """Or one that works long enough on a full list is refused there after all."""
-    monkeypatch.setattr(task_store, "_LIST_BYTES", 5_000)
-    store = task_store.Store(_path(tmp_path), "s")
-    with store.transaction() as state:
-        task_store.add(state, "s", "step")
-    for text in ("x" * 7_000, "") * 10:
-        with store.transaction() as state:
-            task_store.edit(task_store.find(state, "1"), "s", {"description": text})
-    assert store.read()["tasks"]["1"]["revision"] == 20
-
-
-@pytest.mark.parametrize("persistent", [True, False])
-def test_no_run_takes_a_list_past_twice_its_size(tmp_path, monkeypatch, persistent):
-    """Each time a task was closed it could take 4 KiB more, and it could be opened again."""
-    monkeypatch.setattr(task_store, "_LIST_BYTES", 5_000)
-    store = task_store.Store(_path(tmp_path) if persistent else None, "s")
-    with store.transaction() as state:
-        task_store.add(state, "s", "step")
-    text = ""
-    with pytest.raises(task_store.TaskStoreError, match=_FULL):
-        for _ in range(100):
-            text += "x" * 1_000
-            for status in ("completed", "in_progress"):
-                with store.transaction() as state:
-                    change = {"status": status, "description": text}
-                    task_store.edit(task_store.find(state, "1"), "s", change)
-    assert 5_000 < task_store._size(store.read()) <= 10_000
 
 
 def test_what_has_expired_makes_room_first(tmp_path, monkeypatch):

@@ -48,14 +48,10 @@ FILE_NAME = "tasks.json"
 # kept however old it is: it is the record of unfinished work. So is a completed one
 # with a link to a task that is kept.
 RETENTION = timedelta(days=7)
-# A list over this size takes no change that adds to it, unless the session was the last
-# to make or update an open task there: each that was can add as much again, for the
-# other steps of its runs and how each ended. What sessions leave open has no other end,
-# and each session reads, lists and writes back all of it.
+# A list takes no further task where that makes it larger than this. What sessions leave
+# open has no other end, and each session reads, lists and writes back all of it. A change
+# to the tasks that are there is always taken: it can be how the work on one ended.
 _LIST_BYTES = 2**20
-# What a change of status or a new id writes. It is not counted, so a full list can still be
-# worked off, and an entry replaced by one like it.
-_UNCOUNTED = {"id": "", "status": "", "revision": 0}
 GIT_TIMEOUT = 10
 _CUT_SHORT = "git did not finish, so it is not known where the task list is. Send the call again."
 # No more than this is read of a file, and a larger one has no fingerprint.
@@ -347,11 +343,6 @@ def _dump(state: State) -> str:
     return json.dumps(payload, indent=2) + "\n"
 
 
-def _size(state: State) -> int:
-    """About how much the tasks in `state` take, without `_UNCOUNTED`."""
-    return sum(len(json.dumps(task | _UNCOUNTED)) for task in state["tasks"].values())
-
-
 def _version(task: dict) -> str:
     """A digest of the whole stored row.
 
@@ -397,11 +388,6 @@ class Store:
         self._memory = _empty(self._list_id)
         self._next_id = 1
         self._seen: dict[str, str] = {}
-        # The `revision` a task had once this process had made or updated it. A link made
-        # or dropped from the other end leaves that as it is.
-        self._worked: dict[str, int] = {}
-        # How far over `_LIST_BYTES` this process has taken the list, less what it took out.
-        self._over = 0
 
     @property
     def persistent(self) -> bool:
@@ -475,50 +461,37 @@ class Store:
         `session`. They are found by comparing, since a link and a deletion both write to
         rows no caller named.
 
-        A change that takes the list over `_LIST_BYTES`, or further over, is a
-        TaskStoreError, and nothing of it is stored. Not so where this process was the last
-        to make or update a task that is open: it can add as much again, whatever others
-        added. Shared, that room was gone before each run could say how its work ended. So
-        there is no limit to what all of them add. To have read a task is not enough: any
-        session can, and each new one then added to what the others had left.
+        A change that leaves more tasks than there were, on a list that is then over
+        `_LIST_BYTES`, is a TaskStoreError, and nothing of it is stored. That holds for every
+        session alike, one with work on that list too.
         """
         with self._lock():
             state = self.read()
-            held = max(_size(state), _LIST_BYTES)
             before = {tid: _version(task) for tid, task in state["tasks"].items()}
-            revisions = {tid: task["revision"] for tid, task in state["tasks"].items()}
-            begun = any(
-                t["status"] != "completed" and self._worked.get(tid) == revisions[tid]
-                for tid, t in state["tasks"].items()
-            )
             unseen = {tid for tid, version in before.items() if self._seen.get(tid) != version}
             yield state
             _prune(state)
-            over = self._over + _size(state) - held
-            if over > max(self._over, _LIST_BYTES if begun else 0):
-                raise TaskStoreError(
-                    f"the task list is full, and this change is not stored: over {_LIST_BYTES} "
-                    "bytes only a session that was the last to make or update an open task "
-                    "there can add to it, and none more than that many. Use another tracker if "
-                    "this was the run's first change to the list. If not, ask the user which "
-                    "tasks can be deleted: an open one is a run's unfinished work."
-                )
             for tid, task in state["tasks"].items():
                 if task["session"] != self.session and _version(task) != before.get(tid):
                     task["session"] = ""
+            text = _dump(state)
+            if len(state["tasks"]) > len(before) and len(text) > _LIST_BYTES:
+                raise TaskStoreError(
+                    f"the task list is full, and this change is not stored: over {_LIST_BYTES} "
+                    "bytes it takes no further task, only changes to those it has. Use another "
+                    "tracker if this was the run's first change to the list. If not, ask the user "
+                    "which tasks can be deleted: an open one is a run's unfinished work."
+                )
             if self.path is None:
                 self._memory = state
             else:
-                findings._atomic_write(self.path, _dump(state), mode=0o600)
+                findings._atomic_write(self.path, text, mode=0o600)
                 self._next_id = state["next_id"]
                 # Should this file go, the list that follows is another one.
                 self._list_id = secrets.token_hex(4)
-            self._over = max(0, over)
         for tid, task in state["tasks"].items():
             if tid not in unseen:
                 self.saw(task)
-                if task["revision"] != revisions.get(tid):
-                    self._worked[tid] = task["revision"]
 
 
 def expect(state: State, list_id: str | None) -> None:
