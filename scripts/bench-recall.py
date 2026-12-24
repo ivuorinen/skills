@@ -1538,10 +1538,12 @@ def load_all_cases(case_id: str = "", copied: Path | None = None) -> list[dict]:
     return cases
 
 
-def _out_problem(out: str) -> tuple[str, os.stat_result | None]:
-    """Why `--out` cannot take this run's record, or "" and the directory it goes to.
+def _out_problem(out: str) -> tuple[str, int | None]:
+    """Why `--out` cannot take this run's record, or "" and the directory it goes to, open.
 
-    Checked before any agent runs.
+    Checked before any agent runs. The caller closes the directory once the record is in it.
+    The number of one that is removed can go to the next one that is made, but not while it
+    is open.
 
     A run that fails writes no record. An older one at the same path would then be
     compared as if it were this run's. A link that leads nowhere takes the path too.
@@ -1551,18 +1553,21 @@ def _out_problem(out: str) -> tuple[str, os.stat_result | None]:
     """
     if not out:
         return "", None
-    path = Path(out)
+    path, into = Path(out), None
     try:
         with contextlib.suppress(FileNotFoundError):
             os.lstat(path)
             return f"--out {out} already exists; name a new file, or remove that one", None
         path.parent.mkdir(parents=True, exist_ok=True)
-        tried, checked = path.with_name(_unused_name()), path.parent.stat()
-        _publish("", tried, checked)
-        tried.unlink()
+        into = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        tried = path.with_name(_unused_name())
+        _publish("", tried, into)
+        os.unlink(tried.name, dir_fd=into)
     except OSError as exc:
+        if into is not None:
+            os.close(into)
         return f"--out {out} cannot be written ({exc.strerror}); name another file", None
-    return "", checked
+    return "", into
 
 
 def _run_usage_problem(args: argparse.Namespace) -> str:
@@ -1611,41 +1616,37 @@ def _unused_name() -> str:
     return f".bench-recall-{os.urandom(8).hex()}"
 
 
-def _publish(text: str, path: Path, checked: os.stat_result) -> None:
-    """Make `path` a new file that holds `text`, in the directory that is `checked`.
+def _publish(text: str, path: Path, into: int) -> None:
+    """Make `path` a new file that holds `text`, in its directory, which is open as `into`.
 
     Written beside `path` and then linked to it, so it is there whole or not at all: a part
     of a record could not be compared, and kept the next run from starting. A link replaces
     nothing: another run given the same path may have written its record since
     `_out_problem` looked.
 
-    An agent can put another directory at the path of this one, so it is opened once, seen
-    to be the one that was checked, and written to through that.
+    An agent can put another directory at the path of this one, so nothing is written unless
+    `into` is still what is there, and then only through that.
     """
-    into = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    if not os.path.samestat(os.fstat(into), path.parent.stat()):
+        raise OSError(f"{path.parent} is not the directory it was when the run began")
+    part = _unused_name()
+    within = partial(os.open, mode=0o666, dir_fd=into)
     try:
-        if not os.path.samestat(os.fstat(into), checked):
-            raise OSError(f"{path.parent} is not the directory it was when the run began")
-        part = _unused_name()
-        within = partial(os.open, mode=0o666, dir_fd=into)
-        try:
-            with open(part, "x", encoding="utf-8", opener=within) as whole:
-                whole.write(text)
-                written = os.fstat(whole.fileno())
-            os.link(part, path.name, src_dir_fd=into, dst_dir_fd=into)
-            # The directory can be moved between the look at it and the link, and the record
-            # is then in it and not at `path`, where it will be looked for.
-            if not os.path.samestat(os.lstat(path), written):
-                raise OSError(f"another file is at {path}")
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(part, dir_fd=into)
+        with open(part, "x", encoding="utf-8", opener=within) as whole:
+            whole.write(text)
+            written = os.fstat(whole.fileno())
+        os.link(part, path.name, src_dir_fd=into, dst_dir_fd=into)
+        # The directory can be moved between the look at it and the link, and the record
+        # is then in it and not at `path`, where it will be looked for.
+        if not os.path.samestat(os.lstat(path), written):
+            raise OSError(f"another file is at {path}")
     finally:
-        os.close(into)
+        with contextlib.suppress(OSError):
+            os.unlink(part, dir_fd=into)
 
 
-def _write_record(path: Path, record: dict, checked: os.stat_result) -> None:
-    """Write the run record to `path`, in the directory `_out_problem` made or found.
+def _write_record(path: Path, record: dict, into: int) -> None:
+    """Write the run record to `path`, in the directory `_out_problem` opened as `into`.
 
     The write happens after every agent run, and the audited copies are already removed.
     One that fails is a `RecallError`, so `main` exits 1. Whatever stops it, an interrupt
@@ -1654,7 +1655,7 @@ def _write_record(path: Path, record: dict, checked: os.stat_result) -> None:
     text = json.dumps(record, indent=2) + "\n"
     published = False
     try:
-        _publish(text, path, checked)
+        _publish(text, path, into)
         published = True
     except OSError as exc:
         raise RecallError(
@@ -1675,20 +1676,23 @@ def main(argv: list[str] | None = None) -> int:
     timeout = _agent_timeout() if args.run else DEFAULT_TIMEOUT
     if timeout is None:
         return 2
-    problem, checked = _run_usage_problem(args) if args.run else _grade_usage_problem(args), None
+    problem, into = _run_usage_problem(args) if args.run else _grade_usage_problem(args), None
     if not problem:
-        problem, checked = _out_problem(args.out)
+        problem, into = _out_problem(args.out)
     if problem:
         print(f"Error: {problem}", file=sys.stderr)
         return 2
     try:
         record, rows = _measure(args, timeout)
         totals = aggregate(rows)
-        if checked is not None:
-            _write_record(Path(args.out), record | {"rows": rows, "totals": totals}, checked)
+        if into is not None:
+            _write_record(Path(args.out), record | {"rows": rows, "totals": totals}, into)
     except (RecallError, _retrieval.BenchError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if into is not None:
+            os.close(into)
 
     if args.json:
         print(json.dumps({"cases": rows, "totals": totals}, separators=(",", ":")))

@@ -10,6 +10,7 @@ defect only when it pointed at the right LINES. Crediting it for filing
 something — anything — is how a recall benchmark becomes a participation prize.
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -2066,10 +2067,28 @@ def test_a_record_is_written_into_a_directory_that_does_not_exist_yet(tmp_path, 
     assert not out.stat().st_mode & 0o111, "a record is nothing to execute"
 
 
-def test_a_record_leaves_nothing_open(tmp_path):
+@pytest.mark.parametrize(("broken", "code"), [("", 0), ("link", 2), ("run_case", 1)])
+def test_a_record_leaves_nothing_open(tmp_path, monkeypatch, broken, code):
+    """Nor does one that was refused, or a run that failed before it had one."""
+    _audited_run(tmp_path, monkeypatch)
+
+    def fails(*_a, **_k):
+        raise OSError(1, "Operation not permitted")
+
+    if broken:
+        monkeypatch.setattr(_mod if broken == "run_case" else _mod.os, broken, fails)
     before = sorted(Path("/dev/fd").iterdir())
-    _mod._write_record(tmp_path / "x.json", {"rows": [1]}, tmp_path.stat())
+    assert _mod.main(["--run", "--out", str(tmp_path / "x.json")]) == code
     assert sorted(Path("/dev/fd").iterdir()) == before
+
+
+@contextlib.contextmanager
+def _open(directory: Path):
+    into = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield into
+    finally:
+        os.close(into)
 
 
 def test_an_out_path_that_exists_is_refused_before_anything_runs(tmp_path, monkeypatch, capsys):
@@ -2143,6 +2162,25 @@ def test_a_record_goes_to_no_other_directory_than_the_one_that_was_checked(
     assert not out.exists() and [*(tmp_path / "aside").iterdir()] == []
 
 
+def test_a_record_goes_to_no_directory_that_was_made_anew(tmp_path, monkeypatch, capsys):
+    """On ext4 a new directory gets the number of the one that was just removed, and it was
+    taken for that one. The number of a directory that is held open goes to no other."""
+    _corpus_tree(tmp_path, monkeypatch)
+    audited, out = _audited(tmp_path / "audits", {}), tmp_path / "records" / "x.json"
+
+    def made_anew(*_a, **_k):
+        out.parent.rmdir()
+        out.parent.mkdir()
+        return audited, {}
+
+    monkeypatch.setattr(_mod, "run_case", made_anew)
+    assert _mod.main(["--run", "--out", str(out)]) == 1
+    printed = capsys.readouterr()
+    assert "is not the directory it was" in printed.err
+    assert [r["id"] for r in json.loads(printed.out)["rows"]] == [CASE["id"]]
+    assert [*out.parent.iterdir()] == []
+
+
 def test_a_record_goes_to_the_directory_that_was_tried(tmp_path, monkeypatch, capsys):
     """The run looked the directory up again after it had tried it. What was put there in
     between, by an agent an earlier run had left, was then the one that was checked."""
@@ -2210,8 +2248,8 @@ def test_a_record_that_is_cut_short_leaves_nothing_at_its_path(tmp_path, capsys)
     limits = resource.getrlimit(resource.RLIMIT_FSIZE)
     resource.setrlimit(resource.RLIMIT_FSIZE, (10, limits[1]))
     try:
-        with pytest.raises(_mod.RecallError, match="File too large"):
-            _mod._write_record(tmp_path / "x.json", record, tmp_path.stat())
+        with _open(tmp_path) as into, pytest.raises(_mod.RecallError, match="File too large"):
+            _mod._write_record(tmp_path / "x.json", record, into)
     finally:
         resource.setrlimit(resource.RLIMIT_FSIZE, limits)
     assert [*tmp_path.iterdir()] == []
@@ -2225,8 +2263,8 @@ def test_a_record_interrupted_before_it_is_in_place_is_printed(tmp_path, monkeyp
         raise KeyboardInterrupt
 
     monkeypatch.setattr(_mod.os, "link", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        _mod._write_record(tmp_path / "x.json", {"rows": [1]}, tmp_path.stat())
+    with _open(tmp_path) as into, pytest.raises(KeyboardInterrupt):
+        _mod._write_record(tmp_path / "x.json", {"rows": [1]}, into)
     assert [*tmp_path.iterdir()] == []
     assert json.loads(capsys.readouterr().out) == {"rows": [1]}
 
