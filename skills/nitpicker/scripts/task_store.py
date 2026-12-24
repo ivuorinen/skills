@@ -48,10 +48,10 @@ FILE_NAME = "tasks.json"
 # kept however old it is: it is the record of unfinished work. So is a completed one
 # with a link to a task that is kept.
 RETENTION = timedelta(days=7)
-# A list over this size takes no change that adds to it, unless the session knows an open
-# task there: each that does has as much again of its own, for the other steps of its run
-# and how each ended. What sessions leave open has no other end, and each session reads,
-# lists and writes back all of it.
+# A list over this size takes no change that adds to it, unless the session has made or
+# taken over an open task there: each that has can add as much again, for the other steps
+# of its runs and how each ended. What sessions leave open has no other end, and each
+# session reads, lists and writes back all of it.
 _LIST_BYTES = 2**20
 # What a change of status or a new id writes. It is not counted, so a full list can still be
 # worked off, and an entry replaced by one like it.
@@ -397,6 +397,8 @@ class Store:
         self._memory = _empty(self._list_id)
         self._next_id = 1
         self._seen: dict[str, str] = {}
+        # What `_seen` held of a task when this process last made or changed it.
+        self._worked: dict[str, str] = {}
         # How far over `_LIST_BYTES` this process has taken the list, less what it took out.
         self._over = 0
 
@@ -473,18 +475,20 @@ class Store:
         rows no caller named.
 
         A change that takes the list over `_LIST_BYTES`, or further over, is a
-        TaskStoreError, and nothing of it is stored. Not so where this process had `seen`
-        an open task as it was before the change: it can add as much again, whatever others
+        TaskStoreError, and nothing of it is stored. Not so where this process was the last
+        to make or change a task that is open: it can add as much again, whatever others
         added. Shared, that room was gone before each run could say how its work ended. So
-        there is no limit to what all of them add.
+        there is no limit to what all of them add. To have read a task is not enough: any
+        session can, and each new one then added to what the others had left.
         """
         with self._lock():
             state = self.read()
             held = max(_size(state), _LIST_BYTES)
-            begun = any(
-                t["status"] != "completed" and self.seen(t) for t in state["tasks"].values()
-            )
             before = {tid: _version(task) for tid, task in state["tasks"].items()}
+            begun = any(
+                t["status"] != "completed" and self._worked.get(tid) == before[tid]
+                for tid, t in state["tasks"].items()
+            )
             unseen = {tid for tid, version in before.items() if self._seen.get(tid) != version}
             yield state
             _prune(state)
@@ -492,10 +496,10 @@ class Store:
             if over > max(self._over, _LIST_BYTES if begun else 0):
                 raise TaskStoreError(
                     f"the task list is full, and this change is not stored: over {_LIST_BYTES} "
-                    "bytes only a session that has made or read an open task there can add to "
-                    "it, and none more than that many. Use another tracker if this was the "
-                    "run's first change to the list. If not, ask the user which tasks can be "
-                    "deleted: an open one is a run's unfinished work."
+                    "bytes only a session that has made or taken over an open task there can "
+                    "add to it, and none more than that many. Use another tracker if this was "
+                    "the run's first change to the list. If not, ask the user which tasks can "
+                    "be deleted: an open one is a run's unfinished work."
                 )
             for tid, task in state["tasks"].items():
                 if task["session"] != self.session and _version(task) != before.get(tid):
@@ -511,6 +515,8 @@ class Store:
         for tid, task in state["tasks"].items():
             if tid not in unseen:
                 self.saw(task)
+                if self._seen[tid] != before.get(tid):
+                    self._worked[tid] = self._seen[tid]
 
 
 def expect(state: State, list_id: str | None) -> None:

@@ -801,6 +801,37 @@ def test_a_run_that_has_begun_can_finish_on_a_full_list(tmp_path, monkeypatch, h
             task_store.add(state, late.session, "step")
 
 
+def test_a_run_that_only_read_has_no_room_on_a_full_list(tmp_path, monkeypatch):
+    """Every session can read what others left open. As long as that was enough, each new
+    one could add to a full list, and nobody was asked what can go."""
+    path = _path(tmp_path)
+    _write(path, [_record("1"), _record("2")])
+    run, other = task_store.Store(path, "run"), task_store.Store(path, "other")
+    monkeypatch.setattr(task_store, "_LIST_BYTES", task_store._size(run.read()) // 2)
+
+    def refused():
+        """`run` reads the task, and that gives it no room."""
+        run.saw(task_store.find(run.read(), "1"))
+        with (
+            pytest.raises(task_store.TaskStoreError, match=_FULL),
+            run.transaction() as state,
+        ):
+            task_store.add(state, "run", "step")
+
+    refused()
+    with run.transaction() as state:
+        task_store.delete(state, task_store.find(state, "2"))
+    refused()  # a change to another task says nothing of this one
+    for store in (run, other):
+        store.saw(task_store.find(store.read(), "1"))
+        with store.transaction() as state:
+            task_store.edit(task_store.find(state, "1"), store.session, {"status": "in_progress"})
+    refused()  # the other one has taken it over since
+    with other.transaction() as state:
+        task_store.add(state, "other", "step")
+    assert [*run.read()["tasks"]] == ["1", "3"]
+
+
 def test_what_another_run_adds_leaves_a_run_its_room(tmp_path, monkeypatch):
     """They shared it. Once one had used it up, the other could neither add a step nor say
     how one that it had done ended."""
@@ -809,6 +840,8 @@ def test_what_another_run_adds_leaves_a_run_its_room(tmp_path, monkeypatch):
     this, other = task_store.Store(path, "run 1"), task_store.Store(path, "run 2")
     for run, tid in ((this, "1"), (other, "2")):
         run.saw(task_store.find(run.read(), tid))
+        with run.transaction() as state:
+            task_store.edit(task_store.find(state, tid), run.session, {"status": "in_progress"})
     monkeypatch.setattr(task_store, "_LIST_BYTES", task_store._size(this.read()))
     with pytest.raises(task_store.TaskStoreError, match=_FULL):
         for _ in range(100):
