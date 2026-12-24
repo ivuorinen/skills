@@ -223,7 +223,12 @@ no plugin's checkout is copied whole, with whatever its links lead to. An instal
 plugin is a whole checkout, so use `--skill-dir` for a run that will be compared. And
 nothing confines an agent to its copies: one that searches the machine can find this
 repository, and the copies that were kept. A process that an agent leaves running is not
-ended, and can write to the copy of a later one once that is made. No check looks for it.
+ended. It can write to both copies of a later one once they are made, the case and the
+skill, and no check looks for it. So the digests in a record say what each agent was
+given, not what its copies held when it read them, and the check on the loaded plugin
+compares its path and nothing else. An `--agent-cmd` can rule that out: one that starts a
+container for its agent, with nothing in it but what was made for that one, confines the
+agent and ends whatever it started.
 
 `--grade` reads the case files and the audited directories where they are, so
 leave both alone while it runs. It takes no `--out`: it cannot tell which corpus
@@ -288,13 +293,9 @@ and never gated. Every configuration field that differs is printed.
 
 Nothing signs a record, so whoever can write one of the three files decides the result, and
 that can be an agent which is still running. Commit each record as its run ends, once its
-rows are the ones the run printed on stderr. Then compare in a new checkout of that commit,
-which holds what was committed and nothing else:
-
-```bash
-git worktree add <new directory> <commit>
-cd <new directory>
-```
+rows are the ones the run printed on stderr, and push the branch. Then check that branch
+out where no agent can still be running, such as on another machine, and compare there. An
+agent that still runs on this one can write to every checkout here, a new one included.
 
 The result depends on the three files alone, so anyone can repeat it from the commit. That
 checks a result. It is no second evaluation, which the next section forbids.

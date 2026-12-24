@@ -396,10 +396,11 @@ configurations include them and the comparison still isolates the protocol in C.
     the PR 3 checkout. Both runs happen on the same day, with the same
     `agent_cmd_digest` (the template names `{skill_dir}`) and timeout. Verify: both
     records are written, the corpus digests match, and the model ids are recorded.
-3. **E3. Compare and record.** Commit the records. In a new checkout of that commit, as
-    `benchmarks/README.md` says, run `--compare base cand --acceptance
-    benchmarks/acceptance.json`. Confirm that the `acceptance.json` commit comes
-    before both records. Commit the comparison output.
+3. **E3. Compare and record.** Commit the records on the PR branch and push it. Check
+    that branch out where no agent can still be running, as `benchmarks/README.md` says,
+    and run `--compare base cand --acceptance benchmarks/acceptance.json` there. Confirm
+    that the `acceptance.json` commit comes before both records. Commit the comparison
+    output on the same branch.
     - In one commit, take `security` out of `grandfathered` in
       `evals/pressure-records.json` and add one `security` record.
       `validate-evals.py` refuses a command that has two records or is in both
