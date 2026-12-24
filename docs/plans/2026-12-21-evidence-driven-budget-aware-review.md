@@ -392,7 +392,7 @@ configurations include them and the comparison still isolates the protocol in C.
     rows hold token counts, and the audits they kept have findings. If not, stop.
 2. **E2. Baseline and candidate runs.** Restart the machine first, unless it is as
     `benchmarks/README.md` asks for a run that will be compared. No other agent works on
-    it until the records are committed. Run `bench-recall --run --repeat 5
+    it until E3 has compared the records. Run `bench-recall --run --repeat 5
     --usage-format claude-stream-json --skill-dir <checkout> --agent-cmd
     <template> --out benchmarks/baselines/<date>-<config>.json`, with the template
     `benchmarks/README.md` gives, the container for each agent included, once against

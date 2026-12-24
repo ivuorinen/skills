@@ -254,7 +254,8 @@ some images, Alpine's for one, ends nothing in a container.
 This keeps the agents of the run to their copies, and no other agent. What one without a
 container left running before can still write to all of it. So start such a run on a machine
 where no agent, but the one that may start the run, has worked without a container since
-the machine was last started.
+the machine was last started, and let no other begin before the records are compared.
+`--compare` reads the files that are there, and a commit does not protect those.
 
 `--grade` reads the case files and the audited directories where they are, so
 leave both alone while it runs. It takes no `--out`: it cannot tell which corpus
