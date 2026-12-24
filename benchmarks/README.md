@@ -304,9 +304,9 @@ and nothing in it would tell. To grade one again, copy it to a directory of your
 `<case-id>/`. What is graded is then what you put there. A finding or a link that names a
 file by its full path does not lead into that copy, so it can lose a credit that it had in
 the run. `--grade` follows no link: it refuses a directory behind one and an audit that is
-one, and says where each leads. Audits in several places are graded where they are, one
-call for each: `--grade <dir> --case <case-id>`, with the directory that holds
-`<case-id>/`.
+one, and says where each leads. An audit of your own in another place is graded where it
+is: `--grade <dir> --case <case-id>`, with the directory that holds `<case-id>/`. One that
+`--keep` left, or that has another name, has to be copied first, as above.
 
 An audit holds no `expected.json`, so `--grade` uses the case files as they are
 now. Grade them by the ones the run used, or the grades can differ from the run's:

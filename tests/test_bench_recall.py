@@ -1520,14 +1520,15 @@ def test_a_link_in_the_place_of_an_audit_is_not_followed(tmp_path, to):
 
 
 def test_an_audit_behind_a_link_is_graded_where_it_is(tmp_path):
-    """The error said to put the audit in the place of the link. A finding that names a
-    file by its full path can lose its credit by that."""
+    """A finding that names a file by its full path can lose its credit in a copy. The
+    error says where that is told: how to grade an audit depends on whose it is."""
     there, batch = tmp_path.resolve() / "mine" / "c", tmp_path.resolve() / "batch"
     there.parent.mkdir()
     batch.mkdir()
-    _audited(tmp_path / "audits", {}).rename(there)
+    filed = {"location": f"{there / 'app.py'}:10-12"}
+    _audited(tmp_path / "audits", filed).rename(there)
     (batch / "c").symlink_to(there)
-    with pytest.raises(_mod.RecallError, match=r"name the directory it is in, with --case c$"):
+    with pytest.raises(_mod.RecallError, match=r"benchmarks/README\.md says how to grade"):
         _mod._grade_dir([CASE], batch)
     (row,) = _mod._grade_dir([CASE], there.parent)
     assert row["found"] is True

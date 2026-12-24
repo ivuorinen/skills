@@ -1321,8 +1321,8 @@ def _grade_dir(cases: list[dict], root: Path) -> list[dict]:
         audited = root / case["id"]
         if audited.is_symlink():
             raise RecallError(
-                f"{audited} is a link to {os.path.realpath(audited)}; to grade that one, name "
-                f"the directory it is in, with --case {case['id']}"
+                f"{audited} is a link to {os.path.realpath(audited)}; none is followed, and "
+                "benchmarks/README.md says how to grade what it leads to"
             )
         if not audited.is_dir():
             raise RecallError(
