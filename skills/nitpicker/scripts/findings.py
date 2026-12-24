@@ -1386,7 +1386,8 @@ def location_fingerprint(repo_root: Path, spec: str) -> str | None:
     match = _LOCATION_SPEC.match(spec.strip())
     if not match:
         return None
-    target = (repo_root / match.group("path")).resolve()
+    # Not `Path.resolve`, which raises RuntimeError on a symlink loop before 3.13.
+    target = Path(os.path.realpath(repo_root / match.group("path")))
     if not target.is_relative_to(repo_root.resolve()) or not target.is_file():
         return None
     try:

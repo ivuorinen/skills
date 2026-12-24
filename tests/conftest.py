@@ -1,3 +1,4 @@
+import errno
 import sys
 from pathlib import Path
 
@@ -13,6 +14,27 @@ if str(SCRIPTS_DIR) not in sys.path:
 TESTS_DIR = Path(__file__).parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
+
+
+@pytest.fixture
+def resolve_before_313(monkeypatch):
+    """`Path.resolve` as Python 3.11 and 3.12 have it: RuntimeError on a symlink loop.
+
+    The shipped tools support both, and this suite mostly runs on a newer Python,
+    where a call that fails there succeeds.
+    """
+    resolve = Path.resolve
+
+    def raising(self: Path, strict: bool = False) -> Path:
+        path = resolve(self, strict=strict)
+        try:
+            path.stat()
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(f"Symlink loop from {str(path)!r}") from exc
+        return path
+
+    monkeypatch.setattr(Path, "resolve", raising)
 
 
 @pytest.fixture(autouse=True)
