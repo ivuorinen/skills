@@ -2066,17 +2066,27 @@ def test_a_failed_discovery_never_switches_the_task_list(tmp_path, monkeypatch, 
     """The file and the in-memory list both count ids from 1.
 
     Chosen again on every call, one git timeout moved a run to the other list: a
-    task created during it got an id that named a different task afterwards.
+    task created during it got an id that named a different task afterwards. After one at
+    its first call a run stayed on the list in memory, and never saw the project's own.
     """
     _git_repo(tmp_path)
     mod = _load()
-    found = mod.task_store.locate(tmp_path)
-    answers = iter([found, None, found] if outage == "later" else [None, found, found])
-    monkeypatch.setattr(mod.task_store, "locate", lambda root: next(answers))
-    ids = [_create(mod, "before"), _create(mod, "after")]
+    if outage == "later":
+        _create(mod, "before")
+
+    def cut_short(cmd, **_k):
+        raise subprocess.TimeoutExpired(cmd, 10)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mod.task_store.subprocess, "run", cut_short)
+        during = _call(mod, "np_task_create", {"subject": "during"})
+    _create(mod, "after")
     listed = _structured(_call(mod, "np_task_list", {}))
-    assert [t["id"] for t in listed["tasks"]] == ids == ["1", "2"]
-    assert listed["persistent"] is (outage == "later")
+
+    assert during.get("isError", False) is (outage == "first")
+    kept = ["before", "during", "after"] if outage == "later" else ["after"]
+    assert [t["subject"] for t in listed["tasks"]] == kept
+    assert listed["persistent"] is True
 
 
 def test_a_list_that_has_issued_no_id_is_chosen_again(tmp_path, monkeypatch):

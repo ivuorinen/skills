@@ -57,6 +57,7 @@ _LIST_BYTES = 2**20
 # worked off, and an entry replaced by one like it.
 _UNCOUNTED = {"id": "", "status": "", "revision": 0}
 GIT_TIMEOUT = 10
+_CUT_SHORT = "git did not finish, so it is not known where the task list is. Send the call again."
 # No more than this is read of a file, and a larger one has no fingerprint.
 _MAX_BYTES = 4 * 2**20
 # A listing reads no further file once it has read this much: it looks at what every session
@@ -128,7 +129,11 @@ class TaskStoreError(Exception):
 
 
 def _rev_parse(root: Path, question: str) -> bytes | None:
-    """git's answer to one `rev-parse` option in `root`, or None when it gives none.
+    """git's answer to one `rev-parse` option in `root`, None where it has none for it or
+    there is no git to run.
+
+    One that was cut short has not said that there is no repository, so it is a
+    TaskStoreError: with a list in memory instead, a run did not see the project's own.
 
     One option a call: the answers are paths, a path can hold a newline, and git
     separates two answers with nothing else. `core.fsmonitor` and `core.hooksPath`
@@ -147,8 +152,12 @@ def _rev_parse(root: Path, question: str) -> bytes | None:
             check=False,
             timeout=GIT_TIMEOUT,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (FileNotFoundError, PermissionError):
         return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise TaskStoreError(_CUT_SHORT) from exc
+    if proc.returncode < 0:
+        raise TaskStoreError(_CUT_SHORT)
     return proc.stdout.removesuffix(b"\n") if proc.returncode == 0 else None
 
 
@@ -197,10 +206,10 @@ def locate(root: Path) -> Path | None:
     path there. Sharing one let a server confined to a nested project change the
     wider project's tasks, and check their anchors against the wrong files.
 
-    None also when git is missing or does not answer in `GIT_TIMEOUT`, on a
-    platform without `fcntl` (Windows), where nothing would lock the shared file, and
-    where no list can be `_started`: the caller then keeps the list in memory and reports
-    `persistent: false`, which is the honest answer each time.
+    None also when git is missing, on a platform without `fcntl` (Windows), where nothing
+    would lock the shared file, and where no list can be `_started`: the caller then keeps
+    the list in memory and reports `persistent: false`, which is the honest answer each
+    time. A TaskStoreError when git does not finish, in `GIT_TIMEOUT` or at all.
     """
     if findings.fcntl is None:
         return None

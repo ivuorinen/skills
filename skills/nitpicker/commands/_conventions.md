@@ -58,8 +58,9 @@ Severity reflects actual risk, never preference.
   when seeding, and the id of each entry an earlier session left that this run
   works on, with their `list_id`, and read back exactly those: in an answer with
   another `list_id` they name other tasks, so count this run's steps as open and
-  seed them again. Send that `list_id` with each `np_task_update` too, which then
-  refuses to change another list's task. Take over an earlier session's entry with
+  seed them again. Where it answers `persistent: false`, say in the summary that the
+  entries end with the server. Send that `list_id` with each `np_task_update` too, which
+  then refuses to change another list's task. Take over an earlier session's entry with
   a first update that sets it `in_progress`, even when it already is. An entry this
   run neither made nor took over is not its to change, close or delete. A server
   still running from before an upgrade answers without a `list_id`, refuses it and

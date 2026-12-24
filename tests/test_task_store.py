@@ -135,6 +135,26 @@ def test_without_git_there_is_no_file(tmp_path, monkeypatch):
     assert task_store.locate(repo) is None
 
 
+@pytest.mark.parametrize("how", ["too slow", "not started", "killed"])
+def test_a_git_that_is_cut_short_is_an_error_and_not_an_answer(tmp_path, monkeypatch, how):
+    """It was taken for "no repository". The run then began on a list in memory, did not see
+    what the project's own list held, and its steps were gone at the next restart."""
+    repo = _repo(tmp_path / "repo")
+
+    def cut_short(cmd, **_k):
+        if how == "too slow":
+            raise subprocess.TimeoutExpired(cmd, task_store.GIT_TIMEOUT)
+        if how == "not started":
+            raise BlockingIOError(11, "Resource temporarily unavailable")
+        return subprocess.CompletedProcess(cmd, -9, b"", b"")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_store.subprocess, "run", cut_short)
+        with pytest.raises(task_store.TaskStoreError, match="Send the call again"):
+            task_store.locate(repo)
+    assert task_store.locate(repo) is not None
+
+
 needs_permissions = pytest.mark.skipif(
     not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root opens a file of any mode"
 )
