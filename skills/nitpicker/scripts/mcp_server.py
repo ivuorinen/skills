@@ -1634,6 +1634,22 @@ def _require_seen(store: task_store.Store, rows: Iterable[dict]) -> None:
             )
 
 
+def _require_list(args: dict, rows: Iterable[dict]) -> None:
+    """A ValueError without a `list_id` where one of `rows` may not be the task meant.
+
+    Another list issued the same ids, and an update meant for a task there changed the
+    one with its number here once that had been read. A process never issues a number
+    twice, whichever list it is on, so what this session alone has written to is the
+    task meant: calls from before there was a `list_id` go on working for it.
+    """
+    for row in rows:
+        if args.get("list_id") is None and row["session"] != _SESSION:
+            raise ValueError(
+                f"another session has written to task {row['id']!r}, and another list can have "
+                f"a task with that id: send the list_id that came with {row['id']!r}"
+            )
+
+
 @tool(
     "np_task_update",
     "Update a task: set `status` (pending, in_progress, completed, or deleted — which "
@@ -1643,7 +1659,8 @@ def _require_seen(store: task_store.Store, rows: Iterable[dict]) -> None:
     "(task ids; the reverse link is recorded on the other task). `anchors` replaces the "
     "anchor list and fingerprints the files as they now are: send it again once you have "
     "checked them, since no other update clears `stale`. Send the `list_id` your ids came "
-    "with: on another list, where they name other tasks, the call is then an error. "
+    "with: on another list, where they name other tasks, the call is then an error. It is "
+    "required where the task or one to link has been made or changed by another session. "
     "An unknown id or a self-link anywhere in the "
     "call, `deleted` sent with any other field, or a task, a linked one included, that "
     "another session made or changed since np_task_get last returned it here, is an error "
@@ -1688,7 +1705,8 @@ def _task_update(args: dict) -> dict:
     A task another session made or changed is refused until np_task_get has
     returned it as it now is; `Store.seen` says why. So is one only linked to, or
     linked to a task that is deleted: its row gains or loses the link. The listing
-    does not count: it leaves the description and the anchors out.
+    does not count: it leaves the description and the anchors out. Such a task needs the
+    `list_id` as well, which `_require_list` explains.
     """
     tid = args["task_id"]
     store, root = _tasks()
@@ -1702,6 +1720,7 @@ def _task_update(args: dict) -> dict:
         blocks = [task_store.find(state, i) for i in args.get("add_blocks", [])]
         blocked_by = [task_store.find(state, i) for i in args.get("add_blocked_by", [])]
         _require_seen(store, (task, *blocks, *blocked_by))
+        _require_list(args, (task, *blocks, *blocked_by))
         if tid in args.get("add_blocks", []) or tid in args.get("add_blocked_by", []):
             raise ValueError(f"task {tid!r} cannot block itself")
         if "subject" in args and not args["subject"].strip():
