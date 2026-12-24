@@ -1,7 +1,7 @@
 [tools]
 node = "26.15.1"
 uv = "0.13.17"
-ruff = "0.17.7"
+ruff = "0.17.8"
 "npm:pyright" = "1.1.414"
 prek = "0.6.1"
 # github: backend, not the registry's aqua:opengrep/opengrep: opengrep 2.x renamed
