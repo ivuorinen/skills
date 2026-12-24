@@ -238,6 +238,23 @@ def test_what_the_git_dir_says_is_not_hidden_by_the_environment(tmp_path, monkey
     assert (task_store.locate(here) is None) is (value == "../other")
 
 
+@pytest.mark.parametrize("last", ["../here", "../other"])
+def test_of_two_worktrees_a_git_dir_names_the_last_one_counts(tmp_path, last):
+    """As it does to git, which works there and not in the first."""
+    here = _separate(tmp_path / "module.git", tmp_path / "here")
+    for value in ("../other" if last == "../here" else "../here", last):
+        _git(
+            "config",
+            "--file",
+            str(tmp_path / "module.git/config"),
+            "--add",
+            "core.worktree",
+            value,
+            cwd=tmp_path,
+        )
+    assert (task_store.locate(here) is None) is (last == "../other")
+
+
 @pytest.mark.parametrize(
     "held",
     [b"", b"\n", b"\0/.git\n", b"\xff/.git\n", b"x" * 2**17],
