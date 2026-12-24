@@ -261,8 +261,9 @@ Claude Code's `TaskCreate`/`TaskGet`/`TaskUpdate`/`TaskList`/`TodoWrite`, on
 every harness that runs this server — Claude Code has its own only on some
 models, and other hosts have none. The list is a file in `<git dir>/nitpicker/`:
 one per project root and worktree, shared by both registered servers, kept across
-restarts. Outside git, on Windows, or where none can be started there, it is
-in-memory (`persistent: false`). A list never reuses an id. They answer with
+restarts. Outside git, on Windows, where none can be started there, or where a `.git`
+file leads to a git dir that does not name this worktree, it is in-memory
+(`persistent: false`). A list never reuses an id. They answer with
 `structuredContent` against a published `outputSchema`, with the same JSON in the
 text block for older clients.
 

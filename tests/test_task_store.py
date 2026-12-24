@@ -105,28 +105,98 @@ def test_each_worktree_gets_its_own_list(tmp_path):
     assert in_worktree == task_store.locate(linked)
 
 
-@pytest.mark.parametrize("how", ["file", "link", "nested", "worktree", "bare"])
-def test_a_git_that_leads_to_another_project_does_not_give_its_list(tmp_path, how):
-    """git goes where a `.git` file or link says. The server is confined to its own
-    project, and there it read the tasks of the other one and could change them."""
-    main, linked = _with_worktree(tmp_path)
-    bare = tmp_path / "bare.git"
+def _separate(git_dir: Path, worktree: Path) -> Path:
+    """A repository whose `.git` is a file that leads to `git_dir`."""
+    _git("init", "-q", f"--separate-git-dir={git_dir}", str(worktree), cwd=git_dir.parent)
+    return worktree
+
+
+@pytest.mark.parametrize("how", ["file", "link", "nested", "worktree", "submodule", "bare"])
+def test_a_git_that_leads_to_another_project_is_not_written_to(tmp_path, how):
+    """git goes where a `.git` file or link says. The server is confined to its own project,
+    and there it read and changed the other one's tasks, and later made a list of its own."""
+    main, _linked = _with_worktree(tmp_path)
+    bare, module = tmp_path / "bare.git", tmp_path / "module.git"
     _git("init", "-q", "--bare", str(bare), cwd=tmp_path)
+    _git("config", "core.worktree", "../sub", cwd=_separate(module, tmp_path / "sub"))
+    of_linked = main / ".git" / "worktrees" / "wt"
+    # git changes what is there only when it is told to, however old that is.
+    os.utime(of_linked / "gitdir", (0, 0))
     here = main / "nested" if how == "nested" else tmp_path / "here"
-    here.mkdir()
-    leads_to = {
-        "nested": Path("../.git"),
-        "worktree": main / ".git" / "worktrees" / "wt",
-        "bare": bare,
-    }.get(how, main / ".git")
+    (here / "below").mkdir(parents=True)
+    leads_to = {"nested": "../.git", "worktree": of_linked, "submodule": module, "bare": bare}
     if how == "link":
-        (here / ".git").symlink_to(leads_to)
+        (here / ".git").symlink_to(main / ".git")
     else:
-        (here / ".git").write_text(f"gitdir: {leads_to}\n", encoding="utf-8")
-    theirs = {task_store.locate(root) for root in (main, linked, bare)}
-    path = task_store.locate(here)
-    assert path is not None and path == task_store.locate(here)
-    assert path not in theirs
+        way = leads_to.get(how, main / ".git")
+        (here / ".git").write_text(f"gitdir: {way}\n", encoding="utf-8")
+    before = {*tmp_path.rglob("*")}
+    assert task_store.locate(here) is None
+    assert task_store.locate(here / "below") is None
+    assert {*tmp_path.rglob("*")} == before
+
+
+def test_a_worktree_that_git_moves_keeps_its_list(tmp_path):
+    """The list had the path in its name, so what was open in it stayed behind unseen."""
+    main, linked = _with_worktree(tmp_path)
+    (linked / "a").mkdir()
+    paths = [task_store.locate(root) for root in (linked, linked / "a")]
+    assert None not in paths and len(set(paths)) == 2
+    moved, by_hand = tmp_path / "moved", tmp_path / "by hand"
+    _git("worktree", "move", str(linked), str(moved), cwd=main)
+    assert paths == [task_store.locate(root) for root in (moved, moved / "a")]
+    # Moved without git, it is no worktree that git knows of until it is told.
+    moved.rename(by_hand)
+    assert task_store.locate(by_hand) is None
+    _git("worktree", "repair", str(by_hand), cwd=main)
+    assert paths == [task_store.locate(root) for root in (by_hand, by_hand / "a")]
+
+
+def test_a_worktree_with_a_relative_way_back_has_its_list(tmp_path):
+    """As `worktree.useRelativePaths` has git write it."""
+    main, linked = _with_worktree(tmp_path)
+    path = task_store.locate(linked)
+    way_back = main / ".git" / "worktrees" / "wt" / "gitdir"
+    way_back.write_text("../../../../wt/.git\n", encoding="utf-8")
+    assert path is not None and task_store.locate(linked) == path
+
+
+@pytest.mark.parametrize("relative", [True, False])
+def test_a_git_dir_elsewhere_has_a_list_where_it_names_its_worktree(tmp_path, relative):
+    """git has a submodule's say so, and changes it when it moves that. One made with
+    `--separate-git-dir` does not, and a `.git` that leads to one is no proof."""
+    git_dir, here, moved = (tmp_path / name for name in ("module.git", "here", "moved"))
+    _separate(git_dir, here)
+    assert task_store.locate(here) is None
+    assert not (git_dir / "nitpicker").exists()
+    for now in (here, moved):
+        if now == moved:
+            here.rename(moved)
+            assert task_store.locate(moved) is None
+        value = f"../{now.name}" if relative else str(now)
+        _git("config", "--file", str(git_dir / "config"), "core.worktree", value, cwd=tmp_path)
+        path = task_store.locate(now)
+        assert path is not None
+        assert path.resolve() == (git_dir / "nitpicker" / "tasks.json").resolve()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a named pipe")
+def test_a_pipe_in_place_of_the_way_back_does_not_hold_a_call_up(tmp_path):
+    here = _separate(tmp_path / "module.git", tmp_path / "here")
+    os.mkfifo(tmp_path / "module.git" / "gitdir")
+    assert task_store.locate(here) is None
+
+
+@pytest.mark.parametrize(
+    "held",
+    [b"", b"\n", b"\0/.git\n", b"\xff/.git\n", b"x" * 2**17],
+    # pytest puts the id in the environment, and git does not start with one that long.
+    ids=["empty", "newline", "nul", "not UTF-8", "too long"],
+)
+def test_a_way_back_that_is_no_path_leads_nowhere(tmp_path, held):
+    here = _separate(tmp_path / "module.git", tmp_path / "here")
+    (tmp_path / "module.git" / "gitdir").write_bytes(held)
+    assert task_store.locate(here) is None
 
 
 def test_a_project_that_is_moved_or_linked_to_keeps_its_list(tmp_path):

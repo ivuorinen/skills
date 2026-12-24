@@ -9,10 +9,9 @@ The list now lives at `<git dir>/nitpicker/tasks.json`, the git dir from
 `git rev-parse --absolute-git-dir` in the allowed project root. It is inside
 git's own directory, so it is never committed and never shows in `git status`,
 and each worktree has its own. A project root below the top of its worktree has
-a file of its own beside that one, and so has a root whose git dir is not the `.git`
-directory in it: a linked worktree, a submodule. Outside a git repository, or where
-git cannot be run or files cannot be locked, the store is the process, as before, and
-the tools say so with `persistent: false`.
+a file of its own beside that one. Outside a git repository, where git cannot be run or
+files cannot be locked, or where the git dir does not say that it is this worktree's, the
+store is the process, as before, and the tools say so with `persistent: false`.
 
 Every mutation reads the file and writes it back under `findings.store_lock`
 through `findings._atomic_write`, the one writer every store file goes
@@ -130,14 +129,14 @@ class TaskStoreError(Exception):
     """The task file cannot be used as it is; the message names it."""
 
 
-def _rev_parse(root: Path, question: str) -> bytes | None:
-    """git's answer to one `rev-parse` option in `root`, None where it has none for it or
-    there is no git to run.
+def _ask_git(root: Path, *question: str) -> bytes | None:
+    """git's answer to one question in `root`, None where it has none for it or there is
+    no git to run.
 
     One that was cut short has not said that there is no repository, so it is a
     TaskStoreError: with a list in memory instead, a run did not see the project's own.
 
-    One option a call: the answers are paths, a path can hold a newline, and git
+    One question a call: the answers are paths, a path can hold a newline, and git
     separates two answers with nothing else. `core.fsmonitor` and `core.hooksPath`
     are pinned because git reads them from the repository's own config, as
     `pr_common` does for the same reason.
@@ -145,9 +144,9 @@ def _rev_parse(root: Path, question: str) -> bytes | None:
     env = {k: v for k, v in os.environ.items() if k not in _DISCOVERY_ENV}
     pinned = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
     try:
-        # No shell, and `question` is one of `locate`'s two literals.
+        # No shell, and `question` is made of literals in `locate` and `_names`.
         proc = subprocess.run(
-            ["git", *pinned, "rev-parse", question],
+            ["git", *pinned, *question],
             cwd=root,
             env=env,
             capture_output=True,
@@ -161,6 +160,24 @@ def _rev_parse(root: Path, question: str) -> bytes | None:
     if proc.returncode < 0:
         raise TaskStoreError(_CUT_SHORT)
     return proc.stdout.removesuffix(b"\n") if proc.returncode == 0 else None
+
+
+def _names(git_dir: bytes, root: Path, top: bytes) -> bool:
+    """Whether `git_dir`, found from `root`, says itself that its worktree is at `top`.
+
+    Of a linked worktree the file `gitdir` in there says where its `.git` file is, and of a
+    submodule `core.worktree` says where it is. git keeps both right when it moves one.
+    """
+    folder = Path(os.fsdecode(git_dir))
+    try:
+        with open(folder / "gitdir", "rb", opener=_unlinked) as f:
+            # More than any path is long.
+            way_back = f.read(2**16).removesuffix(b"\n").removesuffix(b"/.git")
+    except OSError:
+        way_back = _ask_git(root, "config", "--get", "core.worktree")
+    if way_back is None or b"\0" in way_back:
+        return False
+    return _real(folder / os.fsdecode(way_back)) == _real(Path(os.fsdecode(top)))
 
 
 def _taken(path: Path) -> bool:
@@ -208,10 +225,11 @@ def locate(root: Path) -> Path | None:
     path there. Sharing one let a server confined to a nested project change the
     wider project's tasks, and check their anchors against the wrong files.
 
-    Where the git dir is not the `.git` directory at that top, it is a digest of the
-    whole path of `root`. A `.git` file or link can lead to any project's git dir, and
-    a server confined to this one then read and changed the tasks of that one. So the
-    list of a linked worktree or a submodule stays behind when that is moved.
+    None where the git dir is not the `.git` directory at that top and does not `_names` it.
+    A `.git` file or link can lead to any project's git dir, and a server confined to this
+    one then read, changed or made a list in there. So a worktree that was moved without
+    git has none before `git worktree repair`, and one made with `--separate-git-dir` none
+    before `core.worktree` is set there.
 
     None also when git is missing, on a platform without `fcntl` (Windows), where nothing
     would lock the shared file, and where no list can be `_started`: the caller then keeps
@@ -220,13 +238,15 @@ def locate(root: Path) -> Path | None:
     """
     if findings.fcntl is None:
         return None
-    git_dir, prefix = _rev_parse(root, "--absolute-git-dir"), _rev_parse(root, "--show-prefix")
+    git_dir = _ask_git(root, "rev-parse", "--absolute-git-dir")
+    prefix = _ask_git(root, "rev-parse", "--show-prefix")
     if git_dir is None or prefix is None:
         return None
-    here = os.fsencode(os.path.realpath(root)) + b"/"
     # `prefix` is empty at the top of the worktree, and ends in a slash below it.
-    key = prefix if git_dir == here.removesuffix(prefix) + b".git" else here
-    name = f"tasks-{hashlib.sha256(key).hexdigest()[:16]}.json" if key else FILE_NAME
+    top = (os.fsencode(os.path.realpath(root)) + b"/").removesuffix(prefix)
+    if git_dir != top + b".git" and not _names(git_dir, root, top):
+        return None
+    name = f"tasks-{hashlib.sha256(prefix).hexdigest()[:16]}.json" if prefix else FILE_NAME
     path = Path(os.fsdecode(git_dir)) / "nitpicker" / name
     return path if _started(path) else None
 
