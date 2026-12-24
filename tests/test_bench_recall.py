@@ -1011,19 +1011,18 @@ def test_cli_reports_a_grading_error_at_exit_one(tmp_path, monkeypatch, capsys):
     assert "no audited copy" in capsys.readouterr().err
 
 
-def test_cli_treats_an_empty_grade_value_as_grading(tmp_path, monkeypatch, capsys):
-    """`--grade ""` asked to grade; a truthiness test sent it to the agent run.
-
-    That branch starts an agent per case — credentials and minutes — for a user
-    who requested the pure one. Pinned by asserting the grading error surfaces,
-    which only the grading branch can produce.
-    """
-    monkeypatch.setattr(_mod, "load_all_cases", lambda *_: [CASE])
-    monkeypatch.setattr(
-        _mod, "run_case", lambda *a, **k: pytest.fail("empty --grade started an agent run")
-    )
-    assert _mod.main(["--grade", ""]) == 1
-    assert "no audited copy" in capsys.readouterr().err
+@pytest.mark.parametrize("option", ["--grade", "--case", "--skill-dir", "--out"])
+def test_an_option_with_an_empty_value_starts_nothing(monkeypatch, capsys, option):
+    """`--out "$FILE"` gives one where FILE is not set. It was taken as left out: the
+    agents ran and no record was kept, `--case` ran every case, and `--grade` graded
+    the working directory."""
+    for name in ("_run_all", "_grade_dir"):
+        monkeypatch.setattr(_mod, name, lambda *_a, **_k: pytest.fail("it ran"))
+    mode = [] if option == "--grade" else ["--run"]
+    with pytest.raises(SystemExit) as stopped:
+        _mod.main([*mode, option, ""])
+    assert stopped.value.code == 2
+    assert f"argument {option}: must not be empty" in capsys.readouterr().err
 
 
 def test_cli_requires_a_mode(capsys):

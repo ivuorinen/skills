@@ -920,13 +920,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     mode.add_argument(
         "--grade",
+        action=_Given,
         metavar="DIR",
         help="grade already-audited case directories under DIR (one subdirectory per case id)",
     )
     mode.add_argument(
         "--run", action="store_true", help="invoke an agent per case, then grade what it filed"
     )
-    p.add_argument("--case", default="", help="restrict to one case id")
+    p.add_argument("--case", action=_Given, default="", help="restrict to one case id")
     p.add_argument("--agent-cmd", default=DEFAULT_AGENT_CMD, help="--run: command template")
     p.add_argument(
         "--keep", action="store_true", help="--run: keep the copies the agents worked on"
@@ -947,6 +948,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--skill-dir",
+        action=_Given,
         default="",
         metavar="DIR",
         help="--run: the skill tree to measure; substituted for {skill_dir} in --agent-cmd "
@@ -954,6 +956,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--out",
+        action=_Given,
         default="",
         metavar="PATH",
         help="--run: write the run record (JSON) to PATH, a new file",
@@ -966,6 +969,26 @@ def _parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--json", action="store_true", help="emit rows and totals as JSON")
     return p
+
+
+class _Given(argparse.Action):
+    """Stores a value that is not empty.
+
+    `--out "$FILE"` gives an empty one where FILE is not set, and that is no request to
+    go without: the agents ran, and there was no record of it. No `type=`, which
+    argparse applies to a default too.
+    """
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        if not values:
+            raise argparse.ArgumentError(self, "must not be empty")
+        setattr(namespace, self.dest, values)
 
 
 def _positive_int(raw: str) -> int:
@@ -1473,11 +1496,6 @@ def _refuse_answers(copied: Path) -> None:
 
 def _measure(args: argparse.Namespace, timeout: int) -> tuple[dict, list[dict]]:
     """The run record as it stood before any case ran, {} without `--out`, and the rows."""
-    # `is not None`, never truthiness: `--grade ""` is a request to grade,
-    # and a falsy test sends it to the agent branch instead — spending
-    # credentials and minutes per case on a run the user did not ask for.
-    # The option has no default, so it is None exactly when omitted; an
-    # empty value then fails in `_grade_dir` with the named-case error.
     if args.grade is not None:
         return {}, _grade_dir(load_all_cases(args.case), Path(args.grade))
     cases, skill = _frozen(args.case, args.skill_dir)
