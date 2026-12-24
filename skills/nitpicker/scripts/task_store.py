@@ -595,7 +595,10 @@ def edit(task: dict, session: str, changes: dict, anchors: list[dict] | None = N
     # Counted, so that one which repeats what is there changes the row too. In the second
     # of the last one it did not, and of two sessions taking a task over both were let.
     task["revision"] += 1
-    task["updated"] = now()
+    # Of a completed task it says when that was last said of it. A later run looks for what
+    # has changed since, and any other update would make an old result read as a new one.
+    if task["status"] != "completed" or "status" in changes:
+        task["updated"] = now()
 
 
 def anchors(root: Path | None, given: list[str]) -> list[dict]:

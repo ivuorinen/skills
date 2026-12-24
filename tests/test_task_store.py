@@ -801,6 +801,18 @@ def test_a_run_that_has_begun_can_finish_on_a_full_list(tmp_path, monkeypatch, h
             task_store.add(state, late.session, "step")
 
 
+@pytest.mark.parametrize("status", ["completed", "pending"])
+@pytest.mark.parametrize("change", [{"owner": "me"}, {"status": "completed"}])
+def test_updated_says_since_when_a_task_is_closed(status, change):
+    """A later run goes by it for what has changed since the result. Once it had a new
+    owner, an old one read as newer than a change that nobody had checked."""
+    old = "2026-01-01T00:00:00+00:00"
+    task = _record(status=status, updated=old)
+    task_store.edit(task, "s", change)
+    assert task["revision"] == 1
+    assert (task["updated"] == old) is (status == "completed" and "owner" in change)
+
+
 def test_a_run_that_only_read_has_no_room_on_a_full_list(tmp_path, monkeypatch):
     """Every session can read what others left open. As long as that was enough, each new
     one could add to a full list, and nobody was asked what can go."""
