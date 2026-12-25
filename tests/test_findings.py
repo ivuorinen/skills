@@ -1884,6 +1884,8 @@ def test_a_record_with_a_character_utf8_cannot_write_is_a_malformed_line(tmp_pat
     ledger = findings.ledger_path(tmp_path)
     ledger.parent.mkdir(parents=True, exist_ok=True)
     good, bad = ({**GOOD_REC, "id": f"security-aabbccd{n}", "body": "b"} for n in (1, 2))
+    ledger.write_text(json.dumps(good) + "\n", encoding="utf-8")
+    index = findings.build_index(tmp_path)
     held = "".join(json.dumps(r) + "\n" for r in (good, bad | {"title": "half \ud800"}))
     ledger.write_text(held, encoding="utf-8")
     assert [e for e in findings.validate_store(tmp_path) if "surrogates not allowed" in e]
@@ -1893,7 +1895,7 @@ def test_a_record_with_a_character_utf8_cannot_write_is_a_malformed_line(tmp_pat
     assert good["id"] in listed.out and bad["id"] not in listed.out
     assert "resolved.jsonl:2" in listed.err
     assert findings.main(["show", bad["id"], "--root", str(tmp_path)]) == 1
-    assert bad["id"] not in findings.build_index(tmp_path)
+    assert findings.build_index(tmp_path) == index, "it is counted as resolved"
     assert ledger.read_text(encoding="utf-8") == held
 
 
