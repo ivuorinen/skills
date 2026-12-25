@@ -272,6 +272,14 @@ class _Session:
             else:
                 del self.status[key]
 
+    def _refill(self, run: dict, kept: dict, fresh: dict) -> None:
+        """Leave `run` those of its steps that were `kept`, and add the `fresh` ones.
+
+        An entry the harness was sent again can be another run's step, and stays there.
+        """
+        own = [k for k in fresh if (self._holder(k) or run) is run]
+        run["tasks"] = [k for k in run["tasks"] if k in kept] + own
+
     def read_command(self, server: str, args: dict, _result: Any) -> None:
         """A command load opens a run."""
         run = {"server": server, "trackers": {server}, "command": str(args.get("command", ""))}
@@ -391,9 +399,7 @@ class _Session:
         }
         self.status |= {k: s for k, s in kept.items() if self.status.get(k) != _CLOSED} | fresh
         if run is not None:
-            # An entry the harness was sent again can be another run's step.
-            own = [k for k in fresh if (self._holder(k) or run) is run]
-            run["tasks"] = [k for k in run["tasks"] if k in kept] + own
+            self._refill(run, kept, fresh)
 
     def answered(self, server: str, tool: str, refused: bool) -> None:
         """How the list took a run's first change says where the run's steps can be.
@@ -498,6 +504,17 @@ def _blocks(lines: list[str]):
             yield from (b for b in content if isinstance(b, dict))
 
 
+def _sent(block: dict) -> tuple[str, str, dict] | None:
+    """The server, the tool and the arguments of a call that is followed here, if it is one."""
+    match = _TOOL.match(str(block.get("name", "")))
+    if match is None:
+        return None
+    tool, args = match["tool"] or match["own"], block.get("input")
+    if tool not in _HANDLERS:
+        return None
+    return match["server"] or _HARNESS, tool, args if isinstance(args, dict) else {}
+
+
 def open_steps(lines: list[str]) -> list[str]:
     """One reminder line per loaded command that is not closed.
 
@@ -508,27 +525,18 @@ def open_steps(lines: list[str]) -> list[str]:
     session = _Session()
     calls: dict[str, tuple[str, str, dict]] = {}
     for block in _blocks(lines):
-        if block.get("type") == "tool_use":
-            match = _TOOL.match(str(block.get("name", "")))
-            tool = match and (match["tool"] or match["own"])
-            if match and tool in _HANDLERS:
-                args = block.get("input")
-                calls[str(block.get("id"))] = (
-                    match["server"] or _HARNESS,
-                    tool,
-                    args if isinstance(args, dict) else {},
-                )
-        elif block.get("type") == "tool_result":
-            call = calls.pop(str(block.get("tool_use_id")), None)
-            if call:
-                server, tool, args = call
-                refused = bool(block.get("is_error"))
-                session.answered(server, tool, refused)
-                if not refused:
-                    text = _text(block.get("content"))
-                    result = _json(text)
-                    session.heard(server, result)
-                    _HANDLERS[tool](session, server, args, text if result is None else result)
+        kind = block.get("type")
+        if kind == "tool_use" and (sent := _sent(block)):
+            calls[str(block.get("id"))] = sent
+        elif kind == "tool_result" and (call := calls.pop(str(block.get("tool_use_id")), None)):
+            server, tool, args = call
+            refused = bool(block.get("is_error"))
+            session.answered(server, tool, refused)
+            if not refused:
+                text = _text(block.get("content"))
+                result = _json(text)
+                session.heard(server, result)
+                _HANDLERS[tool](session, server, args, text if result is None else result)
     return session.reminders()
 
 

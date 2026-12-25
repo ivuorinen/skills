@@ -5564,6 +5564,15 @@ def test_closure_ignores_subagent_entries(tmp_path, monkeypatch, capsys):
     assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
 
 
+def test_closure_ignores_the_servers_other_tools(tmp_path, monkeypatch, capsys):
+    """An audit files findings between its steps, and their rows have an id and a status too."""
+    t = _Transcript().read("cr").create("1")
+    t.call(f"{_NP}np_list_findings", {}, {"findings": [{"id": "1", "status": "completed"}]})
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "cr: 1 of 1 steps still open (task ids 1)" in text
+
+
 def test_closure_ignores_failed_calls(tmp_path, monkeypatch, capsys):
     """An isError create changed nothing on the server, so it seeds nothing."""
     t = _Transcript().read("cr").create("1", error=True)
