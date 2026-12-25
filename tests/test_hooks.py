@@ -5623,9 +5623,43 @@ def test_closure_a_harness_task_before_any_command_is_no_commands(tmp_path, monk
 
 
 def test_closure_reads_status_from_the_list_readback(tmp_path, monkeypatch, capsys):
-    """The readback is authoritative: a status it reports wins, a missing id was deleted."""
-    t = _Transcript().read("cr").create("1").create("2").listing({"1": "completed"})
+    """A status the readback reports wins: a subagent's calls are not in this transcript."""
+    t = _Transcript().read("cr").create("1").create("2").update("1", "completed")
+    t.listing({"1": "completed", "2": "completed"})
     assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_step_another_session_removed_is_open(tmp_path, monkeypatch, capsys):
+    """Deleting a step does not close it, whoever did. It was read as closed."""
+    t = _Transcript().read("cr").create("1").create("2").update("1", "completed")
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t.listing({"1": "completed"}))
+    assert code == "remind"
+    assert "cr: 1 of 2 steps still open (task ids 2)" in err
+
+
+def test_closure_a_closed_step_that_left_the_list_stays_closed(tmp_path, monkeypatch, capsys):
+    """The list drops a completed task after a while."""
+    t = _Transcript().read("cr").create("1").create("2").update("1", "completed")
+    t.update("2", "completed").listing({"2": "completed"})
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+@pytest.mark.parametrize("again", ["pending", "completed"])
+def test_closure_a_removed_step_that_is_seeded_again_is_the_new_one(
+    tmp_path, monkeypatch, capsys, again
+):
+    """Nothing can close the removed one any more, so the new one takes its place."""
+    t = _Transcript().read("cr").create("1").listing({}).create("2").update("2", again)
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == ("remind" if again == "pending" else None)
+    assert ("cr: 1 of 1 steps still open (task ids 2)" in err) is (again == "pending")
+
+
+def test_closure_a_second_open_step_of_the_same_name_takes_no_place(tmp_path, monkeypatch, capsys):
+    t = _Transcript().read("cr").create("1").create("2").update("2", "completed")
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "cr: 1 of 2 steps still open (task ids 1)" in err
 
 
 def test_closure_a_deleted_closed_task_stays_closed(tmp_path, monkeypatch, capsys):

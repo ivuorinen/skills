@@ -48,8 +48,8 @@ _TOOL = re.compile(
 )
 # The first change a run makes to the list is one of these.
 _FIRST_CHANGES = frozenset({"np_task_create", "np_task_update"})
-# `wiped`: an np_todo_write cleared the step, or an np_task_update deleted it,
-# before it closed. Not a server
+# `wiped`: an np_todo_write cleared the step, an np_task_update deleted it or it was
+# gone from a listing, before it closed. Not a server
 # status — this hook's own mark, so a replacement cannot erase the evidence that
 # a run left work open (audit-8bb7d98f).
 _WIPED = "wiped"
@@ -179,14 +179,16 @@ class _Session:
         return next((r for r in self.runs if key in r["tasks"]), None)
 
     def _seed(self, run: dict, key: _Key) -> None:
-        """Make `key` a step of `run`, in place of the one with its subject on another list.
+        """Make `key` a step of `run`, in place of a lost one with its subject.
 
-        A run whose server comes back with another list seeds its open steps again there.
-        Nothing can close the old ones any more, so they were reported for good. Ceiling:
-        one that this session did not make has no subject here, and is still reported.
+        Lost is one on another list, where the server came back with a new one, and one
+        that was removed. The run seeds such a step again, and nothing can close the old
+        one any more, so it was reported for good. Ceiling: one that this session did not
+        make has no subject here, and is still reported.
         """
         for i, old in enumerate(run["tasks"]):
-            if self.subject.get(old) == self.subject[key] and old[1] != key[1]:
+            lost = old[1] != key[1] or self.status.get(old) == _WIPED
+            if lost and self.subject.get(old) == self.subject[key]:
                 run["tasks"][i] = key
                 return
         run["tasks"].append(key)
@@ -299,13 +301,14 @@ class _Session:
             self.status[key] = new
 
     def task_list(self, server: str, _args: dict, result: Any) -> None:
-        """The server's whole list is authoritative: an id it no longer carries was deleted.
+        """A listed status is the task's; an open step that is not listed was removed.
 
-        Except a wiped step: the server stopped carrying it because a replacement
-        cleared it, not because it closed, so a later readback must not turn it
-        back into a closed one (audit-8bb7d98f). A listing speaks for the server's
-        current lifetime only; a task from before a restart is left as it was
-        (audit-ccbbc6bf).
+        Removing a step does not close it, whether this session did it, a replacement
+        (audit-8bb7d98f) or another session. A closed one can leave the list by its age.
+        A listing speaks for the server's current lifetime only; a task from before a
+        restart is left as it was (audit-ccbbc6bf). Ceiling: a row does not say who closed
+        it, and a subagent's calls are not read here, so a step that another session
+        closed counts as closed.
         """
         rows = _rows(result)
         if rows is None:
@@ -315,8 +318,8 @@ class _Session:
         for key in [k for k in self.status if k[0] == server and k[1] == current]:
             if key[2] in listed:
                 self.status[key] = listed[key[2]]
-            elif self.status[key] != _WIPED:
-                del self.status[key]
+            elif self.status[key] in _OPEN:
+                self.status[key] = _WIPED
 
     def todo_write(self, server: str, args: dict, result: Any) -> None:
         """A replacement clears the todo entries and answers with the whole list.
