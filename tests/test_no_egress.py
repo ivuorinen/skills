@@ -33,24 +33,27 @@ NETWORK_MODULES = frozenset(
     {"urllib.request", "http.client", "socket", "ssl", "ftplib", "smtplib", "xmlrpc.client"}
 )
 NETWORK_COMMANDS = frozenset({"curl", "wget", "nc"})
-# `os.exec*` and `os.spawn*` are families: by their beginning, in `_runs`.
-_RUNNERS = frozenset(
-    {
-        "run",
-        "Popen",
-        "call",
-        "check_call",
-        "check_output",
-        "getoutput",
-        "getstatusoutput",
-        "system",
-        "popen",
-        "startfile",
-        "posix_spawn",
-        "posix_spawnp",
-        "create_subprocess_exec",
-        "create_subprocess_shell",
-    }
+# Where each call that starts a program takes its command or the program's path, by place.
+# `os.exec*` and `os.spawn*` are families: by their beginning, in `_places`.
+_RUNNERS = {
+    "run": (0, 2),
+    "Popen": (0, 2),
+    "call": (0, 2),
+    "check_call": (0, 2),
+    "check_output": (0, 2),
+    "getoutput": (0,),
+    "getstatusoutput": (0,),
+    "system": (0,),
+    "popen": (0,),
+    "startfile": (0,),
+    "posix_spawn": (0, 1),
+    "posix_spawnp": (0, 1),
+    "create_subprocess_exec": (0,),
+    "create_subprocess_shell": (0,),
+}
+# The names those parameters have. No runner takes one of them for anything else.
+_COMMAND_KEYWORDS = frozenset(
+    {"args", "argv", "cmd", "command", "executable", "file", "filepath", "path", "program"}
 )
 
 
@@ -93,8 +96,13 @@ def _imports(node: ast.AST, aliases: dict[str, str]) -> set[str]:
     return set()
 
 
-def _runs(name: str) -> bool:
-    return name in _RUNNERS or (name.startswith(("exec", "spawn")) and name != "exec")
+def _places(name: str) -> tuple[int, ...]:
+    """Where a call of `name` takes the program it starts; nowhere when it starts none."""
+    if name.startswith("spawn"):
+        return (1, 2)  # after its mode
+    if name.startswith("exec") and name != "exec":
+        return (0, 1)
+    return _RUNNERS.get(name, ())
 
 
 def _command(value: ast.expr) -> str:
@@ -106,10 +114,12 @@ def _command(value: ast.expr) -> str:
 
 
 def _commands(node: ast.AST, aliases: dict[str, str]) -> set[str]:
-    """Every argument is looked at: the command is not the first of each, nor always by place."""
-    if not (isinstance(node, ast.Call) and _runs(_callee(node, aliases))):
+    """The network commands that `node` starts, where it is a call that starts a program."""
+    if not isinstance(node, ast.Call):
         return set()
-    given = [*node.args, *(k.value for k in node.keywords)]
+    places = _places(_callee(node, aliases))
+    given = [value for place, value in enumerate(node.args) if place in places]
+    given += [k.value for k in node.keywords if places and k.arg in _COMMAND_KEYWORDS]
     return {_command(value) for value in given} & NETWORK_COMMANDS
 
 
@@ -190,6 +200,16 @@ def test_the_store_the_ledger_and_the_packer_reach_no_network_even_through_an_im
         ("import os\nos.spawnlp(os.P_WAIT, 'wget', 'wget', 'x')\n", "wget"),
         ("import os\nos.posix_spawn('/usr/bin/nc', ['nc'], {})\n", "nc"),
         ("import asyncio\nasyncio.create_subprocess_shell('curl x')\n", "curl"),
+        ("import subprocess\nsubprocess.run(['x'], executable='/usr/bin/curl')\n", "curl"),
+        ("import subprocess\nsubprocess.Popen(['x'], -1, 'curl')\n", "curl"),
+        ("import subprocess\nsubprocess.getoutput(cmd='curl x')\n", "curl"),
+        ("import os\nos.system(command='curl x')\n", "curl"),
+        ("import os\nos.execv(path, ['curl', 'x'])\n", "curl"),
+        ("import os\nos.spawnv(os.P_WAIT, path, ['curl', 'x'])\n", "curl"),
+        ("import os\nos.posix_spawn(path, ['curl', 'x'], {})\n", "curl"),
+        ("import os\nos.execve(path='/usr/bin/curl', argv=argv, env={})\n", "curl"),
+        ("import os\nos.spawnvp(mode=os.P_WAIT, file='curl', args=args)\n", "curl"),
+        ("import asyncio\nasyncio.create_subprocess_exec(program='nc')\n", "nc"),
     ],
     ids=[
         "import",
@@ -211,6 +231,16 @@ def test_the_store_the_ledger_and_the_packer_reach_no_network_even_through_an_im
         "spawn-after-its-mode",
         "posix-spawn",
         "asyncio-shell",
+        "executable-by-keyword",
+        "executable-by-place",
+        "getoutput-by-keyword",
+        "system-by-keyword",
+        "exec-by-its-argv",
+        "spawn-by-its-argv",
+        "posix-spawn-by-its-argv",
+        "exec-by-keyword",
+        "spawn-by-keyword",
+        "asyncio-exec-by-keyword",
     ],
 )
 def test_a_planted_network_reach_is_flagged(tmp_path, source, hit):
@@ -228,7 +258,14 @@ def test_local_neighbours_of_a_network_module_are_not_flagged(tmp_path):
         "os.system('')\nprint('curl https://example.test')\nwrapper.run\n"
         # An alias stands for what it was imported as, and for nothing by its own name.
         "from tools import describe as run\nrun(['curl', 'x'])\n"
-        "subprocess.run(['git', 'curl'], cwd='src')\n",
+        "subprocess.run(['git', 'curl'], cwd='src')\n"
+        # The name of a network command where no command stands.
+        "subprocess.run(['git', 'status'], cwd='curl')\n"
+        "subprocess.run(['git'], env=['curl'], input='curl x')\n"
+        "subprocess.getoutput('git status', encoding='curl')\n"
+        "os.execl('/bin/echo', 'echo', 'curl')\n"
+        "os.spawnlp(os.P_WAIT, 'echo', 'echo', 'curl')\n"
+        "asyncio.create_subprocess_exec('echo', 'curl', 'wget')\n",
         encoding="utf-8",
     )
     assert network_reach(planted) == set()
