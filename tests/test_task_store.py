@@ -358,6 +358,20 @@ def test_a_config_git_cannot_read_is_an_error_and_not_an_answer(
     assert path is not None and task_store.locate(repo) == path
 
 
+def test_git_is_asked_for_its_errors_in_english(tmp_path, monkeypatch):
+    """One of them is told from the others by its words, and git translates them."""
+    repo, said, run = _repo(tmp_path / "repo"), [], subprocess.run
+    monkeypatch.setenv("LC_ALL", "fi_FI.UTF-8")
+
+    def noted(cmd, **given):
+        said.append(given["env"]["LC_ALL"])
+        return run(cmd, **given)
+
+    monkeypatch.setattr(task_store.subprocess, "run", noted)
+    assert task_store.locate(repo) is not None
+    assert set(said) == {"C"}
+
+
 @pytest.mark.parametrize("why", ["its owner", "its format", "it leads nowhere"])
 def test_a_repository_git_does_not_use_is_none(tmp_path, monkeypatch, why):
     """That can be so for good, in a container say. With an error there, no task could be
