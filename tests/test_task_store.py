@@ -1426,6 +1426,31 @@ def test_an_open_todo_entry_leaves_the_list_too(tmp_path):
     assert [*task_store.Store(path, "s").read()["tasks"]] == ["3", "4", "5", "6"]
 
 
+def test_a_sessions_own_open_todo_entry_stays_on_its_list(tmp_path):
+    """The session is still there, and after a week without an update its unfinished entry
+    was gone from the list it reads. Ceiling: another session cannot tell that it is there,
+    and its next write takes the entry out."""
+    path = _path(tmp_path)
+    old = (datetime.now(UTC) - task_store.RETENTION - timedelta(hours=1)).isoformat()
+    _write(
+        path,
+        [
+            _record("1", origin="todo", updated=old, session="mine"),
+            _record("2", origin="todo", updated=old, session="mine", status="completed"),
+            _record("3", origin="todo", updated=old, session="other"),
+        ],
+    )
+    mine, later = (task_store.Store(path, session) for session in ("mine", "later"))
+    for _ in range(2):
+        assert [*mine.read()["tasks"]] == ["1"]
+        with mine.transaction():
+            pass
+    assert [*later.read()["tasks"]] == []
+    with later.transaction():
+        pass
+    assert [*mine.read()["tasks"]] == []
+
+
 def test_retention_goes_through_the_links_once(tmp_path):
     """Each change runs it with the list locked. A chain of old tasks that an open one
     holds was gone through once for every pair of them, at every change."""
@@ -1451,7 +1476,7 @@ def test_retention_goes_through_the_links_once(tmp_path):
         done = {"status": "completed", "updated": old} if n < count else {}
         tasks[str(n)] = _record(str(n), **links, **done)
     state = {"list_id": "0a1b2c3d", "next_id": count + 1, "tasks": tasks}
-    task_store._prune(state)
+    task_store._prune(state, "s")
     assert len(state["tasks"]) == count
     assert len(reads) <= 2 * count
 

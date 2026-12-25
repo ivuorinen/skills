@@ -49,7 +49,8 @@ FILE_NAME = "tasks.json"
 # A completed task older than this is no longer on the list, and the next write takes it
 # out of the file. An open one is kept however old it is: it is the record of unfinished
 # work. Not so an entry of a todo list, open or not. Its session sends that list whole each
-# time, and nothing closes what it leaves when it ends. One with a link to a task that is
+# time, and nothing closes what it leaves when it ends. Until then that session keeps its
+# own open ones; another one cannot tell that it is there. One with a link to a task that is
 # kept is kept too.
 RETENTION = timedelta(days=7)
 # A list takes no change that makes it larger than this, by what `_size` says of its tasks.
@@ -489,8 +490,10 @@ def _version(task: dict) -> str:
     return hashlib.sha256(json.dumps(task, sort_keys=True).encode()).hexdigest()
 
 
-def _prune(state: State) -> None:
+def _prune(state: State, session: str) -> None:
     """Drop the completed tasks and todo entries past `RETENTION`, and change no row that stays.
+
+    An open entry that `session` made, and no other has written to, stays.
 
     `delete` takes a task's links out of the rows at their other end. Those can be
     another session's, which has not read the change and did not ask for one, so a task
@@ -501,7 +504,10 @@ def _prune(state: State) -> None:
     old = {
         tid: task
         for tid, task in state["tasks"].items()
-        if (task["status"] == "completed" or task["origin"] == "todo")
+        if (
+            task["status"] == "completed"
+            or (task["origin"] == "todo" and task["session"] != session)
+        )
         and datetime.fromisoformat(task["updated"]) < cutoff
     }
     stay = [task for tid, task in state["tasks"].items() if tid not in old]
@@ -574,7 +580,7 @@ class Store:
             state = copy.deepcopy(self._memory)
         else:
             state = self._stored(self.path, folder)
-        _prune(state)
+        _prune(state, self.session)
         return state
 
     def saw(self, task: dict) -> None:

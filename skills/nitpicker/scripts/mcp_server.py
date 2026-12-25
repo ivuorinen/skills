@@ -1769,7 +1769,8 @@ def _task_update(args: dict) -> dict:
     "Claude Code's TodoWrite replaces its list. Every other task is kept: one made with "
     "np_task_create, and an entry another session made or changed, which only "
     "np_task_update removes. An entry nobody has updated for seven days leaves the list, "
-    "open or not. While an entry to replace is linked to a task that another "
+    "open or not; an open one of this session does so only once another session writes to "
+    "the list. While an entry to replace is linked to a task that another "
     "session made or changed since np_task_get last returned it here, the call is an error "
     "and nothing is replaced. Returns the whole list, as np_task_list does; to change one "
     "item, use np_task_create and np_task_update.",
