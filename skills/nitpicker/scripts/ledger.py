@@ -12,15 +12,16 @@ Entry kinds:
     intent     location, scope         where the project states what it means to do
     candidate  lens, location, class,  a suspected defect; its `cid` is derived
                est_severity, tier      here from lens, location and class
-    verdict    cid, status [, steps,   the adjudication of a candidate
-               evidence, finding_id,
-               reason]
+    verdict    cid, status, tier       the adjudication of a candidate, and the tier
+               [, steps, evidence,     it was judged at
+               finding_id, reason]
 
 Every location and evidence anchor is `path:START-END` and is fingerprinted
 when its source can be read. The checks below run under the store lock, which
 covers the read, the check and the append:
 
     - a candidate's tier only rises (V1 < V2 < V3);
+    - a verdict judges its candidate at the tier it has now;
     - `verified` needs a fingerprinted evidence anchor;
     - `refuted` at V3 needs a fingerprinted contradicting anchor, and step 4
       recorded as `pass` or `infeasible: <reason>`;
@@ -30,8 +31,11 @@ They check an entry's shape, not its reasoning: a verdict that cites the right
 anchors for the wrong reason passes. Every read holds the stored lines to the same
 checks, so a ledger with a line that `append` would refuse is an error and no answer.
 
-A verdict counts for the tier its candidate had when it was given. One that has risen
-since is an open hypothesis again, until it is judged at the new tier.
+A verdict counts for the tier it was given at. A candidate that has risen since is an
+open hypothesis again, until it is judged at the new tier.
+
+An append answers once its whole line is on disk. What one that was interrupted left at
+the end of the file is no entry: a read leaves it out, and the next append removes it.
 
 Usage:
     ledger.py append RUN_ID --entry JSON|-  [--root DIR]
@@ -73,7 +77,7 @@ _FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "intent": (frozenset({"location", "scope"}), frozenset()),
     "candidate": (frozenset({"lens", "location", "class", "est_severity", "tier"}), frozenset()),
     "verdict": (
-        frozenset({"cid", "status"}),
+        frozenset({"cid", "status", "tier"}),
         frozenset({"steps", "evidence", "finding_id", "reason"}),
     ),
 }
@@ -211,6 +215,7 @@ def _verdict(entry: dict[str, Any], anchor: _Anchor) -> dict[str, Any]:
         "kind": "verdict",
         "cid": _text(entry, "cid"),
         "status": _choice(entry, "status", STATUSES),
+        "tier": _choice(entry, "tier", TIERS),
         "steps": _steps(entry.get("steps", {})),
         "evidence": anchor(cast("list[str]", evidence)),
     }
@@ -259,12 +264,22 @@ def _check(entry: dict[str, Any], tiers: dict[str, str]) -> None:
         _check_verdict(entry, held)
 
 
-def _check_verdict(entry: dict[str, Any], tier: str | None) -> None:
+def _check_judged(entry: dict[str, Any], tier: str | None) -> None:
+    """Refuse a verdict on no candidate, or at another tier than its candidate has now."""
     if tier is None:
         raise LedgerError(
             f"no candidate {entry['cid']} in this run: append the candidate first, "
             "and use the cid that append returns"
         )
+    if entry["tier"] != tier:
+        raise LedgerError(
+            f"candidate {entry['cid']} is at {tier}, and this verdict judges it at "
+            f"{entry['tier']}: query the candidate again and judge it at {tier}"
+        )
+
+
+def _check_verdict(entry: dict[str, Any], tier: str | None) -> None:
+    _check_judged(entry, tier)
     anchored = any(findings.parse_ref(ref)[1] for ref in entry["evidence"])
     if entry["status"] == "verified" and not anchored:
         raise LedgerError(
@@ -287,35 +302,52 @@ def _check_verdict(entry: dict[str, Any], tier: str | None) -> None:
 
 
 # ── storage ──────────────────────────────────────────────────────────────────
-def _held(path: Path) -> str:
-    """The text of the ledger at `path`; a FileNotFoundError when there is none.
+def _opener(name: str, flags: int) -> int:
+    return os.open(name, flags | findings._O_NOFOLLOW | findings._O_NONBLOCK)
+
+
+def _held(path: Path) -> bytes:
+    """What the ledger at `path` holds; b"" when there is none.
 
     A pipe would be waited on until something writes to it, so `path` is opened without
     waiting, and what was opened is looked at before it is read.
     """
-
-    def opener(name: str, flags: int) -> int:
-        return os.open(name, flags | findings._O_NOFOLLOW | findings._O_NONBLOCK)
-
-    with open(path, "rb", opener=opener) as f:
+    if not path.exists():
+        return b""
+    with open(path, "rb", opener=_opener) as f:
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             raise LedgerError(f"{path.name} is not a regular file, so it holds no run ledger")
         data = f.read(_MAX_BYTES + 1)
     if len(data) > _MAX_BYTES:
         raise LedgerError(f"{path.name} is larger than {_MAX_BYTES} bytes; start another run")
+    return data
+
+
+def _entries_end(data: bytes) -> int:
+    """Where the entries in `data` end, and what an interrupted append left begins.
+
+    An entry is written at once with the newline after it, so one that stops short is a last
+    line with no newline that begins as an object and is no JSON. One that lacks only its
+    newline is whole, and anything else there is no append's.
+    """
+    start = data.rfind(b"\n") + 1
+    if not data.startswith(b"{", start):
+        return len(data)
     try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError as e:
-        raise LedgerError(f"{path.name} is not UTF-8 text ({e.reason}); repair it first") from e
+        json.loads(data[start:])
+    except findings.NOT_JSON:
+        return start
+    return len(data)
 
 
 def _read(root: Path, path: Path) -> list[dict[str, Any]]:
     """Every entry in `path`, or [] when it does not exist yet."""
     findings._refuse_symlink(root, path)
+    data = _held(path)
     try:
-        text = _held(path)
-    except FileNotFoundError:
-        return []
+        text = data[: _entries_end(data)].decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise LedgerError(f"{path.name} is not UTF-8 text ({e.reason}); repair it first") from e
     entries: list[dict[str, Any]] = []
     tiers: dict[str, str] = {}
     # `\n` only: ensure_ascii=False leaves U+2028 raw inside a record, and
@@ -324,7 +356,7 @@ def _read(root: Path, path: Path) -> list[dict[str, Any]]:
         if not line.strip():
             continue
         try:
-            line_holds: object = json.loads(line)
+            line_holds: object = findings.parsed_line(line)
         except findings.NOT_JSON as e:
             raise LedgerError(f"{path.name} line {n} is not JSON ({e}); repair it first") from e
         try:
@@ -339,14 +371,25 @@ def _read(root: Path, path: Path) -> list[dict[str, Any]]:
     return entries
 
 
-def _require_room(path: Path, entry: dict[str, Any]) -> None:
-    """Refuse an entry that would leave more in the ledger than is read of it."""
-    held = path.stat().st_size if path.exists() else 0
-    if held + len(findings.record_bytes(entry)) > _MAX_BYTES:
+def _make_room(path: Path, entry: dict[str, Any]) -> None:
+    """Have `path` end where `entry` can begin a line, or refuse it and leave `path` alone.
+
+    What an interrupted append left is removed, and a last entry gets the newline it lacks.
+    An entry is refused that would leave more in the ledger than is read of it.
+    """
+    data = _held(path)
+    end = _entries_end(data)
+    newline = b"" if data[:end].endswith(b"\n") or not end else b"\n"
+    if end + len(newline) + len(findings.record_bytes(entry)) > _MAX_BYTES:
         raise LedgerError(
             f"{path.name} has no room for this entry: at most {_MAX_BYTES} bytes of a run are "
             "read. Nothing was stored; start another run, and record there what is still open"
         )
+    if newline or end < len(data):
+        with open(path, "rb+", opener=_opener) as f:
+            f.truncate(end)
+            f.seek(end)
+            f.write(newline)
 
 
 def append(root: Path, run_id: str, entry: object, repo: Path | None = None) -> dict[str, Any]:
@@ -363,7 +406,7 @@ def append(root: Path, run_id: str, entry: object, repo: Path | None = None) -> 
         built["cid"] = candidate_id(built["lens"], site, built["class"], base)
     with findings.store_lock(root):
         _check(built, _tiers(_read(root, path)))
-        _require_room(path, built)
+        _make_room(path, built)
         findings.append_jsonl(root, path, built)
     findings.ensure_store_gitattributes(root, _GITATTRIBUTES_BODY)
     return built
@@ -372,7 +415,8 @@ def append(root: Path, run_id: str, entry: object, repo: Path | None = None) -> 
 def read(root: Path, run_id: str) -> list[dict[str, Any]]:
     """Every entry of an existing run; a run with no ledger is an error."""
     path = ledger_file(root, run_id)
-    if not path.exists() and not path.is_symlink():
+    findings._refuse_symlink(root, path)  # before the runs there are named
+    if not path.exists():
         known = ", ".join(runs(root)) or "none"
         raise LedgerError(f"no run ledger {run_id!r} under {root}; runs here: {known}")
     return _read(root, path)

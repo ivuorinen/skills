@@ -1117,6 +1117,7 @@ def test_ledger_tools_append_query_and_summarise_one_run(tmp_path):
         "kind": "verdict",
         "cid": stored["cid"],
         "status": "refuted",
+        "tier": "V3",
         "steps": {"4": "infeasible: needs the production gateway"},
         "evidence": ["src/app.py:1"],
     }
@@ -1152,17 +1153,18 @@ def test_ledger_append_refuses_a_v3_refutation_without_step_4(tmp_path):
             },
         )["content"][0]["text"]
     )["cid"]
+    judged = {**base, "kind": "verdict", "cid": cid, "status": "refuted", "tier": "V3"}
     refused = _call(
         mod,
         "np_ledger_append",
-        {**base, "kind": "verdict", "cid": cid, "status": "refuted", "evidence": ["src/app.py:1"]},
+        {**judged, "evidence": ["src/app.py:1"]},
     )
     assert refused["isError"] is True
     assert "step 4" in refused["content"][0]["text"]
     bad_step = _call(
         mod,
         "np_ledger_append",
-        {**base, "kind": "verdict", "cid": cid, "status": "refuted", "steps": {"9": "pass"}},
+        {**judged, "steps": {"9": "pass"}},
     )
     assert bad_step["isError"] is True
     assert "unknown parameter(s): 9" in bad_step["content"][0]["text"]

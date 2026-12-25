@@ -931,7 +931,13 @@ def test_the_audited_copys_run_ledgers_are_counted_and_none_when_absent(tmp_path
     append(
         runs,
         "run-a",
-        {"kind": "verdict", "cid": cid, "status": "verified", "evidence": ["app.py:10"]},
+        {
+            "kind": "verdict",
+            "cid": cid,
+            "status": "verified",
+            "tier": "V2",
+            "evidence": ["app.py:10"],
+        },
     )
     append(runs, "run-b", candidate | {"location": "app.py:11"})
     (runs / "run-c.jsonl").write_text("{torn\n", encoding="utf-8")

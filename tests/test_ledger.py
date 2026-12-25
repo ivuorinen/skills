@@ -43,7 +43,9 @@ def _candidate(runs: Path, run: str = "r1", **over) -> dict:
 
 
 def _verdict(runs: Path, cid: str, run: str = "r1", **over) -> dict:
-    return ledger.append(runs, run, {"kind": "verdict", "cid": cid, **over})
+    """A verdict at the tier its candidate has now, unless `over` names another."""
+    now = {} if "tier" in over else {"tier": ledger._tiers(ledger.read(runs, run))[cid]}
+    return ledger.append(runs, run, {"kind": "verdict", "cid": cid} | now | over)
 
 
 def _found(runs: Path, **filters) -> list[dict]:
@@ -84,6 +86,21 @@ def test_a_symlinked_ledger_file_is_refused_and_its_target_untouched(tmp_path):
     with pytest.raises(ledger.findings.FindingError, match="symlink"):
         ledger.read(runs, "r1")
     assert outside.read_text(encoding="utf-8") == ""
+
+
+def test_a_run_that_is_not_there_names_nothing_behind_a_link(tmp_path):
+    """The error for a missing run lists the runs there are, and it listed the names in the
+    directory that a committed link pointed at."""
+    _, runs = _repo(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "private-name.jsonl").write_text("", encoding="utf-8")
+    runs.parent.mkdir(parents=True)
+    runs.symlink_to(outside)
+    for use in (ledger.read, ledger.summary, ledger.query):
+        with pytest.raises(ledger.findings.FindingError, match="symlink") as raised:
+            use(runs, "absent")
+        assert "private-name" not in str(raised.value)
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
@@ -139,8 +156,18 @@ def test_an_entry_that_would_end_the_reading_of_its_ledger_is_refused(tmp_path, 
         (b"[" * 1_000 + b"]" * 1_000, "line 1 is not JSON"),
         (b"1" * 4301, "line 1 is not JSON"),
         (b"\xff\n", "is not UTF-8 text"),
+        (b"\xff", "is not UTF-8 text"),
+        (b"not a ledger", "line 1 is not JSON"),
+        (b'{"kind": "int\n', "line 1 is not JSON"),
     ],
-    ids=["nested-too-deep", "a-number-too-long", "undecodable"],
+    ids=[
+        "nested-too-deep",
+        "a-number-too-long",
+        "undecodable",
+        "undecodable-and-not-ended",
+        "another-text-not-ended",
+        "half-an-entry-that-is-ended",
+    ],
 )
 @pytest.mark.usefixtures("json_on_a_small_stack")
 def test_a_ledger_that_cannot_be_parsed_is_an_error_and_is_left_alone(tmp_path, held, said):
@@ -205,6 +232,76 @@ def test_a_line_that_is_not_json_stops_the_read_naming_the_line(tmp_path):
         ledger.read(runs, "r1")
 
 
+_NOT_ASCII = {
+    "kind": "intent",
+    "location": "src/app.py:1",
+    "scope": "p\u00e4\u00e4sy \u2028 \U0001f512",
+}
+
+
+@pytest.mark.parametrize("left", [1, 2, 0.3, 0.5, 0.7, -3, -2])
+def test_what_an_interrupted_append_left_is_no_entry_and_the_next_append_removes_it(tmp_path, left):
+    """An append answers once its line and the newline after it are on disk. A line that
+    stops short was never answered for, and it ended every use of the run."""
+    _, runs = _repo(tmp_path)
+    _candidate(runs)
+    path = runs / "r1.jsonl"
+    one = path.read_bytes()
+    ledger.append(runs, "r1", _NOT_ASCII)
+    both = path.read_bytes()
+    line = both[len(one) :]
+    size = left if isinstance(left, int) else int(len(line) * left)
+    path.write_bytes(both + line[:size])
+    assert [e["kind"] for e in ledger.read(runs, "r1")] == ["candidate", "intent"]
+    assert ledger.summary(runs, "r1")["entries"] == 2
+    assert path.read_bytes() == both + line[:size], "a read changes nothing"
+    ledger.append(runs, "r1", _NOT_ASCII)
+    assert path.read_bytes() == both + line
+
+
+def test_a_cut_inside_a_character_is_a_cut_like_any_other(tmp_path):
+    _, runs = _repo(tmp_path)
+    ledger.append(runs, "r1", _NOT_ASCII)
+    path = runs / "r1.jsonl"
+    line = path.read_bytes()
+    inside = line.index("\u00e4".encode()) + 1
+    path.write_bytes(line[:inside])
+    assert ledger.read(runs, "r1") == []
+    ledger.append(runs, "r1", _NOT_ASCII)
+    assert path.read_bytes() == line
+
+
+def test_a_whole_entry_that_only_lacks_its_newline_is_kept(tmp_path):
+    """An editor that strips the last newline has taken no entry away."""
+    _, runs = _repo(tmp_path)
+    _candidate(runs)
+    path = runs / "r1.jsonl"
+    line = path.read_bytes()
+    path.write_bytes(line.rstrip(b"\n"))
+    assert len(ledger.read(runs, "r1")) == 1
+    assert path.read_bytes() == line.rstrip(b"\n")
+    _candidate(runs)
+    assert path.read_bytes() == line * 2
+
+
+def test_the_room_in_a_ledger_is_counted_from_where_its_last_entry_ends(tmp_path, monkeypatch):
+    _, runs = _repo(tmp_path)
+    _candidate(runs)
+    path = runs / "r1.jsonl"
+    line = path.read_bytes()
+    monkeypatch.setattr(ledger, "_MAX_BYTES", 2 * len(line) - 1)
+    for held in (line, line.rstrip(b"\n"), line + line[:20]):
+        path.write_bytes(held)
+        with pytest.raises(ledger.LedgerError, match="has no room"):
+            _candidate(runs)
+        assert path.read_bytes() == held
+    monkeypatch.setattr(ledger, "_MAX_BYTES", 2 * len(line))
+    for held in (line, line.rstrip(b"\n"), line + line[:20]):
+        path.write_bytes(held)
+        _candidate(runs)
+        assert path.read_bytes() == line * 2
+
+
 _STORED = {
     "kind": "candidate",
     "cid": "c1",
@@ -214,7 +311,14 @@ _STORED = {
     "est_severity": "high",
     "tier": "V3",
 }
-_JUDGED = {"kind": "verdict", "cid": "c1", "status": "unverified", "steps": {}, "evidence": []}
+_JUDGED = {
+    "kind": "verdict",
+    "cid": "c1",
+    "status": "unverified",
+    "tier": "V3",
+    "steps": {},
+    "evidence": [],
+}
 
 
 @pytest.mark.parametrize(
@@ -222,11 +326,13 @@ _JUDGED = {"kind": "verdict", "cid": "c1", "status": "unverified", "steps": {}, 
     [
         ([], "must be a JSON object"),
         ({"kind": "rumour"}, "kind must be one of"),
-        ({"kind": "verdict", "evidence": 1}, "missing cid, status"),
+        ({"kind": "verdict", "evidence": 1}, "missing cid, status, tier"),
         (_JUDGED | {"evidence": 1}, "evidence must be a list"),
         (_JUDGED | {"evidence": ["nowhere"]}, "is not path:START-END"),
         (_JUDGED | {"steps": {"9": "pass"}}, "steps keys are"),
         (_JUDGED | {"cid": "orphan"}, "no candidate orphan in this run"),
+        (_JUDGED | {"tier": "V1"}, "is at V3, and this verdict judges it at V1"),
+        ({k: v for k, v in _JUDGED.items() if k != "tier"}, "missing tier"),
         (_JUDGED | {"status": "verified"}, "'verified' needs an evidence anchor"),
         (_JUDGED | {"status": "refuted"}, "V3 refutation needs its contradicting anchor"),
         (_STORED | {"tier": "V9"}, "tier must be one of"),
@@ -242,6 +348,8 @@ _JUDGED = {"kind": "verdict", "cid": "c1", "status": "unverified", "steps": {}, 
         "evidence-that-is-no-anchor",
         "no-such-step",
         "verdict-on-no-candidate",
+        "verdict-at-another-tier",
+        "verdict-at-no-tier",
         "verified-on-nothing",
         "refuted-on-nothing",
         "no-such-tier",
@@ -283,6 +391,24 @@ def test_a_run_that_append_wrote_reads_back_as_it_was_stored(tmp_path):
         )
     )
     assert ledger.read(runs, "r1") == stored
+
+
+@pytest.mark.parametrize(
+    "over", [{"scope": "a \ud800"}, {"scope": "\udfff"}, {"location": "\ud800:1"}]
+)
+def test_a_stored_character_utf8_cannot_write_is_refused_naming_the_line(tmp_path, capsys, over):
+    """JSON can name half of a pair. It was read, and to print it ended in a traceback."""
+    _, runs = _repo(tmp_path)
+    path = _planted(
+        runs, _STORED, {"kind": "intent", "location": "src/app.py:1", "scope": "x"} | over
+    )
+    held = path.read_bytes()
+    for command in ("query", "summary"):
+        code, out, err = _cli(capsys, command, "r1", "--root", str(runs))
+        assert (code, out) == (1, "") and "line 2 " in err and "surrogates not allowed" in err
+    with pytest.raises(ledger.LedgerError, match="line 2 "):
+        _candidate(runs)
+    assert path.read_bytes() == held
 
 
 def test_text_an_older_copy_stored_unmasked_is_masked_when_it_is_read(tmp_path):
@@ -327,24 +453,62 @@ def test_anchors_resolve_against_the_repository_holding_the_runs_dir(tmp_path):
             "scope must be a non-empty",
         ),
         ({"kind": "intent", "location": "the CI pipeline", "scope": "x"}, "path:LINE"),
-        ({"kind": "verdict", "cid": "c", "status": "maybe"}, "status must be one of"),
+        ({"kind": "verdict", "cid": "c", "status": "maybe", "tier": "V1"}, "status must be one of"),
+        ({"kind": "verdict", "cid": "c", "status": "verified"}, "missing tier"),
         (
-            {"kind": "verdict", "cid": "c", "status": "verified", "evidence": "a.py:1"},
+            {"kind": "verdict", "cid": "c", "status": "verified", "tier": "V4"},
+            "tier must be one of",
+        ),
+        (
+            {
+                "kind": "verdict",
+                "cid": "c",
+                "status": "verified",
+                "tier": "V1",
+                "evidence": "a.py:1",
+            },
             "evidence must",
         ),
-        ({"kind": "verdict", "cid": "c", "status": "verified", "evidence": [1]}, "evidence must"),
-        ({"kind": "verdict", "cid": "c", "status": "verified", "steps": ["pass"]}, "steps must"),
         (
-            {"kind": "verdict", "cid": "c", "status": "verified", "steps": {"7": "pass"}},
+            {"kind": "verdict", "cid": "c", "status": "verified", "tier": "V1", "evidence": [1]},
+            "evidence must",
+        ),
+        (
+            {"kind": "verdict", "cid": "c", "status": "verified", "tier": "V1", "steps": ["pass"]},
+            "steps must",
+        ),
+        (
+            {
+                "kind": "verdict",
+                "cid": "c",
+                "status": "verified",
+                "tier": "V1",
+                "steps": {"7": "pass"},
+            },
             "steps keys",
         ),
-        ({"kind": "verdict", "cid": "c", "status": "verified", "steps": {"1": 1}}, "step 1 must"),
         (
-            {"kind": "verdict", "cid": "c", "status": "verified", "steps": {"4": "infeasible: "}},
+            {"kind": "verdict", "cid": "c", "status": "verified", "tier": "V1", "steps": {"1": 1}},
+            "step 1 must",
+        ),
+        (
+            {
+                "kind": "verdict",
+                "cid": "c",
+                "status": "verified",
+                "tier": "V1",
+                "steps": {"4": "infeasible: "},
+            },
             "step 4",
         ),
         (
-            {"kind": "verdict", "cid": "c", "status": "verified", "steps": {"2": "ok"}},
+            {
+                "kind": "verdict",
+                "cid": "c",
+                "status": "verified",
+                "tier": "V1",
+                "steps": {"2": "ok"},
+            },
             "step 2 must",
         ),
     ],
@@ -356,6 +520,8 @@ def test_anchors_resolve_against_the_repository_holding_the_runs_dir(tmp_path):
         "blank-text",
         "not-a-coordinate",
         "unknown-status",
+        "verdict-with-no-tier",
+        "verdict-with-an-unknown-tier",
         "evidence-a-string",
         "evidence-not-strings",
         "steps-not-an-object",
@@ -438,7 +604,7 @@ def test_a_verdict_needs_its_candidate_in_the_same_run(tmp_path):
     _, runs = _repo(tmp_path)
     cid = _candidate(runs, "r1")["cid"]
     with pytest.raises(ledger.LedgerError, match="no candidate"):
-        _verdict(runs, cid, run="r2", status="unverified")
+        _verdict(runs, cid, run="r2", status="unverified", tier="V3")
     _verdict(runs, cid, status="unverified")
 
 
@@ -492,6 +658,24 @@ def test_the_tier_a_refutation_is_judged_at_is_the_candidates_highest(tmp_path):
     _candidate(runs, tier="V3")
     with pytest.raises(ledger.LedgerError, match="step 4"):
         _verdict(runs, cid, status="refuted", evidence=["src/app.py:2"])
+
+
+@pytest.mark.parametrize(("now", "judged"), [("V3", "V1"), ("V2", "V1"), ("V1", "V2")])
+@pytest.mark.parametrize("status", ["refuted", "unverified", "verified"])
+def test_a_verdict_is_refused_where_its_candidate_is_at_another_tier(tmp_path, now, judged, status):
+    """One lens judged a candidate at V1 while another raised it, and the late V1 verdict
+    closed it at the new tier, which nobody had judged it at."""
+    _, runs = _repo(tmp_path)
+    cid = _candidate(runs, tier="V1")["cid"]
+    _candidate(runs, tier=now)
+    given = {"status": status, "steps": {"4": "pass"}, "evidence": ["src/app.py:2"]}
+    held = (runs / "r1.jsonl").read_bytes()
+    with pytest.raises(ledger.LedgerError, match=f"is at {now}, and this verdict judges it at"):
+        _verdict(runs, cid, tier=judged, **given)
+    assert (runs / "r1.jsonl").read_bytes() == held
+    assert [h["cid"] for h in ledger.summary(runs, "r1")["open_hypotheses"]] == [cid]
+    assert _verdict(runs, cid, tier=now, **given)["tier"] == now
+    assert ledger.summary(runs, "r1")["open_hypotheses"] == []
 
 
 @pytest.mark.parametrize("status", ["refuted", "unverified", "verified"])
@@ -622,7 +806,7 @@ def test_the_cli_appends_queries_and_summarises(tmp_path, capsys, monkeypatch):
     code, out, _ = _cli(capsys, "append", "r1", "--root", str(runs), "--entry", json.dumps(entry))
     assert code == 0
     cid = json.loads(out)["cid"]
-    verdict = {"kind": "verdict", "cid": cid, "status": "unverified"}
+    verdict = {"kind": "verdict", "cid": cid, "status": "unverified", "tier": "V2"}
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(verdict)))
     assert _cli(capsys, "append", "r1", "--root", str(runs), "--entry", "-")[0] == 0
     code, out, _ = _cli(capsys, "query", "r1", "--root", str(runs), "--kind", "verdict")
@@ -660,7 +844,7 @@ def test_the_cli_exit_codes(tmp_path, capsys):
     code, out, err = _cli(capsys, "append", "r1", "--root", str(runs), "--entry", "{oops")
     assert (code, out) == (2, "")
     assert "--entry must be a JSON object" in err
-    refused = json.dumps({"kind": "verdict", "cid": "c", "status": "unverified"})
+    refused = json.dumps({"kind": "verdict", "cid": "c", "status": "unverified", "tier": "V1"})
     code, out, err = _cli(capsys, "append", "r1", "--root", str(runs), "--entry", refused)
     assert (code, out) == (1, "")
     assert "no candidate c" in err
