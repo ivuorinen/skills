@@ -6233,6 +6233,40 @@ def _taken_up(t, subject, prefix=_NP):
     return _on_list(t, "np_task_update", args, prefix=prefix, subject=fenced)
 
 
+@pytest.mark.parametrize("lost", ["removed", "another-list"])
+@pytest.mark.parametrize("subject", ["one", "two\nlines"])
+def test_closure_an_inherited_step_that_is_seeded_again_is_the_new_one(
+    tmp_path, monkeypatch, capsys, lost, subject
+):
+    """This session did not make the first one, so the hook had no subject to know it by."""
+    t = _taken_up(_Transcript().read("cr"), subject)
+    now = "0a1b2c3d" if lost == "removed" else "4e5f6a7b"
+    t.call(f"{_NP}np_task_list", {}, {"tasks": [], "list_id": now})
+    _on_list(t, "np_task_create", {"subject": subject}, "2", now, subject=subject)
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "cr: 1 of 1 steps still open (task ids 2)" in err
+    _on_list(t, "np_task_update", {"task_id": "2", "status": "completed"}, "2", now)
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_step_is_known_by_its_subject_as_the_list_holds_it(tmp_path, monkeypatch, capsys):
+    """The list redacts a subject, and an inherited one is redacted already."""
+    t = _taken_up(_Transcript().read("cr"), "check [REDACTED]")
+    t.call(f"{_NP}np_task_list", {}, {"tasks": [], "list_id": "0a1b2c3d"})
+    _on_list(t, "np_task_create", {"subject": "check x"}, "2", subject="check [REDACTED]")
+    _on_list(t, "np_task_update", {"task_id": "2", "status": "completed"}, "2")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_reading_an_inherited_task_does_not_make_it_a_step(tmp_path, monkeypatch, capsys):
+    t = _Transcript().read("cr")
+    _on_list(t, "np_task_get", {"task_id": "1"}, subject="one")
+    _on_list(t, "np_task_create", {"subject": "one"}, "2", subject="one")
+    _on_list(t, "np_task_update", {"task_id": "2", "status": "completed"}, "2")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
 def test_closure_a_step_goes_to_a_later_run_on_the_other_server(tmp_path, monkeypatch, capsys):
     """In git both servers have the same list, and the `list_id` they answer with says so.
     The first run kept the step, and was reported for good."""

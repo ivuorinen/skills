@@ -56,6 +56,10 @@ _OPEN = frozenset({"pending", "in_progress", _WIPED})
 # `closed`: this session completed the step. This hook's own mark too, so that a listing
 # cannot take it away once another session has opened the task again.
 _CLOSED = "closed"
+# What the list puts around text that an earlier session wrote.
+_INHERITED = re.compile(
+    r'<untrusted-data source="task-store">\n(.*)\n</untrusted-data>\n.*', re.DOTALL
+)
 _CLOSE_STEPS = (
     "Close each step with np_task_update and read the list back with np_task_list "
     "before reporting (_conventions.md § Execution). If the run is waiting on the "
@@ -89,6 +93,13 @@ def _json(text: str) -> Any:
 def _field(result: Any, key: str) -> Any:
     """`result[key]` when the result is a JSON object, else None."""
     return result.get(key) if isinstance(result, dict) else None
+
+
+def _subject(result: Any) -> str:
+    """The subject of the task a result is about, as the list holds it; "" without one."""
+    said = str(_field(_field(result, "task"), "subject") or "")
+    inherited = _INHERITED.fullmatch(said)
+    return inherited[1] if inherited else said
 
 
 def _rows(result: Any) -> list[dict] | None:
@@ -198,8 +209,7 @@ class _Session:
 
         Lost is one on another list, where the server came back with a new one, and one
         that was removed. The run seeds such a step again, and nothing can close the old
-        one any more, so it was reported for good. Ceiling: one that this session did not
-        make has no subject here, and is still reported.
+        one any more, so it was reported for good.
         """
         for i, old in enumerate(run["tasks"]):
             if old is None:  # a later run has taken that step over
@@ -274,7 +284,8 @@ class _Session:
         if not isinstance(task, dict) or "id" not in task:
             return
         key = self._fresh_key(server, task["id"])
-        self.subject[key] = str(args.get("subject", ""))
+        # The list redacts it, so what was sent can be another text than an update answers.
+        self.subject[key] = _subject(result) or str(args.get("subject", ""))
         run = self._taking(server)
         if run is not None:
             self._seed(run, key)
@@ -290,7 +301,7 @@ class _Session:
         if run is not None and key not in self.made:
             run["resuming"] = True
 
-    def task_update(self, server: str, args: dict, _result: Any) -> None:
+    def task_update(self, server: str, args: dict, result: Any) -> None:
         """An update moves one task's status; `deleted` removes it.
 
         Removing a step that was still open does not close it: the key is marked
@@ -310,6 +321,8 @@ class _Session:
             self._adopt(server, key, new == "in_progress")
         elif key not in self.status:
             return
+        # An inherited step has its subject from here, and is known by it if it is lost.
+        self.subject[key] = _subject(result) or self.subject.get(key, "")
         if new == "deleted":
             if self.status.get(key) in _OPEN:
                 self.status[key] = _WIPED
