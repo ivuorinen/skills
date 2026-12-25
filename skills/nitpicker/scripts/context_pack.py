@@ -693,8 +693,8 @@ _MAKE_RULE = re.compile(
 # A line goes on in the next one after an odd number of backslashes, not after an even one.
 _MAKE_CONTINUED = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
 # The lines that open and close a block. After a tab, make takes one for a recipe's where
-# a rule is open, and that can depend on the branches it took before. `_make_lines` and
-# `_make_targets` say what each does then.
+# a rule is open, and that can depend on the branches it took before. `_outside_defines`
+# and `_outside_conditionals` say what each does then.
 _MAKE_DEFINE = re.compile(r"[ \t]*(?:(?:override|export|private)[ \t]+)*define(?=[ \t]|$)")
 _MAKE_ENDEF = re.compile(r"(?: [ \t]*)?endef(?:[ \t]+#|[ \t]*$)")
 # A line in a `define` that nests or ends it only in a branch make takes, or only in one
@@ -702,6 +702,8 @@ _MAKE_ENDEF = re.compile(r"(?: [ \t]*)?endef(?:[ \t]+#|[ \t]*$)")
 _MAKE_UNCLEAR = re.compile(r"[ \t]*(?:define|endef)(?=[ \t#]|$)")
 _MAKE_IF = re.compile(r"[ \t]*if(?:n?eq|n?def)(?=[ \t(]|$)")
 _MAKE_ENDIF = re.compile(r"[ \t]*endif[ \t]*(?:#|$)")
+# A line that is an error where no block is open.
+_MAKE_STRAY = re.compile(r"(?: [ \t]*)?(?:else|endif|endef)(?=[ \t#]|$)")
 # A line that can begin a rule: any but a blank one, a comment and one after a tab.
 _MAKE_BEGINS = re.compile(r"(?!\t)\s*[^\s#]")
 
@@ -797,13 +799,14 @@ def _npm_scripts(text: str) -> list[str]:
     return [n for n in _NPM_NAMES if isinstance(run := scripts.get(n), str) and run.strip()]
 
 
-def _make_lines(text: str) -> list[str]:
-    """The lines outside every `define`.
+def _outside_defines(text: str) -> list[str]:
+    """The lines of a Makefile outside every `define`.
 
     Where it cannot be told which those are, the file counts as one that does not parse:
     it sets the prefix of a recipe's lines, it has a `define` after a tab, which can be a
     recipe's line, or it has a line that ends or nests a `define` only in a branch that
-    make takes, or only in one that it does not.
+    make takes, or only in one that it does not. So does one that leaves a `define` open:
+    make refuses it.
     """
     if ".RECIPEPREFIX" in text:
         raise ValueError("the Makefile sets .RECIPEPREFIX")
@@ -820,33 +823,49 @@ def _make_lines(text: str) -> list[str]:
                 raise ValueError("a define can be a recipe's line")
         else:
             lines.append(line)
+    if defining:
+        raise ValueError("a define has no end")
     return lines
 
 
-def _make_targets(text: str) -> list[str]:
-    """The targets of the rules outside every `define` and every conditional.
+def _outside_conditionals(lines: list[str]) -> list[str]:
+    """Those of `lines` outside every conditional.
 
-    make is not run, so which branch it takes is not known, and a target it does not have
-    is not reported. For that, `open_ifs` is never less than what make has open: an `if`
-    after a tab always counts, although it can be a recipe's line, and an `endif` after a
-    tab closes only such an `if` with no line in between that can begin a rule. Those two
-    are both a recipe's lines or neither is.
+    make is not run, so which branch it takes is not known, and a line that it can skip is
+    left out. For that, `open_ifs` is never less than what make has open: an `if` after a
+    tab always counts, although it can be a recipe's line, and an `endif` after a tab
+    closes only such an `if` with no line in between that can begin a rule. Those two are
+    both a recipe's lines or neither is.
+
+    Where one is left open, or a line ends or continues a block that is not there, make
+    refuses the file or its lines cannot be told apart, and it counts as one that does not
+    parse.
     """
-    declared: set[str] = set()
+    outside: list[str] = []
     open_ifs = after_tab = 0
-    for line in _make_lines(text):
+    for line in lines:
         tab = line.startswith("\t")
         if _MAKE_BEGINS.match(line):
             after_tab = 0
         if _MAKE_IF.match(line):
             open_ifs += 1
             after_tab += tab
-        elif _MAKE_ENDIF.match(line):
-            closes = after_tab if tab else open_ifs
-            open_ifs -= bool(closes)
+        elif not open_ifs:
+            if _MAKE_STRAY.match(line):
+                raise ValueError("a line ends or continues a block that is not there")
+            outside.append(line)
+        elif _MAKE_ENDIF.match(line) and (after_tab or not tab):
+            open_ifs -= 1
             after_tab -= bool(after_tab)
-        elif not open_ifs and (rule := _MAKE_RULE.match(line)):
-            declared.update(rule[1].split())
+    if open_ifs:
+        raise ValueError("a conditional has no end")
+    return outside
+
+
+def _make_targets(text: str) -> list[str]:
+    """The formatting targets that make has whatever branches it takes."""
+    rules = map(_MAKE_RULE.match, _outside_conditionals(_outside_defines(text)))
+    declared = {name for rule in rules if rule for name in rule[1].split()}
     return [n for n in _MAKE_NAMES if n in declared]
 
 

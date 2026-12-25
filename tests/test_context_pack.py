@@ -1399,8 +1399,10 @@ def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
         "all:\n\tifdef CI\nfmt:\n\tx\n",
         "all:\n\tendif\nifdef CI\nfmt:\n\tx\nendif\n",
         "all:\nifeq (0,1)\n\tendif\nfmt:\n\tx\nendif\n",
-        "X = 1\n\tifndef NOPE\nbuild:\n\tendif\nelse\nfmt:\n\tx\nendif\n",
-        "ifdef NOPE\nendif = 1\nfmt:\n\tx\nendif\n",
+        "all:\nifeq (0,1)\n\tendif\nfmt:\n\tx\n\tifdef Z\nendif\n",
+        "all:\nifdef NOPE\n\tifdef Y\n\tendif\n\tendif\nfmt:\n\tx\n\tifdef Z\nendif\n",
+        "\tifndef NOPE\nbuild:\n\tendif\n\tifdef Y\nelse\n\tendif\nfmt:\n\tx\n\tifdef Z\nendif\n",
+        "all:\nifdef NOPE\nendif = 1\nfmt:\n\tx\n\tifdef Z\nendif\n",
         "X = a\\\\\nifdef NOPE\nfmt:\n\tx\nendif\n",
         "X = a\\\\\\\nfmt: b\n",
         "export fmt: x\n",
@@ -1429,6 +1431,8 @@ def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
         "conditional-text-in-a-recipe",
         "conditional-after-a-recipe-with-its-end",
         "end-of-a-conditional-in-a-recipe",
+        "end-and-start-of-a-conditional-in-a-recipe",
+        "second-end-of-a-conditional-in-a-recipe",
         "end-in-the-recipe-of-a-rule-in-the-conditional",
         "variable-named-endif",
         "conditional-after-two-backslashes",
@@ -1442,7 +1446,11 @@ def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
 )
 def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
     """`make fmt` has no rule to run for any of these, or none that is known without
-    running make."""
+    running make.
+
+    An `ifdef Z` in a recipe is text too. It makes up for an `endif` that a wrong reading
+    took for a directive: without it the blocks would not balance, which is seen as well.
+    """
     root = _repo(tmp_path, {"Makefile": makefile + "all:\n\techo\n", "go.mod": "module x\n"})
     assert _formatters(root) == [_row("go.mod", "formatter", "gofmt -w")]
 
@@ -1468,6 +1476,7 @@ def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
         "X = a\\\\\nfmt:\n\tx\n",
         "define-docs:\n\tx\nifdef-docs:\n\tx\nfmt:\n\tx\n",
         "export-docs include fmt:\n\tx\n",
+        "else: endif\nendif:\n\tx\nfmt:\n\tx\n",
     ],
     ids=[
         "double-colon",
@@ -1488,6 +1497,7 @@ def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
         "after-two-backslashes",
         "words-in-a-target",
         "directives-names-in-targets",
+        "targets-named-like-the-end-of-a-block",
     ],
 )
 def test_a_make_rule_is_found_whatever_is_around_it(tmp_path, makefile):
@@ -1548,10 +1558,15 @@ def test_a_root_that_cannot_be_listed_has_no_makefile(tmp_path, monkeypatch):
     "makefile",
     [
         ".RECIPEPREFIX = .\nbuild:\n.echo fmt: x\n",
-        "all:\n\tdefine V\nifdef NOPE\nendef\nfmt:\n\tx\nendif\n",
+        "all:\n\tdefine V\nifdef NOPE\nendef\nfmt:\n\tx\n\tifdef Z\nendif\n",
         "ifdef NOPE\ndefine V\n\tendef\nifdef Z\nendef\nendif\nfmt:\n\tx\nendif\n",
         "ifdef NOPE\ndefine V\nendef#\nifdef Z\nendef\nendif\nfmt:\n\tx\nendif\n",
         "ifdef NOPE\ndefine V\ndefine W\nendef\nifdef Z\nendef\nendif\nfmt:\n\tx\nendif\n",
+        "fmt:\n\tx\ndefine V\nvalue\n",
+        "fmt:\n\tx\nifdef CI\nX = 1\n",
+        "fmt:\n\tx\nendef\n",
+        "fmt:\n\tx\n  endif # CI\n",
+        "ifdef CI\nendif\nelse\nfmt:\n\tx\n",
     ],
     ids=[
         "its-own-recipe-prefix",
@@ -1559,11 +1574,16 @@ def test_a_root_that_cannot_be_listed_has_no_makefile(tmp_path, monkeypatch):
         "endef-after-a-tab",
         "endef-with-a-comment-at-once",
         "define-in-a-define",
+        "define-without-its-end",
+        "conditional-without-its-end",
+        "endef-of-nothing",
+        "endif-of-nothing",
+        "else-of-nothing",
     ],
 )
-def test_a_makefile_whose_lines_cannot_be_told_apart_is_named_not_read(tmp_path, makefile):
-    """What a line is there depends on what make has read before it. make has no `fmt` in
-    any of these."""
+def test_a_makefile_whose_blocks_cannot_be_followed_is_named_not_read(tmp_path, makefile):
+    """What a line is there depends on what make has read before it, or make refuses the
+    file. It runs no `fmt` in any of these."""
     root = _repo(tmp_path, {"Makefile": makefile, "go.mod": "module x\n"})
     pack = cp.build(root=root, goal="", mode="inventory")
     assert pack["formatters"] == [_row("go.mod", "formatter", "gofmt -w")]
