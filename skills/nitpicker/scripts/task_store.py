@@ -21,6 +21,11 @@ it stays with one list where the path comes to lead to another. A file this modu
 cannot read as a list it wrote is an error naming it: it is never overwritten or
 emptied, because the tasks in it may be the only record of where an interrupted run
 stopped.
+
+Every session on a project runs as the same user, who can write this file too. So what is
+refused here keeps one session from undoing another's work by mistake: that a task was read,
+which list was meant, that a run had time to see a closed task. It cannot tell whether the
+user allowed a change, and does not stop a session that sets out to make one.
 """
 
 import contextlib
@@ -50,8 +55,8 @@ FILE_NAME = "tasks.json"
 # out of the file. An open one is kept however old it is: it is the record of unfinished
 # work. Not so an entry of a todo list, open or not. Its session sends that list whole each
 # time, and nothing closes what it leaves when it ends. Until then that session keeps its
-# own open ones; another one cannot tell that it is there. One with a link to a task that is
-# kept is kept too.
+# own open ones; another one cannot tell that it is there. A completed task with a link to one
+# that is kept is kept too.
 RETENTION = timedelta(days=7)
 # How long a completed task that another session has written to stays before a call can delete
 # it. Nothing brings it back after that, so this is the time its run has to see that it was
@@ -123,8 +128,7 @@ _LIST_ID_RE = re.compile(r"[0-9a-f]{8}")
 # stored, and fenced when a process other than its author reads it back. `authors`
 # holds the session that wrote each one, apart from `session`: a status change is no
 # evidence about text it did not touch. `session` is the only one to have updated the
-# task, and empty once a second one has: `np_todo_write` replaces the entries it names. A
-# link from another task is an update of a task, and not of a todo entry.
+# task, and empty once a second one has.
 TEXT_FIELDS = ("subject", "description", "active_form", "owner", "metadata")
 # What `authors` names a session for: every text field, and the anchor paths.
 AUTHORED = (*TEXT_FIELDS, "anchors")
@@ -613,9 +617,7 @@ class Store:
         said: dict[str, str] = {}
         left: float = _LISTING_BYTES
         for task in sorted(tasks, key=self.seen, reverse=True):
-            # A link another session gave a todo entry of this one leaves its `session`.
-            own = self.session if self.seen(task) else ""
-            said[task["id"]], left = _checked(task, root, own, left)
+            said[task["id"]], left = _checked(task, root, self.session, left)
         return said
 
     def _lock(self, folder: int | None) -> contextlib.AbstractContextManager:
@@ -637,8 +639,7 @@ class Store:
 
         Every row that changed here and that another session made or updated loses its
         `session`. They are found by comparing, since a link and a deletion both write to
-        rows no caller named. A todo entry keeps it where only its links changed: without
-        it the entry is not replaced by the next list its session sends, which has it again.
+        rows no caller named.
 
         A change that makes the list larger, where it is then over `_LIST_BYTES`, is a
         TaskStoreError, and nothing of it is stored. That holds for every session alike. What
@@ -651,16 +652,9 @@ class Store:
                 _size(state),
             )
             unseen = {tid for tid, version in before.items() if self._seen.get(tid) != version}
-            entries = {
-                tid: task["revision"]
-                for tid, task in state["tasks"].items()
-                if task["origin"] == "todo"
-            }
             yield state
             for tid, task in state["tasks"].items():
-                if task["session"] == self.session or _version(task) == before.get(tid):
-                    continue
-                if entries.get(tid) != task["revision"]:
+                if task["session"] != self.session and _version(task) != before.get(tid):
                     task["session"] = ""
             if max(size, _LIST_BYTES) < _size(state):
                 raise TaskStoreError(
@@ -933,7 +927,19 @@ def reopenable(task: dict) -> bool:
 
 
 def link(blocker: dict, blocked: dict) -> None:
-    """Record that `blocker` blocks `blocked`, once, on both tasks."""
+    """Record that `blocker` blocks `blocked`, once, on both tasks.
+
+    A ValueError where one is an entry of a todo list. The next list its session sends
+    replaces it, and the link would go from the other row with it, which can be a task of
+    another session that this one has not read.
+    """
+    for task in (blocker, blocked):
+        if task["origin"] == "todo":
+            raise ValueError(
+                f"task {task['id']!r} is an entry of a todo list, which the next np_todo_write "
+                "of its session replaces, so it takes no link: make the step with "
+                "np_task_create to link it"
+            )
     if blocked["id"] not in blocker["blocks"]:
         blocker["blocks"].append(blocked["id"])
     if blocker["id"] not in blocked["blocked_by"]:

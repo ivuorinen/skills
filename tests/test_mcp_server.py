@@ -2268,6 +2268,20 @@ def test_a_link_another_server_adds_ends_current(tmp_path):
     assert _validation(mine, step) == "unverified"
 
 
+def test_the_listing_says_of_a_changed_task_what_reading_it_does(tmp_path):
+    """The listing said `current` until the task had been read, and `unverified` after: with
+    two sessions to have updated it, the mark for that was compared with itself."""
+    _git_repo(tmp_path)
+    mine, other = _load(), _load()
+    own, step = _create(mine, "own"), _create(mine, "step")
+    _structured(_call(other, "np_task_get", {"task_id": step}))
+    _structured(_update(other, {"task_id": step, "status": "in_progress"}))
+    listed = _structured(_call(mine, "np_task_list", {}))["tasks"]
+    said = {t["id"]: t["validation"] for t in listed}
+    assert said == {own: "current", step: "unverified"}
+    assert said == {tid: _validation(mine, tid) for tid in (own, step)}
+
+
 def test_a_link_another_server_removes_ends_current(tmp_path):
     """Removing a task changes each row linked to it, which no update names."""
     tasks_file = _git_repo(tmp_path)
@@ -2378,29 +2392,26 @@ def test_another_sessions_task_is_not_changed_by_its_number_alone(tmp_path, link
         _structured(_call(mine, "np_task_update", {"task_id": own, "status": "completed"}))
 
 
-@pytest.mark.parametrize("tool", ["np_task_update", "np_todo_write"])
-def test_a_task_linked_to_a_removed_one_is_read_first(tmp_path, tool):
+def test_a_task_linked_to_a_removed_one_is_read_first(tmp_path):
     """Its row loses the link, and only the removed one was checked: a dependency went
     from a task that another session had changed since this one read it."""
     tasks_file = _git_repo(tmp_path)
     mine, other = _load(), _load()
-    step = _create(other, "theirs")
-    entry = _structured(_call(mine, "np_todo_write", _todos("mine")))["tasks"][-1]["id"]
+    step, first = _create(other, "theirs"), _create(mine, "mine")
     _structured(_call(mine, "np_task_get", {"task_id": step}))
-    _structured(_update(mine, {"task_id": entry, "add_blocks": [step]}))
+    _structured(_update(mine, {"task_id": first, "add_blocks": [step]}))
     _structured(_call(other, "np_task_get", {"task_id": step}))
     _structured(_update(other, {"task_id": step, "status": "in_progress"}))
 
-    deletion = {"task_id": entry, "status": "deleted"}
-    remove = deletion if tool == "np_task_update" else _todos("again")
+    remove = {"task_id": first, "status": "deleted"}
     before = tasks_file.read_bytes()
-    refused = _call(mine, tool, remove)
+    refused = _call(mine, "np_task_update", remove)
     assert refused["isError"] is True
     assert f"task '{step}' holds a change by another session" in refused["content"][0]["text"]
     assert tasks_file.read_bytes() == before
 
     _structured(_call(mine, "np_task_get", {"task_id": step}))
-    _structured(_call(mine, tool, remove))
+    _structured(_call(mine, "np_task_update", remove))
     assert _structured(_call(mine, "np_task_get", {"task_id": step}))["task"]["blocked_by"] == []
 
 
@@ -2410,20 +2421,11 @@ def test_a_link_another_session_made_or_removed_is_a_change(tmp_path):
     _git_repo(tmp_path)
     mine, other = _load(), _load()
     tid, linked = _create(mine, "mine"), _create(other, "linked")
-    todo = {"todos": [{"content": "t", "status": "pending", "active_form": "t"}]}
-    entry = _structured(_call(other, "np_todo_write", todo))["tasks"][-1]["id"]
-    changes = [
-        {"task_id": linked, "add_blocks": [tid]},
-        {"task_id": linked, "status": "deleted"},
-        {"task_id": entry, "add_blocked_by": [tid]},
-        todo,
-    ]
-    for args in changes:
+    for change in ({"add_blocks": [tid]}, {"status": "deleted"}):
         _structured(_call(other, "np_task_get", {"task_id": tid}))
-        send = _update(other, args) if "task_id" in args else _call(other, "np_todo_write", args)
-        _structured(send)
+        _structured(_update(other, {"task_id": linked} | change))
         update = {"task_id": tid, "status": "in_progress"}
-        assert _update(mine, update)["isError"] is True, args
+        assert _update(mine, update)["isError"] is True, change
         _structured(_call(mine, "np_task_get", {"task_id": tid}))
         _structured(_update(mine, update))
 
@@ -2898,10 +2900,7 @@ def test_todo_write_keeps_an_entry_another_session_wrote(tmp_path):
     tasks_file = _git_repo(tmp_path)
     mine, other = _load(), _load()
     theirs = _structured(_call(other, "np_todo_write", _todos("theirs")))["tasks"][0]["id"]
-    first = _structured(_call(mine, "np_todo_write", _todos("mine 1", "mine 2")))["tasks"]
-    # Removing the first of two linked entries changes the second one's row.
-    link = {"task_id": first[1]["id"], "add_blocks": [first[2]["id"]]}
-    _structured(_update(mine, link))
+    _structured(_call(mine, "np_todo_write", _todos("mine 1", "mine 2")))
     _structured(_call(mine, "np_task_get", {"task_id": theirs}))
     kept, own = _structured(_call(mine, "np_todo_write", _todos("mine 3")))["tasks"]
     assert (kept["id"], own["subject"]) == (theirs, "mine 3")
@@ -2921,41 +2920,28 @@ def test_todo_write_keeps_an_entry_another_session_wrote(tmp_path):
     assert row["subject"] == "mine 5"
 
 
-def test_a_link_another_session_adds_leaves_a_todo_entry_its_own(tmp_path):
-    """The entry was no longer one of its session's, which had been told nothing: its next
-    list came beside the old entry and not in place of it."""
-    _git_repo(tmp_path)
+@pytest.mark.parametrize("key", ["add_blocks", "add_blocked_by"])
+@pytest.mark.parametrize("named", ["the entry", "the task"])
+@pytest.mark.parametrize("by", ["its session", "another session"])
+def test_a_todo_entry_takes_no_link(tmp_path, by, named, key):
+    """The next list replaces it. With a link from another session's task that was a change
+    to a task its session had not read: the list was refused until it had, and an entry
+    whose session had ended stayed as long as that task did."""
+    tasks_file = _git_repo(tmp_path)
     mine, other = _load(), _load()
     (entry,) = _structured(_call(mine, "np_todo_write", _todos("step")))["tasks"]
-    _structured(_call(other, "np_task_get", {"task_id": entry["id"]}))
-    theirs = _create(other, "theirs")
-    _structured(_update(other, {"task_id": theirs, "add_blocked_by": [entry["id"]]}))
-    # It is a change all the same, and one that this session has not read yet.
-    (row, _) = _structured(_call(mine, "np_task_list", {}))["tasks"]
-    assert (row["id"], row["validation"]) == (entry["id"], "unverified")
-    unread = _call(mine, "np_todo_write", _todos("step", "next"))
-    assert f"task '{theirs}' holds a change by another session" in unread["content"][0]["text"]
-    _structured(_call(mine, "np_task_get", {"task_id": theirs}))
+    sender = mine if by == "its session" else other
+    task = _create(sender, "task")
+    _structured(_call(sender, "np_task_get", {"task_id": entry["id"]}))
+    tid, end = (entry["id"], task) if named == "the entry" else (task, entry["id"])
+    before = tasks_file.read_bytes()
+    refused = _update(sender, {"task_id": tid, key: [end], "status": "in_progress"})
+    assert refused["isError"] is True
+    assert f"task '{entry['id']}' is an entry of a todo list" in refused["content"][0]["text"]
+    assert tasks_file.read_bytes() == before
     rows = _structured(_call(mine, "np_todo_write", _todos("step", "next")))["tasks"]
+    assert rows[0]["id"] == task
     assert [t["subject"] for t in rows[1:]] == ["step", "next"]
-    assert (rows[0]["id"], rows[0]["blocked_by"]) == (theirs, [])
-
-
-def test_a_link_another_session_removes_leaves_a_todo_entry_its_own(tmp_path):
-    _git_repo(tmp_path)
-    mine, other = _load(), _load()
-    theirs = _create(other, "theirs")
-    (_, entry) = _structured(_call(mine, "np_todo_write", _todos("step")))["tasks"]
-    _structured(_call(mine, "np_task_get", {"task_id": theirs}))
-    _structured(_update(mine, {"task_id": entry["id"], "add_blocks": [theirs]}))
-    for tid in (theirs, entry["id"]):
-        _structured(_call(other, "np_task_get", {"task_id": tid}))
-    _structured(_update(other, {"task_id": theirs, "status": "completed"}))
-    _last_changed(tmp_path / ".git" / "nitpicker" / "tasks.json", theirs, hours=25)
-    _structured(_call(other, "np_task_get", {"task_id": theirs}))
-    _structured(_update(other, {"task_id": theirs, "status": "deleted"}))
-    (row,) = _structured(_call(mine, "np_todo_write", _todos("step")))["tasks"]
-    assert (row["subject"], row["id"] != entry["id"]) == ("step", True)
 
 
 def test_todo_write_answers_with_the_list_it_stored(tmp_path):

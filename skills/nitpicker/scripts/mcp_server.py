@@ -1685,7 +1685,7 @@ def _require_settled(task: dict) -> None:
     "checked them, since no other update clears `stale`. Send the `list_id` your ids came "
     "with: on another list, where they name other tasks, the call is then an error. It is "
     "required where the task or one to link has been made or changed by another session. "
-    "An unknown id or a self-link anywhere in the "
+    "An unknown id, a self-link or a link of an np_todo_write entry anywhere in the "
     "call, `deleted` sent with any other field, or a task, a linked one included, that "
     "another session made or changed since np_task_get last returned it here, is an error "
     "and nothing is changed. So is `deleted` for a task that another session has written "
@@ -1726,6 +1726,8 @@ def _task_update(args: dict) -> dict:
     A blank `subject` is refused as `_task_create` refuses it: renaming a
     seeded step to whitespace strips the identity the closure readback matches
     it by, which reopened audit-3db25f1e through update (audit-c82b6ccf).
+
+    A link of a todo entry is refused too, by `task_store.link`, which says why.
 
     A task another session made or changed is refused until np_task_get has
     returned it as it now is; `Store.seen` says why. So is one only linked to, or
@@ -1775,13 +1777,11 @@ def _task_update(args: dict) -> dict:
     "Replace the entries this session made with np_todo_write by `todos` — each with "
     "`content`, `status` (pending, in_progress, completed) and `active_form` — the way "
     "Claude Code's TodoWrite replaces its list. Every other task is kept: one made with "
-    "np_task_create, and an entry another session made or, not counting links, changed, which "
-    "only np_task_update removes. An entry nobody has updated for seven days leaves the list, "
+    "np_task_create, and an entry another session made or changed, which only "
+    "np_task_update removes. An entry nobody has updated for seven days leaves the list, "
     "open or not; an open one of this session does so only once another session writes to "
-    "the list. While an entry to replace is linked to a task that another "
-    "session made or changed since np_task_get last returned it here, the call is an error "
-    "and nothing is replaced. Returns the whole list, as np_task_list does; to change one "
-    "item, use np_task_create and np_task_update.",
+    "the list. Returns the whole list, as np_task_list does; to change one item, or to link "
+    "it to another task, use np_task_create and np_task_update.",
     {
         "type": "object",
         # `minItems: 1`: an empty `todos` passed every item check and cleared the
@@ -1804,8 +1804,8 @@ def _todo_write(args: dict) -> dict:
     (audit-3db25f1e), and the check runs first so a rejected call leaves the
     existing list intact rather than half-replaced.
 
-    Only entries with `origin: "todo"` that no other session has written to, links
-    aside, are replaced. The list now outlives the session and both servers share it, so clearing
+    Only entries with `origin: "todo"` that no other session has written to are
+    replaced. The list now outlives the session and both servers share it, so clearing
     everything erased the steps a run tracked with np_task_create — including the
     open tasks of an earlier session that the resume protocol exists to pick up —
     and clearing every todo entry erased another session's. That this session has
@@ -1820,8 +1820,6 @@ def _todo_write(args: dict) -> dict:
     with store.transaction() as state:
         rows = state["tasks"].values()
         todos = [t for t in rows if t["origin"] == "todo" and t["session"] == _SESSION]
-        # Before any is deleted: a row that lost a link here no longer reads as seen.
-        _require_seen(store, [row for t in todos for row in task_store.linked(state, t)])
         for task in todos:
             task_store.delete(state, task)
         for todo in args["todos"]:

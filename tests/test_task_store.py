@@ -1442,11 +1442,9 @@ def test_an_open_todo_entry_leaves_the_list_too(tmp_path):
             _record("2", origin="todo", updated=old, status="in_progress"),
             _record("3", origin="todo", created=old),
             _record("4", updated=old),
-            _record("5", origin="todo", updated=old, blocks=["6"]),
-            _record("6", updated=old, blocked_by=["5"]),
         ],
     )
-    assert [*task_store.Store(path, "s").read()["tasks"]] == ["3", "4", "5", "6"]
+    assert [*task_store.Store(path, "s").read()["tasks"]] == ["3", "4"]
 
 
 def test_a_sessions_own_open_todo_entry_stays_on_its_list(tmp_path):
