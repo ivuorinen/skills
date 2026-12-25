@@ -1491,11 +1491,22 @@ def test_a_config_linked_from_outside_the_root_is_not_reported(tmp_path):
     assert _formatters(root) == []
 
 
-def test_a_path_that_cannot_be_resolved_is_not_a_config(tmp_path, monkeypatch):
-    def unresolvable(self, strict=False):
-        raise OSError("lost")
+@pytest.mark.usefixtures("resolve_before_313")
+def test_a_config_that_links_to_itself_does_not_stop_the_inventory(tmp_path):
+    root = _repo(tmp_path, {"go.mod": "module x\n", "app.go": "package a\n"}, commit=False)
+    (root / "package.json").symlink_to("package.json")
+    (root / "mise-tasks").mkdir()
+    (root / "mise-tasks" / "format").symlink_to("format")
+    pack = cp.build(root=root, goal="", mode="inventory")
+    assert pack["formatters"] == [_row("go.mod", "formatter", "gofmt -w")]
+    assert "app.go" in {row["path"] for row in pack["files"]}
 
-    monkeypatch.setattr(cp.Path, "resolve", unresolvable)
+
+def test_a_config_that_cannot_be_looked_at_is_not_a_config(tmp_path, monkeypatch):
+    def refused(self, **kw):
+        raise PermissionError("no")
+
+    monkeypatch.setattr(cp.Path, "is_file", refused)
     assert cp._contained_file(tmp_path / "go.mod", tmp_path) is False
 
 

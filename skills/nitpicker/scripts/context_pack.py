@@ -824,7 +824,7 @@ _FORMATTER_READERS = {
 def _contained_file(path: Path, root: Path) -> bool:
     """A regular file inside `root` once links are resolved: see `_read`'s docstring."""
     try:
-        return path.resolve().is_relative_to(root) and path.is_file()
+        return _real(path).is_relative_to(root) and path.is_file()
     except OSError:
         return False
 
