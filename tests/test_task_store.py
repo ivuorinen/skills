@@ -79,6 +79,10 @@ def _write(path: Path, tasks: list, next_id: int | None = None) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def _subjects(path: Path) -> list[str]:
+    return [task["subject"] for task in json.loads(path.read_text(encoding="utf-8"))["tasks"]]
+
+
 # ── where the list lives ──────────────────────────────────────────────────────
 
 
@@ -613,6 +617,7 @@ def test_a_deleted_file_does_not_hand_out_an_id_again(tmp_path):
     path.unlink()
     with reader.transaction() as state:
         assert task_store.add(state, "s", "four")["id"] == "4"
+    assert [*reader.read()["tasks"]] == ["4"], "it goes on with the list it started"
 
 
 def test_two_stores_writing_in_turn_keep_both_writes(tmp_path):
@@ -900,8 +905,7 @@ def test_a_change_is_stored_in_the_folder_it_was_read_in(tmp_path, replaced, by)
             there.rename(here)
     kept = tmp_path / "gone" / mine.path.relative_to(here)
     for path, subject in ((mine.path, "theirs"), (kept, "mine")):
-        tasks = json.loads(path.read_text(encoding="utf-8"))["tasks"]
-        assert [task["subject"] for task in tasks] == [subject]
+        assert _subjects(path) == [subject]
         assert sorted(p.name for p in path.parent.iterdir()) == [".lock", "tasks.json"]
 
 
@@ -935,10 +939,37 @@ def test_the_list_is_locked_and_read_in_the_folder_that_was_opened(
         task_store.add(state, "s", "mine")
     kept = tmp_path / "gone" / ".git/nitpicker"
     assert sorted(p.name for p in kept.iterdir()) == [".lock", "tasks.json"]
+    assert _subjects(kept / "tasks.json") == ["mine"]
     if by == "another":
         assert [p.name for p in mine.path.parent.iterdir()] == ["tasks.json"]
+        assert _subjects(mine.path) == ["theirs"]
     else:
         assert not (tmp_path / "repo").exists()
+
+
+@pytest.mark.parametrize("replaced", ["repo", "repo/.git", "repo/.git/nitpicker"])
+def test_a_server_does_not_go_over_to_a_list_put_in_place_of_its_own(tmp_path, replaced):
+    """It listed the other project's tasks as this one's, and added its own to them."""
+    mine, other = (
+        task_store.Store(task_store.locate(_repo(tmp_path / name)), "s")
+        for name in ("repo", "other")
+    )
+    for store, subject in ((mine, "mine"), (other, "theirs")):
+        with store.transaction() as state:
+            task_store.add(state, "s", subject)
+    reader = task_store.Store(mine.path, "s")
+    reader.read()
+    (tmp_path / replaced).rename(tmp_path / "gone")
+    (tmp_path / replaced.replace("repo", "other")).rename(tmp_path / replaced)
+    held = mine.path.read_bytes()
+    for store in (mine, reader):
+        with pytest.raises(task_store.TaskStoreError, match="Restart the server"):
+            store.read()
+        with pytest.raises(task_store.TaskStoreError, match="Restart the server"):
+            _add_then_fail(store)
+    assert mine.path.read_bytes() == held
+    restarted = task_store.Store(mine.path, "s").read()
+    assert [task["subject"] for task in restarted["tasks"].values()] == ["theirs"]
 
 
 def test_a_project_that_is_gone_is_not_made_again(tmp_path):

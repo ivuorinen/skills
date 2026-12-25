@@ -523,6 +523,8 @@ class Store:
         # The name of the next list this process starts. Every list counts ids from
         # 1, so an id alone does not say which task it is once there has been a second.
         self._list_id = secrets.token_hex(4)
+        # The name of the list in the file, once this process has read or written it.
+        self._on = ""
         self._memory = _empty(self._list_id)
         self._next_id = 1
         self._seen: dict[str, str] = {}
@@ -541,8 +543,20 @@ class Store:
 
         Deleting the file is the repair `_malformed` offers. Counting from 1 again
         gave an id the caller still held to a different task.
+
+        A list of another name is a TaskStoreError. The path was found once and is kept, so
+        this is what tells that another project, or its list, has been put in its place.
         """
-        state = _load(path, folder) or _empty(self._list_id)
+        state = _load(path, folder)
+        if state is None:
+            state = _empty(self._list_id)
+        elif self._on in ("", state["list_id"]):
+            self._on = state["list_id"]
+        else:
+            raise TaskStoreError(
+                f"{path}: holds another list than the one this server has been on, so the "
+                "project or its list was replaced. Restart the server to go on with this one."
+            )
         self._next_id = state["next_id"] = max(self._next_id, state["next_id"])
         return state
 
@@ -643,7 +657,7 @@ class Store:
                 self._memory = state
             else:
                 findings._atomic_write(self.path, _dump(state), 0o600, folder)
-                self._next_id = state["next_id"]
+                self._next_id, self._on = state["next_id"], state["list_id"]
                 # Should this file go, the list that follows is another one.
                 self._list_id = secrets.token_hex(4)
         for tid, task in state["tasks"].items():

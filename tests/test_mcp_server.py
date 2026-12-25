@@ -2300,9 +2300,9 @@ def test_another_sessions_task_is_not_changed_by_its_number_alone(tmp_path, link
     """Every list issues the same numbers. An update meant for a task on the list before
     closed the one with its number on this list, once that had been read here."""
     tasks_file = _git_repo(tmp_path)
-    mine, other = _load(), _load()
-    old = _create(mine, "on the list before")
+    old = _create(_load(), "on the list before")
     tasks_file.unlink()
+    mine, other = _load(), _load()
     assert _create(other, "on this list") == old
     own = _create(mine, "mine")
     list_id = _structured(_call(mine, "np_task_get", {"task_id": old}))["list_id"]
@@ -2402,8 +2402,14 @@ def test_an_update_never_lands_on_a_task_that_took_over_its_id(tmp_path):
     tid = _create(mine, "the old work")
     tasks_file.unlink()
     assert _create(other, "different work") == tid
-    _structured(_call(mine, "np_task_list", {}))
-    refused = _call(mine, "np_task_update", {"task_id": tid, "status": "completed"})
+    for name, args in (("np_task_list", {}), ("np_task_create", {"subject": "more work"})):
+        refused = _call(mine, name, args)
+        assert refused["isError"] is True
+        assert "Restart the server" in refused["content"][0]["text"]
+    restarted = _load()
+    (row,) = _structured(_call(restarted, "np_task_list", {}))["tasks"]
+    assert row["id"] == tid
+    refused = _call(restarted, "np_task_update", {"task_id": tid, "status": "completed"})
     assert refused["isError"] is True
 
 
