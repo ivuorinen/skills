@@ -200,8 +200,8 @@ Severity reflects actual risk, never preference.
   - `markdownlint-cli2` reads a file name as a glob: put a `:` before it, as in
     `:docs/a[1].md`;
   - `rustfmt` goes on into the modules a file declares: run it in the file's
-    directory with the file on stdin, and write back what it prints if it exits 0
-    and the file is still the one it was given.
+    directory with the file on stdin. If it exits 0, write back what it prints in
+    the same command that first checks that the file is still the one it was given.
 
   Copy each file before and compare after. Where a change alters meaning, such as
   a renumbered list that breaks its cross-references, edit those lines back, each
