@@ -100,11 +100,12 @@ def test_a_ledger_is_read_up_to_its_limit_only(tmp_path):
 @pytest.mark.parametrize(
     ("held", "said"),
     [
-        (b"[" * 100_000 + b"]" * 100_000, "line 1 is not JSON"),
+        (b"[" * 1_000 + b"]" * 1_000, "line 1 is not JSON"),
         (b"\xff\n", "is not UTF-8 text"),
     ],
     ids=["nested-too-deep", "undecodable"],
 )
+@pytest.mark.usefixtures("json_on_a_small_stack")
 def test_a_ledger_that_cannot_be_parsed_is_an_error_and_is_left_alone(tmp_path, held, said):
     _, runs = _repo(tmp_path)
     runs.mkdir(parents=True)
@@ -467,9 +468,10 @@ def test_the_cli_appends_queries_and_summarises(tmp_path, capsys, monkeypatch):
     assert json.loads(out)["by_status"]["unverified"] == 1
 
 
+@pytest.mark.usefixtures("json_on_a_small_stack")
 def test_an_entry_nested_too_deep_is_a_usage_error(tmp_path, capsys):
     _, runs = _repo(tmp_path)
-    deep = "[" * 100_000 + "]" * 100_000
+    deep = "[" * 1_000 + "]" * 1_000
     code, out, err = _cli(capsys, "append", "r1", "--root", str(runs), "--entry", deep)
     assert (code, out) == (2, "")
     assert "--entry must be a JSON object" in err
