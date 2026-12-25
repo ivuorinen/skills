@@ -54,12 +54,20 @@ _FIRST_CHANGES = frozenset({"np_task_create", "np_task_update"})
 # a run left work open (audit-8bb7d98f).
 _WIPED = "wiped"
 _OPEN = frozenset({"pending", "in_progress", _WIPED})
+# `closed`: this session completed the step. This hook's own mark too, so that a listing
+# cannot take it away once another session has opened the task again.
+_CLOSED = "closed"
 _CLOSE_STEPS = (
     "Close each step with np_task_update and read the list back with np_task_list "
     "before reporting (_conventions.md § Execution). If the run is waiting on the "
     "user or on background work, say so; if the command was read without being run, "
     "say that."
 )
+
+
+def _own(status: str) -> str:
+    """The mark for a `status` that this session gave a task."""
+    return _CLOSED if status == "completed" else status
 
 
 def _text(content: Any) -> str:
@@ -298,17 +306,19 @@ class _Session:
             else:
                 self.status.pop(key, None)
         elif isinstance(new, str):
-            self.status[key] = new
+            self.status[key] = _own(new)
 
     def task_list(self, server: str, _args: dict, result: Any) -> None:
         """A listed status is the task's; an open step that is not listed was removed.
 
-        Removing a step does not close it, whether this session did it, a replacement
-        (audit-8bb7d98f) or another session. A closed one can leave the list by its age.
+        Not so for a step this session closed: it did that work, whatever another session
+        has made of the task since. Removing a step does not close it, whether this
+        session did it, a replacement (audit-8bb7d98f) or another session. A closed one can
+        leave the list by its age.
         A listing speaks for the server's current lifetime only; a task from before a
-        restart is left as it was (audit-ccbbc6bf). Ceiling: a row does not say who closed
-        it, and a subagent's calls are not read here, so a step that another session
-        closed counts as closed.
+        restart is left as it was (audit-ccbbc6bf). Ceiling: a row does not say who changed
+        it, and a subagent's calls are not read here. So a step that another session closed
+        counts as closed, and one that a subagent opened again does too.
         """
         rows = _rows(result)
         if rows is None:
@@ -316,6 +326,8 @@ class _Session:
         listed = {str(t["id"]): str(t.get("status", "")) for t in rows}
         current = self.epoch.get(server, 0)
         for key in [k for k in self.status if k[0] == server and k[1] == current]:
+            if self.status[key] == _CLOSED:
+                continue
             if key[2] in listed:
                 self.status[key] = listed[key[2]]
             elif self.status[key] in _OPEN:
@@ -345,8 +357,10 @@ class _Session:
         kept = {self._key(server, t["id"]): str(t.get("status", "")) for t in rows[:split]}
         run = self._taking(server)  # judged before the clear, which would close any run
         self._clear(server, kept, run)
-        fresh = {self._fresh_key(server, t["id"]): str(t.get("status", "")) for t in rows[split:]}
-        self.status |= kept | fresh
+        fresh = {
+            self._fresh_key(server, t["id"]): _own(str(t.get("status", ""))) for t in rows[split:]
+        }
+        self.status |= {k: s for k, s in kept.items() if self.status.get(k) != _CLOSED} | fresh
         if run is not None:
             run["tasks"] = [k for k in run["tasks"] if k in kept] + list(fresh)
 

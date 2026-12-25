@@ -5637,10 +5637,44 @@ def test_closure_a_step_another_session_removed_is_open(tmp_path, monkeypatch, c
     assert "cr: 1 of 2 steps still open (task ids 2)" in err
 
 
+@pytest.mark.parametrize("tool", ["np_task_list", "np_todo_write"])
+def test_closure_a_step_that_another_session_opened_again_stays_closed(
+    tmp_path, monkeypatch, capsys, tool
+):
+    """The run did that step. Its own completion was replaced by the status listed later."""
+    t = _Transcript().read("cr").create("1").create("2")
+    t.update("1", "completed").update("2", "completed")
+    rows = [{"id": "1", "status": "pending"}, {"id": "2", "status": "in_progress"}]
+    todos = [{"content": "x", "status": "pending", "active_form": "x"}]
+    if tool == "np_todo_write":
+        rows.append({"id": "3", "status": "pending"})
+    t.call(f"{_NP}{tool}", {"todos": todos}, {"tasks": rows})
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_todo_entry_sent_as_completed_stays_closed(tmp_path, monkeypatch, capsys):
+    todos = [{"content": "x", "status": "completed", "active_form": "x"}]
+    rows = {"tasks": [{"id": "1", "status": "completed"}]}
+    t = _Transcript().read("cr").call(f"{_NP}np_todo_write", {"todos": todos}, rows)
+    t.listing({"1": "in_progress"})
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_step_only_a_listing_closed_can_be_open_again(tmp_path, monkeypatch, capsys):
+    """This session did not close it, so the later listing is as good as the first."""
+    t = _Transcript().read("cr").create("1").listing({"1": "completed"}).listing({"1": "pending"})
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "cr: 1 of 1 steps still open (task ids 1)" in err
+
+
 def test_closure_a_closed_step_that_left_the_list_stays_closed(tmp_path, monkeypatch, capsys):
     """The list drops a completed task after a while."""
     t = _Transcript().read("cr").create("1").create("2").update("1", "completed")
     t.update("2", "completed").listing({"2": "completed"})
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+    # So does one that a subagent closed, which only a listing says here.
+    t = _Transcript().read("cr").create("1").listing({"1": "completed"}).listing({})
     assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
 
 
