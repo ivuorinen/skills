@@ -75,6 +75,15 @@ class ExportError(Exception):
 _MAX_SARIF_LINE = 2**31 - 1
 
 
+def _line(digits: str) -> int | None:
+    """The line number `digits` give, or None for one that SARIF cannot hold.
+
+    Its length is looked at first: `int()` refuses more than 4300 digits.
+    """
+    line = int(digits) if 0 < len(digits) <= len(str(_MAX_SARIF_LINE)) else 0
+    return line if 0 < line <= _MAX_SARIF_LINE else None
+
+
 def _location(area: str) -> tuple[str, int | None]:
     """(uri, line) from an `area`, with line None unless the area names a usable one.
 
@@ -86,8 +95,7 @@ def _location(area: str) -> tuple[str, int | None]:
     match = _LOCATION_SPEC.match(area.strip())
     if not match:
         return area.strip(), None
-    line = int(match.group("start"))
-    return match.group("path"), line if 0 < line <= _MAX_SARIF_LINE else None
+    return match.group("path"), _line(match.group("start"))
 
 
 def _sarif_rule(row: dict) -> dict:
@@ -121,13 +129,10 @@ def _region(location: str) -> tuple[str, int, int | None] | None:
     match = _LOCATION_SPEC.match(location.strip())
     if not match:
         return None
-    start = int(match.group("start"))
-    end = int(match.group("end")) if match.group("end") else None
-    if not 0 < start <= _MAX_SARIF_LINE:
+    start, end = _line(match.group("start")), _line(match.group("end") or "")
+    if start is None:
         return None
-    if end is not None and not start <= end <= _MAX_SARIF_LINE:
-        end = None
-    return match.group("path"), start, end
+    return match.group("path"), start, end if end is not None and end >= start else None
 
 
 def _sarif_result(row: dict) -> dict:

@@ -335,6 +335,11 @@ class FindingError(Exception):
     """A finding operation failed (unknown id, malformed file, ...)."""
 
 
+# What reading a text as JSON can raise. A JSONDecodeError is one ValueError of it, and a
+# number of more than 4300 digits is another; a RecursionError is text nested too deep.
+NOT_JSON = (ValueError, RecursionError)
+
+
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
     """Parse simple YAML frontmatter. Returns (dict, body); ({}, text) if absent.
 
@@ -775,11 +780,12 @@ def overlapping_open_findings(
         for path, fm, title in rows
         if fm.get("auditor") != auditor and fm.get("area") == area
     ]
-    site = location_site(location)
+    repo = repo_of(root)
+    site = location_site(location, repo)
     same_site = [
         (fm.get("id", path.stem), fm.get("auditor", "?"), title)
         for path, fm, title in rows
-        if site and sites_overlap(site, location_site(fm.get("location", "")))
+        if site and sites_overlap(site, location_site(fm.get("location", ""), repo))
     ]
     lines: list[str] = []
     if others:
@@ -800,13 +806,21 @@ def overlapping_open_findings(
     return lines
 
 
-def location_site(location: str) -> tuple[str, int, int] | None:
-    """`(path, start, end)` of a `path:START-END` location, or None."""
+def location_site(location: str, repo: Path) -> tuple[str, int, int] | None:
+    """`(path, start, end)` of a `path:START-END` location, or None.
+
+    `path` is the file `location_fingerprint` reads, relative to `repo`, so every
+    spelling of one file (`./a.py`, an absolute path, a link to it) is one site. A path
+    that leads out of `repo`, or that no file can have, is left as it is given.
+    """
     match = _LOCATION_SPEC.match(location.strip())
     if match is None:
         return None
-    start = int(match["start"])
-    return match["path"], start, int(match["end"] or start)
+    path, start = match["path"], int(match["start"])
+    source = _source_file(repo, path)
+    if source is not None:
+        path = source.relative_to(repo.resolve()).as_posix()
+    return path, start, int(match["end"] or start)
 
 
 def sites_overlap(a: tuple[str, int, int], b: tuple[str, int, int] | None) -> bool:
@@ -938,7 +952,7 @@ def read_ledger(root: Path, errors: list[str] | None = None) -> list[dict]:
         return []
     try:
         text = p.read_text(encoding="utf-8")
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         _note(errors, f"{p}: cannot read: {e}")
         return []
     recs: list[dict] = []
@@ -948,7 +962,7 @@ def read_ledger(root: Path, errors: list[str] | None = None) -> list[dict]:
             continue
         try:
             rec = json.loads(s)
-        except (json.JSONDecodeError, RecursionError) as e:  # the latter: nested too deep
+        except NOT_JSON as e:
             _note(errors, f"{p}:{i}: invalid JSON: {e}")
             continue
         if not isinstance(rec, dict):
@@ -993,14 +1007,14 @@ def _ledger_summary(root: Path) -> dict[str, tuple[str, str]]:
                     continue
                 try:
                     rec = json.loads(s)
-                except (json.JSONDecodeError, RecursionError):
+                except NOT_JSON:
                     continue  # `validate` reports these; the index just skips them
                 if not isinstance(rec, dict):
                     continue
                 rid = rec.get("id")
                 if rid:
                     summary[rid] = (rec.get("auditor", "?"), rec.get("status", "fixed"))
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         _note(None, f"{p}: cannot read: {e}")
     return summary
 
@@ -1008,6 +1022,11 @@ def _ledger_summary(root: Path) -> dict[str, tuple[str, str]]:
 def _ledger_line(record: dict) -> str:
     # sort_keys keeps a record's serialization stable so git diffs stay minimal.
     return json.dumps(record, ensure_ascii=False, sort_keys=True)
+
+
+def record_bytes(record: dict) -> bytes:
+    """What `append_jsonl` adds to a file for `record`."""
+    return (_ledger_line(record) + "\n").encode("utf-8")
 
 
 def append_ledger(root: Path, record: dict) -> None:
@@ -1047,7 +1066,7 @@ def append_jsonl(root: Path, p: Path, record: dict) -> None:
     # in isolation and not here: every caller holds `store_lock`, and guessing
     # wrong costs one unnecessary fsync rather than a lost record.
     created = not p.exists()
-    data = (_ledger_line(record) + "\n").encode("utf-8")
+    data = record_bytes(record)
     # 0o600, not 0o644: the ledger carries evidence quoted out of the audited
     # repository, and redaction runs in this process rather than in the file
     # system. A stale `redact()` once wrote an unredacted credential here and a
@@ -1198,7 +1217,7 @@ def read_baseline(root: Path, errors: list[str] | None = None) -> set[str]:
         return set()
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, RecursionError) as e:
+    except (OSError, *NOT_JSON) as e:
         _note(errors, f"{p}: unreadable baseline, treating as empty: {e}")
         return set()
     ids = data.get("ids") if isinstance(data, dict) else None
@@ -1246,6 +1265,11 @@ def find_repo_root(start: Path) -> Path | None:
         if (cand / ".git").exists():
             return cand
     return None
+
+
+def repo_of(root: Path) -> Path:
+    """What a location in the store at `root` is relative to: its repository, else `root`."""
+    return find_repo_root(root) or root
 
 
 def _pattern_covers(pattern: str, rel: str) -> bool:
@@ -1434,7 +1458,22 @@ def iter_open(
     return out
 
 
-_LOCATION_SPEC = re.compile(r"^(?P<path>.+?):(?P<start>\d+)(?:-(?P<end>\d+))?$")
+# Ten digits hold every line number, and `int()` refuses more than 4300.
+_LOCATION_SPEC = re.compile(r"^(?P<path>.+?):(?P<start>\d{1,10})(?:-(?P<end>\d{1,10}))?$")
+
+
+def _source_file(repo_root: Path, path: str) -> Path | None:
+    """The file `path` leads to from `repo_root`, links followed, or None.
+
+    None for a path out of the repository and for one no file can have, which holds a
+    NUL or a lone surrogate. The file need not exist.
+    """
+    try:
+        # Not `Path.resolve`, which raises RuntimeError on a symlink loop before 3.13.
+        target = Path(os.path.realpath(repo_root / path))
+    except ValueError:
+        return None
+    return target if target.is_relative_to(repo_root.resolve()) else None
 
 
 def location_fingerprint(repo_root: Path, spec: str) -> str | None:
@@ -1461,9 +1500,8 @@ def location_fingerprint(repo_root: Path, spec: str) -> str | None:
     match = _LOCATION_SPEC.match(spec.strip())
     if not match:
         return None
-    # Not `Path.resolve`, which raises RuntimeError on a symlink loop before 3.13.
-    target = Path(os.path.realpath(repo_root / match.group("path")))
-    if not target.is_relative_to(repo_root.resolve()) or not target.is_file():
+    target = _source_file(repo_root, match.group("path"))
+    if target is None or not target.is_file():
         return None
     try:
         text = target.read_text(encoding="utf-8")
@@ -1478,7 +1516,9 @@ def location_fingerprint(repo_root: Path, spec: str) -> str | None:
         lines.pop()
     start = int(match.group("start"))
     end = int(match.group("end") or start)
-    if start < 1 or end < start or start > len(lines):
+    # A range that ends past the file is refused, not cut: the digest would be one of other
+    # lines than the finding cites.
+    if start < 1 or end < start or end > len(lines):
         return None
     excerpt = "\n".join(lines[start - 1 : end])
     return hashlib.sha256(excerpt.encode("utf-8")).hexdigest()[:16]
@@ -1525,15 +1565,30 @@ def parse_refs(value: str) -> list[tuple[str, str]]:
 
     Raises ValueError when the value is not a JSON array of stored refs.
     """
-    parsed: object = json.loads(value)
+    try:
+        parsed: object = json.loads(value)
+    except RecursionError as e:
+        raise ValueError(f"nested too deep: {e}") from e
     if not isinstance(parsed, list):
         raise ValueError("refs must be a JSON array of strings")
     return [parse_ref(ref) for ref in cast("list[object]", parsed)]
 
 
+def _location_anchor(fm: dict[str, str]) -> list[tuple[str, str]]:
+    """A finding's location as one `(coordinate, sha)`, or none when it has no location.
+
+    The sha is "" without a fingerprint, and where the key holds something else.
+    """
+    location = fm.get("location", "")
+    try:
+        return [parse_ref(f"{location}@{fm.get('location_sha', '')}")]
+    except ValueError:
+        return [(location, "")] if location else []
+
+
 def has_fingerprinted_anchor(fm: dict[str, str]) -> bool:
     """True when `verified` has something to rest on: a location or ref sha."""
-    if fm.get("location_sha"):
+    if any(sha for _, sha in _location_anchor(fm)):
         return True
     try:
         return any(sha for _, sha in parse_refs(fm.get("refs", "[]")))
@@ -1570,19 +1625,20 @@ def recheck_locations(root: Path) -> list[dict]:
         unchanged        every fingerprint still matches; the source is identical
         changed          a fingerprint differs; adjudicate it
         missing          a file or line range an anchor names is gone; adjudicate it
-        unfingerprinted  the finding recorded no usable anchor; adjudicate it
+        unfingerprinted  an anchor, or all of them, was never read; adjudicate it
 
-    The anchors are the location and every ref stored with a sha, so a finding
-    whose claim rests on a guard elsewhere goes stale when that guard is edited,
-    even with its own location untouched. `missing` outranks `changed`: a gone
-    anchor cannot be compared at all.
+    The anchors are the location and every ref, so a finding whose claim rests on
+    a guard elsewhere goes stale when that guard is edited, even with its own
+    location untouched. `missing` outranks `changed`: a gone anchor cannot be
+    compared at all. An anchor stored with no sha keeps the others from licensing
+    a skip: nothing says what its source was.
 
     The three non-`unchanged` states are deliberately not distinguished by the
     caller's behaviour — all three mean "look at it". Reporting them apart is
     for the run summary, so a store full of `unfingerprinted` rows is visible as
     a gap in provenance rather than as a screen that mysteriously never fires.
     """
-    repo = find_repo_root(root) or root
+    repo = repo_of(root)
     out: list[dict] = []
     for path, fm, title in iter_open(root):
         row = {"id": fm.get("id", path.stem), "title": title, "location": fm.get("location", "")}
@@ -1592,11 +1648,8 @@ def recheck_locations(root: Path) -> list[dict]:
 
 def _anchor_state(repo: Path, fm: dict[str, str]) -> str:
     """One open finding's `recheck_locations` state across all its anchors."""
-    anchors: list[tuple[str, str]] = []
-    if fm.get("location") and fm.get("location_sha"):
-        anchors.append((fm["location"], fm["location_sha"]))
     try:
-        anchors += [(spec, sha) for spec, sha in parse_refs(fm.get("refs", "[]")) if sha]
+        anchors = _location_anchor(fm) + parse_refs(fm.get("refs", "[]"))
     except ValueError:
         # `validate` names the malformed value. Here it only must not license a
         # skip: some anchor the finding recorded cannot be read back.
@@ -1607,16 +1660,15 @@ def _anchor_state(repo: Path, fm: dict[str, str]) -> str:
 def anchors_state(repo: Path, anchors: Sequence[tuple[str, str]]) -> str:
     """`unchanged`, `changed`, `missing` or `unfingerprinted` for `(spec, sha)` pairs.
 
-    Only `unchanged` says the cited bytes are the ones that were read.
+    Only `unchanged` says the cited bytes are the ones that were read, and it says so of
+    every anchor: one with no sha, or no anchor at all, is `unfingerprinted`.
     """
-    if not anchors:
-        return "unfingerprinted"
-    current = [location_fingerprint(repo, spec) for spec, _ in anchors]
-    if None in current:
+    read = [(location_fingerprint(repo, spec), sha) for spec, sha in anchors if sha]
+    if any(now is None for now, _ in read):
         return "missing"
-    if any(now != sha for now, (_, sha) in zip(current, anchors, strict=True)):
+    if any(now != sha for now, sha in read):
         return "changed"
-    return "unchanged"
+    return "unchanged" if read and len(read) == len(anchors) else "unfingerprinted"
 
 
 def _open_frontmatter(
@@ -1656,7 +1708,7 @@ def _open_frontmatter(
         "status": "open",
         "found": found or _today(),
     }
-    repo = find_repo_root(root) or root
+    repo = repo_of(root)
     if location:
         fm["location"] = redact(location).strip()
         if digest := location_fingerprint(repo, fm["location"]):
@@ -2064,7 +2116,7 @@ def _validate_store_locked(root: Path) -> list[str]:  # noqa: C901
     elif lpath.exists():
         try:
             raw = lpath.read_text(encoding="utf-8")
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             return [*errors, f"{lpath}: cannot read: {e}"]
         ledger_seen: dict[str, int] = {}
         for i, line in enumerate(raw.splitlines(), 1):
@@ -2073,7 +2125,7 @@ def _validate_store_locked(root: Path) -> list[str]:  # noqa: C901
                 continue
             try:
                 rec = json.loads(s)
-            except (json.JSONDecodeError, RecursionError) as e:
+            except NOT_JSON as e:
                 errors.append(f"{lpath}:{i}: invalid JSON: {e}")
                 continue
             if not isinstance(rec, dict):

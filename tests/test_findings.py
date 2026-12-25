@@ -370,6 +370,10 @@ def test_location_fingerprint_covers_only_the_cited_range(tmp_path):
         "src/auth.py:99",  # start past EOF
         "src/auth.py:0",  # lines are 1-indexed
         "src/auth.py:4-2",  # inverted range
+        "src/auth.py:4-6",  # end past EOF
+        pytest.param(f"src/auth.py:{'1' * 4301}", id="more-digits-than-int-takes"),
+        pytest.param("src/a\0b.py:1", id="a-nul-in-the-name"),
+        pytest.param("src/\ud800.py:1", id="a-lone-surrogate-in-the-name"),
         "../../etc/passwd:1",  # escapes the repo
     ],
 )
@@ -477,7 +481,10 @@ def test_recheck_reports_each_provenance_state(tmp_path):
         store, "security", "high", "security", "a", "Stable", location="src/auth.py:2-3"
     )
     findings.new_finding(
-        store, "security", "high", "security", "b", "Moving", location="src/auth.py:4-5"
+        store, "security", "high", "security", "b", "Moving", location="src/auth.py:3-4"
+    )
+    findings.new_finding(
+        store, "security", "high", "security", "e", "Cut short", location="src/auth.py:3-5"
     )
     findings.new_finding(
         store, "security", "high", "security", "c", "Vanishing", location="src/auth.py:5"
@@ -489,6 +496,7 @@ def test_recheck_reports_each_provenance_state(tmp_path):
     assert states == {
         "Stable": "unchanged",
         "Moving": "changed",
+        "Cut short": "missing",
         "Vanishing": "missing",
         "Bare": "unfingerprinted",
     }
@@ -544,6 +552,45 @@ def test_recheck_counts_a_ref_sha_as_provenance_and_a_bad_refs_value_as_none(tmp
         "Damaged": "unfingerprinted",
     }
     assert repo.exists()
+
+
+@pytest.mark.usefixtures("json_on_a_small_stack")
+def test_refs_nested_too_deep_are_malformed_refs_like_any_other(tmp_path, capsys):
+    """`json` gives up with a RecursionError there, which ended both commands."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    _hand_written(store, f"verification: verified\nrefs: {_TOO_DEEP}\n")
+    assert findings.main(["validate", "--root", str(store)]) == 1
+    assert "malformed refs: " in "".join(capsys.readouterr())
+    assert findings.main(["recheck", "--root", str(store)]) == 0
+    assert "1 open; 1 unfingerprinted" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("location", "refs"),
+    [
+        ("src/gone.py:4", ["src/auth.py:2"]),
+        ("the CI pipeline", ["src/auth.py:2"]),
+        ("src/auth.py:1", ["src/auth.py:2", "src/gone.py:4"]),
+    ],
+    ids=["location-of-a-file-that-is-not-there", "location-in-words", "one-ref-of-two"],
+)
+def test_an_anchor_that_was_never_read_does_not_let_the_others_skip_the_finding(
+    tmp_path, location, refs
+):
+    """`unchanged` licenses a skip, so it says that of every place the finding cites. A ref
+    that still matched said it for a location whose source nobody had fingerprinted."""
+    repo, store = _repo_with_store(tmp_path, SOURCE)
+    _filed(store, location=location, refs=refs)
+
+    def state():
+        return [r["state"] for r in findings.recheck_locations(store)]
+
+    assert state() == ["unfingerprinted"]
+    # What is known to have moved is still named as that.
+    (repo / "src" / "auth.py").write_text("1\n2\n", encoding="utf-8")
+    assert state() == ["changed"]
+    (repo / "src" / "auth.py").unlink()
+    assert state() == ["missing"]
 
 
 def test_cli_recheck_prints_rows_and_a_tally(tmp_path, capsys):
@@ -614,8 +661,15 @@ def test_a_new_finding_is_unverified_unless_told_otherwise(tmp_path):
         {"location": "the CI pipeline"},
         {"refs": ["../outside.py:1-2"]},
         {"location": "src/auth.py:9-12"},
+        {"refs": ["src/auth.py:3-100"]},
     ],
-    ids=["no-anchor", "unfingerprintable-location", "ref-outside-the-root", "range-past-eof"],
+    ids=[
+        "no-anchor",
+        "unfingerprintable-location",
+        "ref-outside-the-root",
+        "range-past-eof",
+        "range-ending-past-eof",
+    ],
 )
 def test_verified_without_a_fingerprinted_anchor_is_refused(tmp_path, kw):
     _, store = _repo_with_store(tmp_path, SOURCE)
@@ -699,6 +753,21 @@ def test_a_legacy_finding_without_the_keys_validates(tmp_path):
     assert findings.validate_file(_hand_written(store, "")) == []
 
 
+_SHA = "abcdef0123456789"
+
+
+def test_a_fingerprint_of_source_that_has_changed_is_still_a_valid_record(tmp_path):
+    """`validate` judges the record. Whether its source moved is what `recheck` says."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    for extra in (
+        f"location: src/auth.py:1\nlocation_sha: {_SHA}\n",
+        f'refs: ["src/auth.py:1@{_SHA}"]\n',
+    ):
+        path = _hand_written(store, f"verification: verified\n{extra}")
+        assert findings.validate_file(path) == []
+        assert [r["state"] for r in findings.recheck_locations(store)] == ["changed"]
+
+
 @pytest.mark.parametrize(
     ("extra", "error"),
     [
@@ -710,6 +779,16 @@ def test_a_legacy_finding_without_the_keys_validates(tmp_path):
         ("refs: [1]\n", "malformed refs: 1 is not path:START-END"),
         ('refs: ["src/auth.py"]\n', "malformed refs: 'src/auth.py' is not"),
         ("verification: verified\nrefs: [1]\n", "no anchor is fingerprinted"),
+        # A fingerprint is one of the coordinate beside it, and of nothing without one.
+        (f"verification: verified\nlocation_sha: {_SHA}\n", "no anchor is fingerprinted"),
+        (
+            f"verification: verified\nlocation: the CI pipeline\nlocation_sha: {_SHA}\n",
+            "no anchor is fingerprinted",
+        ),
+        (
+            "verification: verified\nlocation: src/auth.py:1\nlocation_sha: none\n",
+            "no anchor is fingerprinted",
+        ),
     ],
 )
 def test_validate_rejects_a_bad_verification_or_refs_value(tmp_path, extra, error):
@@ -1740,6 +1819,39 @@ def test_a_defect_site_overlap_warns_the_same_auditor_too(tmp_path, location, wa
         assert "record the other entry point as a ref" in lines[-1]
 
 
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "./src/auth.py",
+        "src//auth.py",
+        "src/../src/auth.py",
+        "{repo}/src/auth.py",
+        "linked.py",
+    ],
+)
+def test_a_defect_site_is_the_file_its_path_leads_to(tmp_path, spelling):
+    """Each spelling has the same fingerprint, so each names the same source."""
+    repo, store = _repo_with_store(tmp_path, SOURCE)
+    (repo / "linked.py").symlink_to("src/auth.py")
+    location = spelling.format(repo=repo) + ":4"
+    assert findings.location_fingerprint(repo, location) == findings.location_fingerprint(
+        repo, "src/auth.py:4"
+    )
+    _at(store, "security", "src/auth.py", "src/auth.py:4-5", "Injection via /search")
+    lines = findings.overlapping_open_findings(store, "security", "b", None, location)
+    assert "Injection via /search" in "\n".join(lines)
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["../outside.py", "src/a\0b.py", "src/\ud800.py"],
+    ids=["outside", "nul", "lone-surrogate"],
+)
+def test_a_site_outside_the_repository_or_in_no_file_keeps_its_path(tmp_path, path):
+    repo, _ = _repo_with_store(tmp_path, SOURCE)
+    assert findings.location_site(f"{path}:3-4", repo) == (path, 3, 4)
+
+
 def test_both_overlaps_are_reported_together(tmp_path):
     _, store = _repo_with_store(tmp_path, SOURCE)
     _at(store, "dead-code", "src/auth.py", "src/auth.py:2", "Unused import")
@@ -1949,16 +2061,20 @@ def test_cli_mutation_leaves_index_fresh(tmp_path, mutation):
 
 
 _TOO_DEEP = "[" * 1_000 + "]" * 1_000
+_NOT_JSON = pytest.mark.parametrize(
+    "text", [_TOO_DEEP, "1" * 4301], ids=["too-deep", "a-number-too-long"]
+)
 
 
+@_NOT_JSON
 @pytest.mark.usefixtures("json_on_a_small_stack")
-def test_a_ledger_line_nested_too_deep_is_reported_like_any_malformed_one(tmp_path, capsys):
-    """`json` gives up with a RecursionError there, which is no JSONDecodeError. One such
-    line stopped every command that reads the ledger."""
+def test_a_ledger_line_json_gives_up_on_is_reported_like_any_malformed_one(tmp_path, capsys, text):
+    """`json` raises a RecursionError for the one and a plain ValueError for the other, and
+    neither is a JSONDecodeError. One such line stopped every command that reads the ledger."""
     fid = _new(tmp_path).stem
     findings.resolve_finding(tmp_path, fid, "fixed", "done")
     with findings.ledger_path(tmp_path).open("a", encoding="utf-8") as f:
-        f.write(_TOO_DEEP + "\n")
+        f.write(text + "\n")
     assert any(":2: invalid JSON" in e for e in findings.validate_store(tmp_path))
     errors: list[str] = []
     assert [rec["id"] for rec in findings.read_ledger(tmp_path, errors)] == [fid]
@@ -1969,10 +2085,22 @@ def test_a_ledger_line_nested_too_deep_is_reported_like_any_malformed_one(tmp_pa
     assert "| security  | 0    | 1 " in (tmp_path / "INDEX.md").read_text(encoding="utf-8")
 
 
+def test_a_ledger_that_is_not_utf8_is_reported_and_not_a_traceback(tmp_path, capsys):
+    fid = _new(tmp_path).stem
+    findings.ledger_path(tmp_path).write_bytes(b'"\xff"\n')
+    assert findings.main(["list", "--root", str(tmp_path)]) == 0
+    out, err = capsys.readouterr()
+    assert fid in out and "cannot read" in err
+    assert any("cannot read" in e for e in findings.validate_store(tmp_path))
+    findings.write_index(tmp_path)
+    assert "cannot read" in capsys.readouterr().err
+
+
+@_NOT_JSON
 @pytest.mark.usefixtures("json_on_a_small_stack")
-def test_a_baseline_nested_too_deep_is_reported(tmp_path):
+def test_a_baseline_json_gives_up_on_is_reported(tmp_path, text):
     _new(tmp_path)
-    findings.baseline_path(tmp_path).write_text(_TOO_DEEP, encoding="utf-8")
+    findings.baseline_path(tmp_path).write_text(text, encoding="utf-8")
     errors: list[str] = []
     assert findings.read_baseline(tmp_path, errors) == set()
     assert "unreadable baseline" in errors[0]

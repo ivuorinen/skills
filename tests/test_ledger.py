@@ -46,6 +46,18 @@ def _verdict(runs: Path, cid: str, run: str = "r1", **over) -> dict:
     return ledger.append(runs, run, {"kind": "verdict", "cid": cid, **over})
 
 
+def _found(runs: Path, **filters) -> list[dict]:
+    return ledger.query(runs, "r1", **filters)["entries"]
+
+
+def _planted(runs: Path, *lines: dict | str) -> Path:
+    """A ledger nobody appended to: the lines as they are given."""
+    runs.mkdir(parents=True, exist_ok=True)
+    text = [line if isinstance(line, str) else json.dumps(line) for line in lines]
+    (runs / "r1.jsonl").write_text("\n".join(text) + "\n", encoding="utf-8")
+    return runs / "r1.jsonl"
+
+
 # ── run ids, paths and storage ───────────────────────────────────────────────
 @pytest.mark.parametrize("run_id", ["../x", "a/b", "A", "-a", "", "a" * 65, "a.b", "a b"])
 def test_a_run_id_that_could_leave_the_directory_is_refused(tmp_path, run_id):
@@ -97,13 +109,38 @@ def test_a_ledger_is_read_up_to_its_limit_only(tmp_path):
         ledger.read(runs, "r1")
 
 
+def test_an_entry_that_would_end_the_reading_of_its_ledger_is_refused(tmp_path, monkeypatch):
+    """It was stored, and from then on nobody could read what the run held before it."""
+    _, runs = _repo(tmp_path)
+    path = runs / "r1.jsonl"
+    cid = _candidate(runs)["cid"]
+    first = path.stat().st_size
+    _verdict(runs, cid, status="unverified")
+    held = path.read_bytes()
+    monkeypatch.setattr(ledger, "_MAX_BYTES", len(held) + first)
+    _candidate(runs)  # exactly the room that is left
+    full = path.read_bytes()
+    assert len(full) == ledger._MAX_BYTES
+    for more in (lambda: _candidate(runs), lambda: _verdict(runs, cid, status="unverified")):
+        with pytest.raises(ledger.LedgerError, match=r"r1\.jsonl has no room .*start another run"):
+            more()
+    assert path.read_bytes() == full
+    assert ledger.summary(runs, "r1")["entries"] == 3
+    with pytest.raises(ledger.LedgerError, match="has no room"):
+        ledger.append(
+            runs, "r2", {"kind": "intent", "location": "src/app.py:1", "scope": "x" * len(full)}
+        )
+    assert ledger.runs(runs) == ["r1"]
+
+
 @pytest.mark.parametrize(
     ("held", "said"),
     [
         (b"[" * 1_000 + b"]" * 1_000, "line 1 is not JSON"),
+        (b"1" * 4301, "line 1 is not JSON"),
         (b"\xff\n", "is not UTF-8 text"),
     ],
-    ids=["nested-too-deep", "undecodable"],
+    ids=["nested-too-deep", "a-number-too-long", "undecodable"],
 )
 @pytest.mark.usefixtures("json_on_a_small_stack")
 def test_a_ledger_that_cannot_be_parsed_is_an_error_and_is_left_alone(tmp_path, held, said):
@@ -168,13 +205,91 @@ def test_a_line_that_is_not_json_stops_the_read_naming_the_line(tmp_path):
         ledger.read(runs, "r1")
 
 
-@pytest.mark.parametrize("line", ['["a list"]', '{"kind": "rumour"}'])
-def test_a_line_that_is_not_an_entry_stops_the_read(tmp_path, line):
+_STORED = {
+    "kind": "candidate",
+    "cid": "c1",
+    "lens": "security",
+    "location": "src/app.py:4@abcdef0123456789",
+    "class": "sql-injection",
+    "est_severity": "high",
+    "tier": "V3",
+}
+_JUDGED = {"kind": "verdict", "cid": "c1", "status": "unverified", "steps": {}, "evidence": []}
+
+
+@pytest.mark.parametrize(
+    ("line", "said"),
+    [
+        ([], "must be a JSON object"),
+        ({"kind": "rumour"}, "kind must be one of"),
+        ({"kind": "verdict", "evidence": 1}, "missing cid, status"),
+        (_JUDGED | {"evidence": 1}, "evidence must be a list"),
+        (_JUDGED | {"evidence": ["nowhere"]}, "is not path:START-END"),
+        (_JUDGED | {"steps": {"9": "pass"}}, "steps keys are"),
+        (_JUDGED | {"cid": "orphan"}, "no candidate orphan in this run"),
+        (_JUDGED | {"status": "verified"}, "'verified' needs an evidence anchor"),
+        (_JUDGED | {"status": "refuted"}, "V3 refutation needs its contradicting anchor"),
+        (_STORED | {"tier": "V9"}, "tier must be one of"),
+        (_STORED | {"tier": "V1"}, "a tier only rises"),
+        (_STORED | {"cid": ""}, "cid must be a non-empty string"),
+        ({k: v for k, v in _STORED.items() if k != "cid"}, "cid must be a non-empty string"),
+    ],
+    ids=[
+        "a-list",
+        "no-such-kind",
+        "half-a-verdict",
+        "evidence-that-is-no-list",
+        "evidence-that-is-no-anchor",
+        "no-such-step",
+        "verdict-on-no-candidate",
+        "verified-on-nothing",
+        "refuted-on-nothing",
+        "no-such-tier",
+        "a-tier-that-falls",
+        "an-empty-cid",
+        "no-cid",
+    ],
+)
+def test_a_stored_line_append_would_refuse_stops_every_read(tmp_path, line, said):
+    """A verdict on no candidate was counted as verified, and evidence of the wrong type
+    ended `query` in a TypeError."""
     _, runs = _repo(tmp_path)
-    runs.mkdir(parents=True)
-    (runs / "r1.jsonl").write_text(line + "\n", encoding="utf-8")
-    with pytest.raises(ledger.LedgerError, match="line 1 is not a ledger entry"):
-        ledger.query(runs, "r1")
+    path = _planted(runs, _STORED, line)
+    held = path.read_bytes()
+    for use in (_candidate, lambda r: ledger.query(r, "r1"), lambda r: ledger.summary(r, "r1")):
+        with pytest.raises(ledger.LedgerError, match="line 2 is not a ledger entry") as raised:
+            use(runs)
+        assert said in str(raised.value)
+    assert path.read_bytes() == held
+
+
+def test_a_run_that_append_wrote_reads_back_as_it_was_stored(tmp_path):
+    """Control for the refusals above, over each kind and every optional key."""
+    _, runs = _repo(tmp_path)
+    stored = [
+        ledger.append(runs, "r1", {"kind": "intent", "location": "src/gone.py:1", "scope": "auth"}),
+        _candidate(runs, tier="V1"),
+        _candidate(runs),
+    ]
+    stored.append(
+        _verdict(
+            runs,
+            stored[1]["cid"],
+            status="refuted",
+            steps={"4": "infeasible: no test host"},
+            evidence=["src/app.py:2-3", "src/gone.py:1"],
+            finding_id="security-1",
+            reason="the guard holds",
+        )
+    )
+    assert ledger.read(runs, "r1") == stored
+
+
+def test_text_an_older_copy_stored_unmasked_is_masked_when_it_is_read(tmp_path):
+    _, runs = _repo(tmp_path)
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    _planted(runs, {"kind": "intent", "location": "src/app.py:1", "scope": f"saw {secret}"})
+    assert secret not in json.dumps(ledger.query(runs, "r1"))
 
 
 def test_reading_a_run_with_no_ledger_names_the_runs_that_exist(tmp_path):
@@ -262,15 +377,27 @@ def test_a_candidate_cid_is_derived_by_the_tool_and_never_taken_from_the_caller(
     with pytest.raises(ledger.LedgerError, match="cid is derived by the tool"):
         _candidate(runs, cid="mine")
     first = _candidate(runs)
-    assert first["cid"] == ledger.candidate_id("security", "src/app.py:4-4", "sql-injection")
+    assert first["cid"] == ledger.candidate_id(
+        "security", "src/app.py:4-4", "sql-injection", tmp_path
+    )
     assert _candidate(runs, location="src/app.py:4-4")["cid"] == first["cid"]
     assert _candidate(runs, **{"class": "ssrf"})["cid"] != first["cid"]
     assert _candidate(runs, lens="errors")["cid"] != first["cid"]
 
 
-def test_candidate_id_refuses_a_location_with_no_line():
+@pytest.mark.parametrize("path", ["./src/app.py", "src/../src/app.py", "{repo}/src/app.py"])
+def test_every_spelling_of_one_file_is_one_candidate(tmp_path, path):
+    repo, runs = _repo(tmp_path)
+    cid = _candidate(runs)["cid"]
+    location = path.format(repo=repo) + ":4"
+    assert _candidate(runs, location=location)["cid"] == cid
+    assert len(_found(runs, overlapping=location)) == 2
+    assert len(_found(runs, overlapping="src/app.py:4")) == 2
+
+
+def test_candidate_id_refuses_a_location_with_no_line(tmp_path):
     with pytest.raises(ledger.LedgerError, match="path:LINE"):
-        ledger.candidate_id("security", "src/app.py", "sql-injection")
+        ledger.candidate_id("security", "src/app.py", "sql-injection", tmp_path)
 
 
 def test_every_text_field_is_redacted(tmp_path):
@@ -367,19 +494,40 @@ def test_the_tier_a_refutation_is_judged_at_is_the_candidates_highest(tmp_path):
         _verdict(runs, cid, status="refuted", evidence=["src/app.py:2"])
 
 
+@pytest.mark.parametrize("status", ["refuted", "unverified", "verified"])
+def test_a_verdict_counts_for_the_tier_it_was_given_at(tmp_path, status):
+    """A V2 refutation needs neither anchor nor step 4. Once its candidate rose to V3 the
+    summary named it a V3 refutation, and no longer an open hypothesis."""
+    _, runs = _repo(tmp_path)
+    cid = _candidate(runs, tier="V2")["cid"]
+    evidence = ["src/app.py:4"] if status == "verified" else []
+    _verdict(runs, cid, status=status, evidence=evidence)
+    _candidate(runs, tier="V2")
+    judged = ledger.summary(runs, "r1")
+    assert judged["by_status"][status] == 1 and judged["open_hypotheses"] == []
+    _candidate(runs, tier="V3")
+    risen = ledger.summary(runs, "r1")
+    assert sum(risen["by_status"].values()) == 0
+    assert risen["v3_refutations"] == []
+    assert [(h["cid"], h["tier"]) for h in risen["open_hypotheses"]] == [(cid, "V3")]
+    assert [e["status"] for e in _found(runs, kind="verdict")] == [status]
+    _verdict(runs, cid, status="refuted", steps={"4": "pass"}, evidence=["src/app.py:2"])
+    assert ledger.summary(runs, "r1")["v3_refutations"] == [cid]
+
+
 # ── query and summary ────────────────────────────────────────────────────────
 def test_query_filters_by_kind_status_and_overlapping_range(tmp_path):
     _, runs = _repo(tmp_path)
     ledger.append(runs, "r1", {"kind": "intent", "location": "src/app.py:1-2", "scope": "auth"})
     cid = _candidate(runs)["cid"]
     _verdict(runs, cid, status="verified", evidence=["src/app.py:4"])
-    assert [e["kind"] for e in ledger.query(runs, "r1")] == ["intent", "candidate", "verdict"]
-    assert [e["kind"] for e in ledger.query(runs, "r1", kind="intent")] == ["intent"]
-    assert [e["kind"] for e in ledger.query(runs, "r1", status="verified")] == ["verdict"]
-    assert ledger.query(runs, "r1", status="refuted") == []
-    near = ledger.query(runs, "r1", overlapping="src/app.py:2-3")
+    assert [e["kind"] for e in _found(runs)] == ["intent", "candidate", "verdict"]
+    assert [e["kind"] for e in _found(runs, kind="intent")] == ["intent"]
+    assert [e["kind"] for e in _found(runs, status="verified")] == ["verdict"]
+    assert _found(runs, status="refuted") == []
+    near = _found(runs, overlapping="src/app.py:2-3")
     assert [e["kind"] for e in near] == ["intent"]
-    assert ledger.query(runs, "r1", overlapping="src/other.py:4") == []
+    assert _found(runs, overlapping="src/other.py:4") == []
     with pytest.raises(ledger.LedgerError, match="overlapping must be"):
         ledger.query(runs, "r1", overlapping="src/app.py")
 
@@ -389,19 +537,42 @@ def test_query_reports_whether_each_recorded_read_still_holds(tmp_path):
     ledger.append(runs, "r1", {"kind": "intent", "location": "src/app.py:1", "scope": "auth"})
     cid = _candidate(runs)["cid"]
     _verdict(runs, cid, status="unverified", evidence=["src/gone.py:1"])
-    states = [e["anchor_state"] for e in ledger.query(runs, "r1", repo=repo)]
+    states = [e["anchor_state"] for e in _found(runs, repo=repo)]
     assert states == ["unchanged", "unchanged", "unfingerprinted"]
     (repo / "src" / "app.py").write_text(SOURCE.replace("run(q)", "run(clean(q))"), "utf-8")
-    states = [e["anchor_state"] for e in ledger.query(runs, "r1", repo=repo)]
+    states = [e["anchor_state"] for e in _found(runs, repo=repo)]
     assert states == ["unchanged", "changed", "unfingerprinted"]
 
 
-def test_query_refuses_an_entry_whose_anchor_was_corrupted(tmp_path):
+def test_a_read_of_one_range_does_not_license_reuse_of_another(tmp_path):
+    """The range asked for was never read, and the one beside it said `unchanged`."""
     _, runs = _repo(tmp_path)
-    runs.mkdir(parents=True)
-    (runs / "r1.jsonl").write_text('{"kind": "intent", "location": "nowhere"}\n', "utf-8")
-    with pytest.raises(ledger.LedgerError, match="malformed anchor"):
-        ledger.query(runs, "r1")
+    cid = _candidate(runs)["cid"]
+    _verdict(runs, cid, status="unverified", evidence=["src/app.py:2", "src/gone.py:7"])
+    (entry,) = _found(runs, overlapping="src/gone.py:7")
+    assert entry["anchor_state"] == "unfingerprinted"
+
+
+def test_query_gives_a_part_and_says_where_the_next_one_begins(tmp_path):
+    _, runs = _repo(tmp_path)
+    intent = {"kind": "intent", "location": "src/app.py:1"}
+    for n in range(ledger.PAGE + 1):
+        ledger.append(runs, "r1", intent | {"scope": str(n)})
+    _candidate(runs)
+    part = ledger.query(runs, "r1", kind="intent")
+    assert (part["matched"], part["next_offset"]) == (ledger.PAGE + 1, ledger.PAGE)
+    assert [e["scope"] for e in part["entries"]] == [str(n) for n in range(ledger.PAGE)]
+    rest = ledger.query(runs, "r1", kind="intent", offset=ledger.PAGE)
+    assert (rest["matched"], rest["next_offset"]) == (ledger.PAGE + 1, None)
+    assert [e["scope"] for e in rest["entries"]] == [str(ledger.PAGE)]
+    every = ledger.query(runs, "r1", kind="intent", limit=ledger.PAGE + 1)
+    assert len(every["entries"]) == ledger.PAGE + 1 and every["next_offset"] is None
+    assert ledger.query(runs, "r1", offset=900)["entries"] == []
+    for wrong in ({"offset": -1}, {"limit": 0}):
+        with pytest.raises(
+            ledger.LedgerError, match="offset must be 0 or more and limit 1 or more"
+        ):
+            ledger.query(runs, "r1", **wrong)
 
 
 def test_summary_counts_the_latest_verdict_and_lists_open_hypotheses(tmp_path):
@@ -411,18 +582,16 @@ def test_summary_counts_the_latest_verdict_and_lists_open_hypotheses(tmp_path):
     _verdict(runs, judged, status="unverified")
     _verdict(runs, judged, status="verified", evidence=["src/app.py:4"])
     open_cid = _candidate(runs, lens="errors", tier="V1", location="src/app.py:3")["cid"]
-    with (runs / "r1.jsonl").open("a", encoding="utf-8") as f:
-        f.write('{"kind": "candidate", "cid": "hand", "tier": "V9"}\n')
     report = ledger.summary(runs, "r1")
-    assert report["entries"] == 6
-    assert report["by_kind"] == {"intent": 1, "candidate": 3, "verdict": 2}
+    assert report["entries"] == 5
+    assert report["by_kind"] == {"intent": 1, "candidate": 2, "verdict": 2}
     assert report["by_tier"] == {"V1": 1, "V2": 1, "V3": 0}
     assert report["by_status"] == {"verified": 1, "refuted": 0, "unverified": 0}
-    hypotheses = {h["cid"]: h for h in report["open_hypotheses"]}
-    assert set(hypotheses) == {open_cid, "hand"}
-    assert hypotheses[open_cid]["lens"] == "errors"
-    assert hypotheses[open_cid]["tier"] == "V1"
-    assert hypotheses["hand"]["tier"] is None
+    (hypothesis,) = report["open_hypotheses"]
+    assert hypothesis["cid"] == open_cid
+    assert (hypothesis["lens"], hypothesis["class"]) == ("errors", "sql-injection")
+    assert hypothesis["location"].startswith("src/app.py:3@")
+    assert hypothesis["tier"] == "V1"
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
@@ -458,21 +627,30 @@ def test_the_cli_appends_queries_and_summarises(tmp_path, capsys, monkeypatch):
     assert _cli(capsys, "append", "r1", "--root", str(runs), "--entry", "-")[0] == 0
     code, out, _ = _cli(capsys, "query", "r1", "--root", str(runs), "--kind", "verdict")
     assert code == 0
-    assert [e["status"] for e in json.loads(out)] == ["unverified"]
+    assert [e["status"] for e in json.loads(out)["entries"]] == ["unverified"]
     code, out, _ = _cli(
         capsys, "query", "r1", "--root", str(runs), "--status", "unverified", "--overlapping", "x:1"
     )
-    assert (code, json.loads(out)) == (0, [])
+    assert (code, json.loads(out)) == (0, {"matched": 0, "next_offset": None, "entries": []})
+    code, out, _ = _cli(capsys, "query", "r1", "--root", str(runs), "--limit", "1", "--offset", "1")
+    part = json.loads(out)
+    assert (code, part["matched"], part["next_offset"]) == (0, 2, None)
+    assert [e["kind"] for e in part["entries"]] == ["verdict"]
+    assert _cli(capsys, "query", "r1", "--root", str(runs), "--limit", "0")[0] == 1
     code, out, _ = _cli(capsys, "summary", "r1", "--root", str(runs))
     assert code == 0
     assert json.loads(out)["by_status"]["unverified"] == 1
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["[" * 1_000 + "]" * 1_000, "1" * 4301],
+    ids=["nested-too-deep", "a-number-too-long"],
+)
 @pytest.mark.usefixtures("json_on_a_small_stack")
-def test_an_entry_nested_too_deep_is_a_usage_error(tmp_path, capsys):
+def test_an_entry_json_gives_up_on_is_a_usage_error(tmp_path, capsys, text):
     _, runs = _repo(tmp_path)
-    deep = "[" * 1_000 + "]" * 1_000
-    code, out, err = _cli(capsys, "append", "r1", "--root", str(runs), "--entry", deep)
+    code, out, err = _cli(capsys, "append", "r1", "--root", str(runs), "--entry", text)
     assert (code, out) == (2, "")
     assert "--entry must be a JSON object" in err
 
@@ -493,6 +671,24 @@ def test_the_cli_exit_codes(tmp_path, capsys):
     intent = json.dumps({"kind": "intent", "location": "src/app.py:1", "scope": "x"})
     code, _, err = _cli(capsys, "append", "r1", "--root", str(a_file), "--entry", intent)
     assert code == 1 and err.startswith("Error: ")
+
+
+@pytest.mark.parametrize(
+    "over",
+    [{"location": "src/\ud800.py:1"}, {"scope": "a \ud800"}],
+    ids=["in-a-path", "in-a-text"],
+)
+def test_a_character_utf8_cannot_store_is_refused_and_stores_nothing(tmp_path, capsys, over):
+    _, runs = _repo(tmp_path)
+    entry = json.dumps({"kind": "intent", "location": "src/app.py:1", "scope": "x"} | over)
+    code, out, err = _cli(capsys, "append", "r1", "--root", str(runs), "--entry", entry)
+    assert (code, out) == (1, "") and "surrogates not allowed" in err
+    assert ledger.runs(runs) == []
+
+
+def test_a_name_no_file_can_have_is_an_anchor_without_a_fingerprint(tmp_path):
+    _, runs = _repo(tmp_path)
+    assert _candidate(runs, location="src/a\0b.py:1")["location"] == "src/a\0b.py:1"
 
 
 def test_the_module_runs_as_a_script(tmp_path, capsys, monkeypatch):

@@ -1443,12 +1443,13 @@ def _ledger_append(args: dict) -> str:
 @tool(
     "np_ledger_query",
     "Read a run's ledger. With `summary: true`: counts by kind, by tier (each "
-    "candidate's highest) and by status (each candidate's latest verdict), the "
-    "candidates with no verdict (open hypotheses), and the cid of every V3 refutation. "
+    "candidate's highest) and by status (each candidate's latest verdict at that tier), the "
+    "candidates with no such verdict (open hypotheses), and the cid of every V3 refutation. "
     "Otherwise the entries, filtered by `kind`, `status` and `overlapping` "
     "('path:A-B', any anchor in that range), each with `anchor_state`: 'unchanged' "
-    "only when every fingerprinted anchor still matches, which is what licenses "
-    "reusing that read.",
+    "only when every anchor was read and still matches, which is what licenses "
+    f"reusing that read. {ledger.PAGE} entries unless `limit` says otherwise; `matched` is how "
+    "many there are, and `next_offset` the `offset` of the next ones (null: no more).",
     {
         "type": "object",
         "properties": {
@@ -1458,6 +1459,8 @@ def _ledger_append(args: dict) -> str:
             "kind": {"type": "string", "enum": list(ledger.KINDS)},
             "status": {"type": "string", "enum": list(ledger.STATUSES)},
             "overlapping": {"type": "string"},
+            "limit": {"type": "integer", "minimum": 1},
+            "offset": {"type": "integer", "minimum": 0},
         },
         "required": ["run_id"],
         "additionalProperties": False,
@@ -1467,7 +1470,8 @@ def _ledger_append(args: dict) -> str:
 def _ledger_query(args: dict) -> str:
     root = _project_root(args)
     runs = root / ledger.DEFAULT_ROOT
-    filters = {k: args.get(k, "") for k in ("kind", "status", "overlapping")}
+    names = ("kind", "status", "overlapping", "limit", "offset")
+    filters = {k: args[k] for k in names if k in args}
     if args.get("summary"):
         if given := sorted(k for k, v in filters.items() if v):
             raise ValueError(
@@ -2086,7 +2090,7 @@ def serve(stdin: TextIO, stdout: TextIO) -> None:
             continue
         try:
             req = json.loads(line)
-        except (json.JSONDecodeError, RecursionError) as e:  # the latter: nested too deep
+        except findings.NOT_JSON as e:
             # JSON-RPC 2.0: an unparseable frame gets a -32700 with id null. The
             # id is unrecoverable from a broken frame, so silence would leave a
             # client with an outstanding request blocked until its own timeout.

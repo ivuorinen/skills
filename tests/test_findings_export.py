@@ -44,6 +44,13 @@ def test_location_takes_the_start_of_a_line_range_area():
     assert fx._location("src/app.py:12-40") == ("src/app.py", 12)
 
 
+def test_a_line_number_with_more_digits_than_int_takes_is_no_line():
+    """`int()` refuses more than 4300, and the whole export ended with it."""
+    spec = f"src/a.py:{'1' * 4301}"
+    assert fx._location(spec) == ("src/a.py", None)
+    assert fx._region(spec) is None
+
+
 def test_location_does_not_mistake_a_windows_drive_or_trailing_colon():
     assert fx._location("src/a.py:") == ("src/a.py:", None)
 

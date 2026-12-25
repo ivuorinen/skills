@@ -27,12 +27,20 @@ covers the read, the check and the append:
     - every text field is redacted.
 
 They check an entry's shape, not its reasoning: a verdict that cites the right
-anchors for the wrong reason passes.
+anchors for the wrong reason passes. Every read holds the stored lines to the same
+checks, so a ledger with a line that `append` would refuse is an error and no answer.
+
+A verdict counts for the tier its candidate had when it was given. One that has risen
+since is an open hypothesis again, until it is judged at the new tier.
 
 Usage:
     ledger.py append RUN_ID --entry JSON|-  [--root DIR]
-    ledger.py query RUN_ID [--kind K] [--status S] [--overlapping path:A-B] [--root DIR]
+    ledger.py query RUN_ID [--kind K] [--status S] [--overlapping path:A-B]
+                    [--limit N] [--offset N] [--root DIR]
     ledger.py summary RUN_ID [--root DIR]
+
+`query` prints {matched, next_offset, entries}: the first entries that match, and the
+--offset the next ones begin at, null where there are none.
 
 Exit codes: 0 success, 1 refused entry or unreadable ledger, 2 usage error.
 """
@@ -45,6 +53,7 @@ import re
 import stat
 import sys
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -71,6 +80,8 @@ _FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 # What is read of one ledger. Every append reads all of it, so a run that got here is long
 # past what it can work with, and what is left at the path need not be a run's.
 _MAX_BYTES = 64 * 2**20
+# How many entries `query` gives where it is not told: a harness cuts a long answer.
+PAGE = 50
 _GITATTRIBUTES_BODY = (
     "# Managed by ledger.py (the nitpicker run ledger). Marks every run ledger in\n"
     "# this directory as generated, so GitHub collapses them in PR diffs.\n"
@@ -96,13 +107,13 @@ def runs(root: Path) -> list[str]:
     return sorted(p.stem for p in root.glob("*.jsonl") if _RUN_ID.fullmatch(p.stem))
 
 
-def candidate_id(lens: str, location: str, cls: str) -> str:
+def candidate_id(lens: str, location: str, cls: str, repo: Path) -> str:
     """The `cid` of a candidate: one value per lens, defect site and class.
 
-    The site is normalised to `path:START-END`, so `a.py:3` and `a.py:3-3`
+    The site is `findings.location_site`'s, so `a.py:3`, `a.py:3-3` and `./a.py:3`
     name the same candidate.
     """
-    site = findings.location_site(location)
+    site = findings.location_site(location, repo)
     if site is None:
         raise LedgerError(f"location must be path:LINE or path:START-END. Received: {location!r}")
     path, start, end = site
@@ -111,6 +122,17 @@ def candidate_id(lens: str, location: str, cls: str) -> str:
 
 
 # ── building an entry ────────────────────────────────────────────────────────
+# What a builder does with an entry's anchors: a new one's are fingerprinted, and a
+# stored one's are only read back.
+_Anchor = Callable[[list[str]], list[str]]
+
+
+def _read_back(refs: list[str]) -> list[str]:
+    for ref in refs:
+        findings.parse_ref(ref)
+    return refs
+
+
 def _text(entry: dict[str, Any], key: str) -> str:
     value = entry.get(key)
     if not isinstance(value, str) or not value.strip():
@@ -145,23 +167,20 @@ def _shaped(entry: object) -> dict[str, Any]:
     return entry
 
 
-def _intent(entry: dict[str, Any], repo: Path) -> dict[str, Any]:
+def _intent(entry: dict[str, Any], anchor: _Anchor) -> dict[str, Any]:
     return {
         "kind": "intent",
-        "location": findings.anchor_refs(repo, [_text(entry, "location")])[0],
+        "location": anchor([_text(entry, "location")])[0],
         "scope": _text(entry, "scope"),
     }
 
 
-def _candidate(entry: dict[str, Any], repo: Path) -> dict[str, Any]:
-    location = findings.anchor_refs(repo, [_text(entry, "location")])[0]
-    lens, cls = _text(entry, "lens"), _text(entry, "class")
+def _candidate(entry: dict[str, Any], anchor: _Anchor) -> dict[str, Any]:
     return {
         "kind": "candidate",
-        "cid": candidate_id(lens, findings.parse_ref(location)[0], cls),
-        "lens": lens,
-        "location": location,
-        "class": cls,
+        "lens": _text(entry, "lens"),
+        "location": anchor([_text(entry, "location")])[0],
+        "class": _text(entry, "class"),
         "est_severity": _choice(entry, "est_severity", findings.SEVERITIES),
         "tier": _choice(entry, "tier", TIERS),
     }
@@ -182,7 +201,7 @@ def _steps(value: object) -> dict[str, str]:
     return out
 
 
-def _verdict(entry: dict[str, Any], repo: Path) -> dict[str, Any]:
+def _verdict(entry: dict[str, Any], anchor: _Anchor) -> dict[str, Any]:
     evidence: object = entry.get("evidence", [])
     if not isinstance(evidence, list) or not all(isinstance(e, str) for e in evidence):
         raise LedgerError(
@@ -193,7 +212,7 @@ def _verdict(entry: dict[str, Any], repo: Path) -> dict[str, Any]:
         "cid": _text(entry, "cid"),
         "status": _choice(entry, "status", STATUSES),
         "steps": _steps(entry.get("steps", {})),
-        "evidence": findings.anchor_refs(repo, cast("list[str]", evidence)),
+        "evidence": anchor(cast("list[str]", evidence)),
     }
     for key in ("finding_id", "reason"):
         if key in entry:
@@ -204,22 +223,32 @@ def _verdict(entry: dict[str, Any], repo: Path) -> dict[str, Any]:
 _BUILDERS = {"intent": _intent, "candidate": _candidate, "verdict": _verdict}
 
 
+def _built(entry: object, anchor: _Anchor) -> dict[str, Any]:
+    shaped = _shaped(entry)
+    return _BUILDERS[shaped["kind"]](shaped, anchor)
+
+
+def _stored(entry: object) -> dict[str, Any]:
+    """A line of a ledger as the entry it holds, built the way a new one is.
+
+    So text that an older copy stored unmasked is masked in what a reader is given.
+    """
+    if not isinstance(entry, dict) or entry.get("kind") != "candidate":
+        return _built(entry, _read_back)
+    given = cast("dict[str, Any]", entry)
+    cid = _text(given, "cid")
+    return _built({k: v for k, v in given.items() if k != "cid"}, _read_back) | {"cid": cid}
+
+
 # ── the checks against what the run already holds ────────────────────────────
 def _tiers(entries: list[dict[str, Any]]) -> dict[str, str]:
-    """Each candidate's highest recorded tier."""
-    held: dict[str, str] = {}
-    for e in entries:
-        tier = e.get("tier")
-        if e.get("kind") != "candidate" or tier not in TIERS:
-            continue
-        cid = str(e.get("cid", ""))
-        if cid not in held or TIERS.index(tier) > TIERS.index(held[cid]):
-            held[cid] = tier
-    return held
+    """Each candidate's tier: the last one recorded, since a tier only rises."""
+    return {e["cid"]: e["tier"] for e in entries if e["kind"] == "candidate"}
 
 
-def _check(entry: dict[str, Any], entries: list[dict[str, Any]]) -> None:
-    held = _tiers(entries).get(entry.get("cid", ""))
+def _check(entry: dict[str, Any], tiers: dict[str, str]) -> None:
+    """Refuse an entry that the run so far, with its candidates at `tiers`, does not allow."""
+    held = tiers.get(entry.get("cid", ""))
     if entry["kind"] == "candidate":
         if held and TIERS.index(entry["tier"]) < TIERS.index(held):
             raise LedgerError(
@@ -288,19 +317,36 @@ def _read(root: Path, path: Path) -> list[dict[str, Any]]:
     except FileNotFoundError:
         return []
     entries: list[dict[str, Any]] = []
+    tiers: dict[str, str] = {}
     # `\n` only: ensure_ascii=False leaves U+2028 raw inside a record, and
     # splitlines() would break the record there.
     for n, line in enumerate(text.split("\n"), 1):
         if not line.strip():
             continue
         try:
-            entry: object = json.loads(line)
-        except (json.JSONDecodeError, RecursionError) as e:  # the latter: nested too deep
+            line_holds: object = json.loads(line)
+        except findings.NOT_JSON as e:
             raise LedgerError(f"{path.name} line {n} is not JSON ({e}); repair it first") from e
-        if not isinstance(entry, dict) or cast("dict[str, Any]", entry).get("kind") not in KINDS:
-            raise LedgerError(f"{path.name} line {n} is not a ledger entry")
-        entries.append(cast("dict[str, Any]", entry))
+        try:
+            entry = _stored(line_holds)
+            _check(entry, tiers)
+        except (LedgerError, ValueError) as e:  # the latter: a malformed anchor
+            raise LedgerError(
+                f"{path.name} line {n} is not a ledger entry ({e}); repair it first"
+            ) from e
+        tiers |= _tiers([entry])
+        entries.append(entry)
     return entries
+
+
+def _require_room(path: Path, entry: dict[str, Any]) -> None:
+    """Refuse an entry that would leave more in the ledger than is read of it."""
+    held = path.stat().st_size if path.exists() else 0
+    if held + len(findings.record_bytes(entry)) > _MAX_BYTES:
+        raise LedgerError(
+            f"{path.name} has no room for this entry: at most {_MAX_BYTES} bytes of a run are "
+            "read. Nothing was stored; start another run, and record there what is still open"
+        )
 
 
 def append(root: Path, run_id: str, entry: object, repo: Path | None = None) -> dict[str, Any]:
@@ -310,10 +356,14 @@ def append(root: Path, run_id: str, entry: object, repo: Path | None = None) -> 
     holding `root`.
     """
     path = ledger_file(root, run_id)
-    shaped = _shaped(entry)
-    built = _BUILDERS[shaped["kind"]](shaped, repo or findings.find_repo_root(root) or root)
+    base = repo or findings.repo_of(root)
+    built = _built(entry, lambda refs: findings.anchor_refs(base, refs))
+    if built["kind"] == "candidate":
+        site = findings.parse_ref(built["location"])[0]
+        built["cid"] = candidate_id(built["lens"], site, built["class"], base)
     with findings.store_lock(root):
-        _check(built, _read(root, path))
+        _check(built, _tiers(_read(root, path)))
+        _require_room(path, built)
         findings.append_jsonl(root, path, built)
     findings.ensure_store_gitattributes(root, _GITATTRIBUTES_BODY)
     return built
@@ -330,11 +380,15 @@ def read(root: Path, run_id: str) -> list[dict[str, Any]]:
 
 def _anchors(entry: dict[str, Any]) -> list[tuple[str, str]]:
     refs = [entry["location"]] if "location" in entry else []
-    refs += entry.get("evidence", [])
-    try:
-        return [findings.parse_ref(ref) for ref in refs]
-    except ValueError as e:
-        raise LedgerError(f"an entry holds a malformed anchor: {e}") from e
+    return [findings.parse_ref(ref) for ref in refs + entry.get("evidence", [])]
+
+
+def _touches(entry: dict[str, Any], site: tuple[str, int, int], repo: Path) -> bool:
+    """Whether any anchor of `entry` falls in `site`."""
+    return any(
+        findings.sites_overlap(site, findings.location_site(spec, repo))
+        for spec, _ in _anchors(entry)
+    )
 
 
 def query(
@@ -344,63 +398,86 @@ def query(
     kind: str = "",
     status: str = "",
     overlapping: str = "",
+    offset: int = 0,
+    limit: int = PAGE,
     repo: Path | None = None,
-) -> list[dict[str, Any]]:
-    """The run's entries, filtered, each with its `anchor_state`.
+) -> dict[str, Any]:
+    """The run's entries, filtered, each with its `anchor_state`: `limit` from `offset` on.
+
+    `matched` is how many there are in all, and `next_offset` where the next ones begin,
+    None after the last.
 
     `overlapping` keeps an entry when any anchor falls in that range of the same
-    file. `anchor_state` is `findings.anchors_state` over the entry's
-    fingerprinted anchors: `unchanged` is what licenses reusing a recorded read.
+    file. `anchor_state` is `findings.anchors_state` over every anchor of the entry:
+    `unchanged` is what licenses reusing a recorded read, whichever range was asked for.
     """
-    site = findings.location_site(overlapping) if overlapping else None
+    if offset < 0 or limit < 1:
+        raise LedgerError(
+            "offset must be 0 or more and limit 1 or more. "
+            f"Received: offset {offset}, limit {limit}"
+        )
+    repo = repo or findings.repo_of(root)
+    site = findings.location_site(overlapping, repo) if overlapping else None
     if overlapping and site is None:
         raise LedgerError(
             f"overlapping must be path:LINE or path:START-END. Received: {overlapping!r}"
         )
-    repo = repo or findings.find_repo_root(root) or root
-    out: list[dict[str, Any]] = []
-    for entry in read(root, run_id):
-        if (kind and entry["kind"] != kind) or (status and entry.get("status") != status):
-            continue
-        anchors = _anchors(entry)
-        if site and not any(
-            findings.sites_overlap(site, findings.location_site(spec)) for spec, _ in anchors
-        ):
-            continue
-        fingerprinted = [(spec, sha) for spec, sha in anchors if sha]
-        out.append({**entry, "anchor_state": findings.anchors_state(repo, fingerprinted)})
-    return out
+    wanted = {k: v for k, v in (("kind", kind), ("status", status)) if v}
+    matched = [
+        entry
+        for entry in read(root, run_id)
+        if all(entry.get(k) == v for k, v in wanted.items())
+        and (site is None or _touches(entry, site, repo))
+    ]
+    end = offset + limit
+    return {
+        "matched": len(matched),
+        "next_offset": end if end < len(matched) else None,
+        "entries": [
+            {**entry, "anchor_state": findings.anchors_state(repo, _anchors(entry))}
+            for entry in matched[offset:end]
+        ],
+    }
+
+
+def _standing(entries: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """Each candidate as first recorded but at its tier now, and its latest verdict there."""
+    candidates: dict[str, dict[str, Any]] = {}
+    latest: dict[str, str] = {}
+    for e in entries:
+        if e["kind"] == "verdict":
+            latest[e["cid"]] = e["status"]
+        elif e["kind"] == "candidate":
+            first = candidates.setdefault(e["cid"], e)
+            if first["tier"] != e["tier"]:
+                candidates[e["cid"]] = first | {"tier": e["tier"]}
+                latest.pop(e["cid"], None)
+    return candidates, latest
 
 
 def summary(root: Path, run_id: str) -> dict[str, Any]:
     """Counts by kind, tier and status, the open hypotheses and the V3 refutations.
 
-    A candidate's tier is its highest and its status its latest verdict's. An
-    open hypothesis is a candidate with no verdict at all.
+    A candidate's tier is its highest and its status the latest verdict's at that
+    tier. An open hypothesis is a candidate with none: never judged, or judged at a
+    lower tier, where a verdict was asked for less.
     """
     entries = read(root, run_id)
-    tiers = _tiers(entries)
-    candidates: dict[str, dict[str, Any]] = {}
-    latest: dict[str, str] = {}
-    for e in entries:
-        if e["kind"] == "candidate":
-            candidates.setdefault(str(e.get("cid", "")), e)
-        elif e["kind"] == "verdict":
-            latest[str(e.get("cid", ""))] = str(e.get("status", ""))
+    candidates, latest = _standing(entries)
     kinds = Counter(e["kind"] for e in entries)
     return {
         "run_id": run_id,
         "entries": len(entries),
         "by_kind": {k: kinds[k] for k in KINDS},
-        "by_tier": {t: sum(1 for v in tiers.values() if v == t) for t in TIERS},
+        "by_tier": {t: sum(1 for c in candidates.values() if c["tier"] == t) for t in TIERS},
         "by_status": {s: sum(1 for v in latest.values() if v == s) for s in STATUSES},
         "open_hypotheses": [
-            {k: c.get(k) for k in ("cid", "lens", "location", "class")} | {"tier": tiers.get(cid)}
+            {k: c[k] for k in ("cid", "lens", "location", "class", "tier")}
             for cid, c in candidates.items()
             if cid not in latest
         ],
         "v3_refutations": sorted(
-            cid for cid, s in latest.items() if s == "refuted" and tiers.get(cid) == "V3"
+            cid for cid, s in latest.items() if s == "refuted" and candidates[cid]["tier"] == "V3"
         ),
     }
 
@@ -414,7 +491,7 @@ def _entry_arg(raw: str) -> object:
     text = sys.stdin.read() if raw == "-" else raw
     try:
         return json.loads(text)
-    except (json.JSONDecodeError, RecursionError) as e:
+    except findings.NOT_JSON as e:
         raise _UsageError(
             f"--entry must be a JSON object ({e}). Received: {findings.redact(text[:80])!r}"
         ) from e
@@ -453,6 +530,10 @@ def _parser() -> argparse.ArgumentParser:
                 default="",
                 help="only entries with an anchor in this path:START-END range",
             )
+            cmd.add_argument(
+                "--limit", type=int, default=PAGE, help=f"how many entries (default {PAGE})"
+            )
+            cmd.add_argument("--offset", type=int, default=0, help="the first of them (default 0)")
     return parser
 
 
@@ -468,13 +549,15 @@ def main(argv: list[str] | None = None) -> int:
                 kind=args.kind or "",
                 status=args.status or "",
                 overlapping=args.overlapping,
+                offset=args.offset,
+                limit=args.limit,
             )
         else:
             result = summary(args.root, args.run_id)
     except _UsageError as e:
         print(f"Error: {e}", file=sys.stderr)
         return 2
-    except (findings.FindingError, OSError) as e:
+    except (findings.FindingError, OSError, UnicodeEncodeError) as e:  # a lone surrogate
         print(f"Error: {e}", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))

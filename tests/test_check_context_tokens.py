@@ -353,11 +353,16 @@ def test_a_baseline_of_the_wrong_json_shape_is_a_usage_error(tmp_path, capsys, p
     assert "must be a report object" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "content",
+    [b"[" * 1_000 + b"]" * 1_000, b"1" * 4301, b'"\xff"'],
+    ids=["nested-too-deep", "a-number-too-long", "not-utf8"],
+)
 @pytest.mark.usefixtures("json_on_a_small_stack")
-def test_a_baseline_nested_too_deep_is_a_usage_error(tmp_path, capsys):
+def test_a_baseline_json_gives_up_on_is_a_usage_error(tmp_path, capsys, content):
     root = _project(tmp_path)
     bad = tmp_path / "b.json"
-    bad.write_text("[" * 1_000 + "]" * 1_000, encoding="utf-8")
+    bad.write_bytes(content)
     assert _mod.main([str(root), "--baseline", str(bad)]) == 2
     assert "is not valid JSON" in capsys.readouterr().err
 

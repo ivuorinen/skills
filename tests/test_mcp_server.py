@@ -781,7 +781,9 @@ def test_non_dict_params_does_not_kill_loop():
 
 
 @pytest.mark.parametrize(
-    "frame", ["{not json", "[" * 1_000 + "]" * 1_000], ids=["not-json", "nested-too-deep"]
+    "frame",
+    ["{not json", "[" * 1_000 + "]" * 1_000, f'{{"id": {"1" * 4301}}}'],
+    ids=["not-json", "nested-too-deep", "a-number-too-long"],
 )
 @pytest.mark.usefixtures("json_on_a_small_stack")
 def test_unparseable_frame_gets_a_parse_error_reply(frame):
@@ -1119,8 +1121,13 @@ def test_ledger_tools_append_query_and_summarise_one_run(tmp_path):
         "evidence": ["src/app.py:1"],
     }
     assert _call(mod, "np_ledger_append", verdict)["isError"] is False
-    entries = _fenced_json(_call(mod, "np_ledger_query", {**base, "kind": "verdict"}), "run-ledger")
-    assert [e["anchor_state"] for e in entries] == ["unchanged"]
+    part = _fenced_json(_call(mod, "np_ledger_query", {**base, "kind": "verdict"}), "run-ledger")
+    assert (part["matched"], part["next_offset"]) == (1, None)
+    assert [e["anchor_state"] for e in part["entries"]] == ["unchanged"]
+    first = _fenced_json(_call(mod, "np_ledger_query", {**base, "limit": 1}), "run-ledger")
+    assert (first["matched"], first["next_offset"]) == (2, 1)
+    rest = _fenced_json(_call(mod, "np_ledger_query", {**base, "offset": 1}), "run-ledger")
+    assert [e["kind"] for e in first["entries"] + rest["entries"]] == ["candidate", "verdict"]
     summary = _fenced_json(_call(mod, "np_ledger_query", {**base, "summary": True}), "run-ledger")
     assert summary["v3_refutations"] == [stored["cid"]]
     assert (tmp_path / "docs" / "audit" / "runs" / "audit-1.jsonl").is_file()
@@ -1168,6 +1175,11 @@ def test_ledger_query_summary_takes_no_filter_and_a_missing_run_is_an_error(tmp_
     mixed = _call(mod, "np_ledger_query", {**base, "summary": True, "kind": "intent"})
     assert mixed["isError"] is True
     assert "takes no filter; drop kind" in mixed["content"][0]["text"]
+    paged = _call(mod, "np_ledger_query", {**base, "summary": True, "limit": 5, "offset": 5})
+    assert "takes no filter; drop limit, offset" in paged["content"][0]["text"]
+    # A client that states every default asks for no filter.
+    defaults = {**base, "summary": True, "kind": "", "overlapping": "", "offset": 0}
+    assert "no run ledger" in _call(mod, "np_ledger_query", defaults)["content"][0]["text"]
     missing = _call(mod, "np_ledger_query", base)
     assert missing["isError"] is True
     assert "no run ledger" in missing["content"][0]["text"]

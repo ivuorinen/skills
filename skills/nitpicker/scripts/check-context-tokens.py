@@ -357,7 +357,9 @@ def main(argv: list[str] | None = None) -> int:
     except UsageError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    except (json.JSONDecodeError, RecursionError) as exc:
+    # A JSONDecodeError is only one ValueError: bytes that are no UTF-8 are another, and so
+    # is a number of more than 4300 digits. The RecursionError is text nested too deep.
+    except (ValueError, RecursionError) as exc:
         print(f"Error: --baseline is not valid JSON: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:
