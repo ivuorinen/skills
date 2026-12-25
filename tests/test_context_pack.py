@@ -1460,6 +1460,20 @@ def test_editorconfig_is_the_style_source_only_when_nothing_formats(tmp_path):
     assert _formatters(root) == [_row("go.mod", "formatter", "gofmt -w")]
 
 
+def test_a_config_that_only_has_to_be_there_is_not_opened(tmp_path):
+    """Its entry is known from its name, and what is wrong in it is the tool's to report."""
+    pack = cp.build(
+        root=_repo(tmp_path, {".ruff.toml": "= broken", ".prettierrc": "{ broken"}),
+        goal="",
+        mode="inventory",
+    )
+    assert pack["formatters"] == [
+        _row(".ruff.toml", "formatter", "ruff format"),
+        _row(".prettierrc", "formatter", "prettier --write"),
+    ]
+    assert not [n for n in pack["notes"] if n.startswith("formatters:")]
+
+
 def test_an_unparseable_config_is_named_not_read_as_no_formatter(tmp_path):
     root = _repo(
         tmp_path,

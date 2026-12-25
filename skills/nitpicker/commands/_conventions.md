@@ -190,12 +190,17 @@ Severity reflects actual risk, never preference.
   (`np_context_pack`, else `context_pack.py`). For each file take the first
   `formatter` row that handles files of its type and whose tool the preflight
   below finds, and install nothing. Run the entry as it is, with the file added:
-  it then changes no other file. Only `rustfmt` goes on into the modules a file
-  declares, so run it in the file's directory with the file on stdin, and write
-  back what it prints if it exits 0. Copy each file before and compare after: a
-  change that alters meaning, such as a renumbered list that breaks its
-  cross-references, is undone from the copy, and the source is rewritten so the
-  formatter leaves it alone.
+  it then changes no other file. Only these need more for that:
+  - `markdownlint-cli2` reads a file name as a glob: put a `:` before it, as in
+    `:docs/a[1].md`;
+  - `rustfmt` goes on into the modules a file declares: run it in the file's
+    directory with the file on stdin, and write back what it prints if it exits 0
+    and the file is still the one it was given.
+
+  Copy each file before and compare after. Where a change alters meaning, such as
+  a renumbered list that breaks its cross-references, edit those lines back and
+  write them so that the formatter leaves them alone. Never put the whole copy
+  back: someone else may have changed the file since.
 
   An `aggregator` row is the project's own code. It can write anywhere, use the
   network and install what it lacks, so consent to writes does not cover it. Run

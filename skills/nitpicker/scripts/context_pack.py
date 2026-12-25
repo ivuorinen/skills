@@ -694,7 +694,8 @@ _MAKE_ENDIF = re.compile(r" *endif(?=[ \t#]|$)")
 # What `inventory` reports under `formatters`: aggregators, which run the project's own
 # code; then single tools, which format the files they are given; then `.editorconfig` as
 # the style source, reported only when nothing above it is. markdownlint-cli2 adds the
-# `globs` of its configuration to those files unless told not to.
+# `globs` of its configuration to those files unless told not to, and reads their names
+# as globs, which `_conventions.md` has a run prevent.
 # Each row is (kind, source, how the source is read, entry), and `{}` in an
 # entry is the task, script or target name found. This tuple is the list:
 # `_conventions.md` § Execution says how a run uses the rows, never which exist.
@@ -867,9 +868,11 @@ def _formatters(root: Path, notes: list[str]) -> list[dict[str, str]]:
     """The project's formatter entry points, read from configuration only.
 
     Nothing is run: a project's format script is that project's code, and
-    `inventory` runs against third-party trees too. A source that exists but does
-    not parse is named in `notes` rather than dropped, because a config this
-    module could not read is not a project without a formatter.
+    `inventory` runs against third-party trees too. A source that has to be
+    read for its entry and does not parse is named in `notes` rather than dropped,
+    because a config this module could not read is not a project without a
+    formatter. One that `FORMATTERS` reads as `exists` is not opened: it has its row
+    whatever is in it, and an error in it is the tool's to report.
     """
     rows: list[dict[str, str]] = []
     unparsed: list[str] = []
