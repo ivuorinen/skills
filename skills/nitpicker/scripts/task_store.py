@@ -390,10 +390,14 @@ def _load(path: Path) -> State | None:
     A symlink is refused, as `_direct` says. So is anything else that is not a file: a
     pipe would be read until something wrote to it, under the lock every other session
     waits for.
+
+    Opened from the top down, following no link, so one that is put in after `_direct`
+    looked leads nowhere.
     """
     _direct(path)
+    top = Path(path.anchor)
     try:
-        with open(path, "rb", opener=_unlinked) as f:
+        with open(path.relative_to(top), "rb", opener=partial(_beneath, top)) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 raise TaskStoreError(f"{path}: is not a regular file, so it holds no task list")
             data = f.read()

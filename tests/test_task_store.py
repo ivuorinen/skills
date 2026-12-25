@@ -814,6 +814,27 @@ def test_a_list_that_a_link_put_in_later_leads_from_is_refused(tmp_path, replace
     assert {path: path.stat().st_mtime_ns for path in other.path.parent.iterdir()} == held
 
 
+@pytest.mark.parametrize("replaced", ["repo", "repo/.git"])
+def test_a_link_put_in_after_the_look_for_one_is_not_followed(tmp_path, monkeypatch, replaced):
+    """The path was gone through again to open the file, and by then it can lead elsewhere."""
+    mine, other = (
+        task_store.Store(task_store.locate(_repo(tmp_path / name)), "s")
+        for name in ("repo", "other")
+    )
+    with other.transaction() as state:
+        task_store.add(state, "s", "theirs")
+    look = task_store._direct
+
+    def then_swapped(path):
+        look(path)
+        (tmp_path / replaced).rename(tmp_path / "gone")
+        (tmp_path / replaced).symlink_to(tmp_path / replaced.replace("repo", "other"))
+
+    monkeypatch.setattr(task_store, "_direct", then_swapped)
+    with pytest.raises(task_store.TaskStoreError, match="cannot read the task list"):
+        mine.read()
+
+
 @pytest.mark.parametrize("piped", ["tasks.json", ".lock"])
 def test_a_pipe_in_place_of_the_list_or_its_lock_is_refused(tmp_path, piped):
     """Opening one waits for its other end, and the list is read under the lock: one
