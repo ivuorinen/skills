@@ -599,25 +599,46 @@ def test_a_restart_returns_every_task_and_continues_the_ids(tmp_path):
     assert json.loads(path.read_text(encoding="utf-8"))["schema"] == 1
 
 
-def test_a_deleted_file_does_not_hand_out_an_id_again(tmp_path):
-    """Deleting it is the repair the error offers. Counting from 1 again gave an id
-    the caller still held to a different task."""
+@pytest.mark.parametrize("change", ["gone", "older"])
+def test_a_list_that_has_lost_tasks_is_an_error_until_a_restart(tmp_path, change):
+    """A server went on with what was left. Tasks it had made were not on the list, and
+    the next change was stored with no word of it."""
     path = _path(tmp_path)
-    store = task_store.Store(path, "s")
-    with store.transaction() as state:
+    writer = task_store.Store(path, "s")
+    with writer.transaction() as state:
         task_store.add(state, "s", "one")
+    older = path.read_bytes()
+    with writer.transaction() as state:
         task_store.add(state, "s", "two")
-    path.unlink()
-    assert store.read()["tasks"] == {}
-    with store.transaction() as state:
-        assert task_store.add(state, "s", "three")["id"] == "3"
-    # A process that has only read the list remembers its ids as well.
     reader = task_store.Store(path, "s")
     reader.read()
-    path.unlink()
-    with reader.transaction() as state:
-        assert task_store.add(state, "s", "four")["id"] == "4"
-    assert [*reader.read()["tasks"]] == ["4"], "it goes on with the list it started"
+    if change == "gone":
+        path.unlink()
+    else:
+        path.write_bytes(older)
+    for store in (writer, reader):
+        with pytest.raises(task_store.TaskStoreError, match="Restart the server"):
+            store.read()
+        with pytest.raises(task_store.TaskStoreError, match="Restart the server"):
+            _add_then_fail(store)
+    assert path.exists() is (change == "older")
+    restarted = task_store.Store(path, "s")
+    assert len(restarted.read()["tasks"]) == (change == "older")
+    with restarted.transaction() as state:
+        task_store.add(state, "s", "next")
+
+
+def test_a_server_that_found_no_list_goes_on_with_the_one_another_starts(tmp_path):
+    """Both registered servers list the tasks before either has made one."""
+    path = _path(tmp_path)
+    first, second = task_store.Store(path, "s"), task_store.Store(path, "s")
+    for store in (first, second):
+        assert store.read()["tasks"] == {}
+    with first.transaction() as state:
+        task_store.add(state, "s", "one")
+    with second.transaction() as state:
+        assert task_store.add(state, "s", "two")["id"] == "2"
+    assert [*first.read()["tasks"]] == ["1", "2"]
 
 
 def test_two_stores_writing_in_turn_keep_both_writes(tmp_path):
@@ -947,9 +968,11 @@ def test_the_list_is_locked_and_read_in_the_folder_that_was_opened(
         assert not (tmp_path / "repo").exists()
 
 
+@pytest.mark.parametrize("listed", [True, False])
 @pytest.mark.parametrize("replaced", ["repo", "repo/.git", "repo/.git/nitpicker"])
-def test_a_server_does_not_go_over_to_a_list_put_in_place_of_its_own(tmp_path, replaced):
-    """It listed the other project's tasks as this one's, and added its own to them."""
+def test_a_server_does_not_go_over_to_what_is_put_in_place_of_its_list(tmp_path, replaced, listed):
+    """It listed the other project's tasks as this one's, and added its own to them. Where
+    that one had no list, it started one there."""
     mine, other = (
         task_store.Store(task_store.locate(_repo(tmp_path / name)), "s")
         for name in ("repo", "other")
@@ -957,19 +980,20 @@ def test_a_server_does_not_go_over_to_a_list_put_in_place_of_its_own(tmp_path, r
     for store, subject in ((mine, "mine"), (other, "theirs")):
         with store.transaction() as state:
             task_store.add(state, "s", subject)
+    if not listed:
+        other.path.unlink()
     reader = task_store.Store(mine.path, "s")
     reader.read()
     (tmp_path / replaced).rename(tmp_path / "gone")
     (tmp_path / replaced.replace("repo", "other")).rename(tmp_path / replaced)
-    held = mine.path.read_bytes()
     for store in (mine, reader):
         with pytest.raises(task_store.TaskStoreError, match="Restart the server"):
             store.read()
         with pytest.raises(task_store.TaskStoreError, match="Restart the server"):
             _add_then_fail(store)
-    assert mine.path.read_bytes() == held
+    assert mine.path.exists() is listed
     restarted = task_store.Store(mine.path, "s").read()
-    assert [task["subject"] for task in restarted["tasks"].values()] == ["theirs"]
+    assert [task["subject"] for task in restarted["tasks"].values()] == ["theirs"] * listed
 
 
 def test_a_project_that_is_gone_is_not_made_again(tmp_path):

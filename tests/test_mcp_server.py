@@ -2196,20 +2196,24 @@ def test_an_id_two_lists_have_issued_comes_with_another_list_id(tmp_path, monkey
     assert ours["list_id"] != theirs["list_id"]
 
 
-def test_the_list_after_a_deleted_one_has_a_list_id_of_its_own(tmp_path):
-    """The server that had made the file gave its name to the empty list after it, so
-    a run could not tell that its steps were gone."""
+def test_a_deleted_list_is_an_error_until_the_server_is_restarted(tmp_path):
+    """The server went on with an empty one, and a run could not tell that its steps were
+    gone unless it compared the `list_id`."""
     tasks_file = _git_repo(tmp_path)
     mod = _load()
-    first = _structured(_call(mod, "np_task_create", {"subject": "s"}))
+    tid = _create(mod, "s")
     tasks_file.unlink()
-    listed = [_structured(_call(mod, "np_task_list", {})) for _ in range(2)]
-    second = _structured(_call(mod, "np_task_create", {"subject": "s"}))
-    assert [answer["tasks"] for answer in listed] == [[], []]
-    assert {answer["list_id"] for answer in listed} == {second["list_id"]}
-    assert second["list_id"] != first["list_id"]
-    # The ids still count on, so one the run holds names nothing here.
-    assert (first["task"]["id"], second["task"]["id"]) == ("1", "2")
+    for name, args in (
+        ("np_task_list", {}),
+        ("np_task_get", {"task_id": tid}),
+        ("np_task_create", {"subject": "s"}),
+        ("np_task_update", {"task_id": tid, "status": "completed"}),
+        ("np_todo_write", _todos("step")),
+    ):
+        refused = _call(mod, name, args)
+        assert refused["isError"] is True
+        assert "Restart the server" in refused["content"][0]["text"]
+    assert not tasks_file.exists()
 
 
 @pytest.mark.parametrize("change", [{"status": "deleted"}, {"status": "completed"}])

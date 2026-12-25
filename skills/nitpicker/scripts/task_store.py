@@ -520,13 +520,12 @@ class Store:
     def __init__(self, path: Path | None, session: str) -> None:
         self.path = path
         self.session = session
-        # The name of the next list this process starts. Every list counts ids from
+        # The name of the list this process starts, if it does. Every list counts ids from
         # 1, so an id alone does not say which task it is once there has been a second.
         self._list_id = secrets.token_hex(4)
-        # The name of the list in the file, once this process has read or written it.
-        self._on = ""
+        # The name of the list in the file and its next id, as last read or written here.
+        self._on, self._next_id = "", 1
         self._memory = _empty(self._list_id)
-        self._next_id = 1
         self._seen: dict[str, str] = {}
 
     @property
@@ -539,26 +538,25 @@ class Store:
         return self.path is None and self._memory["next_id"] == 1
 
     def _stored(self, path: Path, folder: int) -> State:
-        """The file's state, its ids counting on from the highest this process has seen.
+        """The file's state, or an empty one where this process has been on no list yet.
 
-        Deleting the file is the repair `_malformed` offers. Counting from 1 again
-        gave an id the caller still held to a different task.
-
-        A list of another name is a TaskStoreError. The path was found once and is kept, so
-        this is what tells that another project, or its list, has been put in its place.
+        Once it has been on one, it goes on with that one only. The path was found once and
+        is kept, so a list that is gone, has another name or has issued fewer ids says that
+        it was deleted or restored, or that another project is there now. What was left was
+        taken for the list then, with no word of the tasks that were not on it.
         """
         state = _load(path, folder)
         if state is None:
-            state = _empty(self._list_id)
-        elif self._on in ("", state["list_id"]):
-            self._on = state["list_id"]
-        else:
-            raise TaskStoreError(
-                f"{path}: holds another list than the one this server has been on, so the "
-                "project or its list was replaced. Restart the server to go on with this one."
-            )
-        self._next_id = state["next_id"] = max(self._next_id, state["next_id"])
-        return state
+            if not self._on:
+                return _empty(self._list_id)
+        elif self._on in ("", state["list_id"]) and self._next_id <= state["next_id"]:
+            self._on, self._next_id = state["list_id"], state["next_id"]
+            return state
+        raise TaskStoreError(
+            f"{path}: no longer holds the list this server has been on. It was deleted, or "
+            "replaced by an older copy or another list, or the project was. Restart the "
+            "server to go on with what is there now."
+        )
 
     def read(self) -> State:
         """The current state, as a copy: a change lands only through `transaction`.
@@ -657,9 +655,7 @@ class Store:
                 self._memory = state
             else:
                 findings._atomic_write(self.path, _dump(state), 0o600, folder)
-                self._next_id, self._on = state["next_id"], state["list_id"]
-                # Should this file go, the list that follows is another one.
-                self._list_id = secrets.token_hex(4)
+                self._on, self._next_id = state["list_id"], state["next_id"]
         for tid, task in state["tasks"].items():
             if tid not in unseen:
                 self.saw(task)
