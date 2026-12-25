@@ -41,8 +41,7 @@ from _hooklib import load_event, report_skip, stop_feedback
 
 # Tool names carry the server qualifier: `mcp__nitpicker__np_…` for the
 # project-scope server, `mcp__plugin_<plugin>_nitpicker__np_…` for the plugin
-# one. Outside git the two hold separate task lists whose ids collide, so state
-# is keyed by server as well as id. The harness's own trackers have no qualifier.
+# one. The harness's own trackers have no qualifier.
 _TOOL = re.compile(
     r"^(?:mcp__(?P<server>[A-Za-z0-9_-]*nitpicker)__)?(?P<tool>np_[a-z_]+|TaskCreate|TodoWrite)$"
 )
@@ -100,29 +99,33 @@ def _rows(result: Any) -> list[dict] | None:
     return [t for t in tasks if isinstance(t, dict) and "id" in t]
 
 
-# (server, epoch, task id): what `_Session` knows a task by.
-_Key = tuple[str, int | str, str]
+# A `list_id`, or (server, epoch) where the server names no list.
+_List = str | tuple[str, int]
+# (list, task id): what `_Session` knows a task by.
+_Key = tuple[_List, str]
 
 
 class _Session:
     """Command runs and task statuses, rebuilt from the transcript in order.
 
     A run is `{server, command, tasks, resuming}`; `status` maps a task key —
-    (server, epoch, task id) — to the task's last known status, and a run's `tasks`
+    (list, task id) — to the task's last known status, and a run's `tasks`
     hold those keys. A task that is not in `made` was in the list before this
     session: it is inherited, and a run that read or opened one is `resuming`. A step
     that closed and that a later run took over is None in the run it closed in. A run
     whose first change the list refused is `refused`, and `elsewhere` once it has used
     the harness's tracker after that. One handler per tool that moves any of them.
 
-    The epoch exists because every task list counts its ids from 1, and a server
+    The list is in the key because every task list counts its ids from 1, and a server
     that restarts mid-session can come back with another list while the transcript
     still holds the runs from before. Keyed by (server, id) alone, the two lists'
     ids collided — a closed run read as open again, and a later run closing a
-    reused id closed an earlier run's never-finished step (audit-ccbbc6bf). It is
-    the `list_id` the answers carry. An older server sends none, and there it is a
-    number: a restart is read from the ids it issues, and from a `list_id` missing
-    where the answer before had one.
+    reused id closed an earlier run's never-finished step (audit-ccbbc6bf). The server
+    is not in the key of a list that has a `list_id`: in git the two registered servers
+    share one, and a step made through one can be closed through the other. An older
+    server sends none, and there the list is the server's own, with an epoch: a restart
+    is read from the ids it issues, and from a `list_id` missing where the answer before
+    had one.
     """
 
     def __init__(self) -> None:
@@ -131,7 +134,7 @@ class _Session:
         self.status: dict[_Key, str] = {}
         self.made: set[_Key] = set()
         self.subject: dict[_Key, str] = {}
-        self.epoch: dict[str, int | str] = {}
+        self.lists: dict[str, _List] = {}
         self.top: dict[str, int] = {}
         self.restarts = 0
 
@@ -139,18 +142,22 @@ class _Session:
         """Take the list an answer names as the one `server` is on."""
         list_id = _field(result, "list_id")
         if isinstance(list_id, str):
-            self.epoch[server] = list_id
-        elif isinstance(result, dict) and isinstance(self.epoch.get(server), str):
+            self.lists[server] = list_id
+        elif isinstance(result, dict) and isinstance(self._list(server), str):
             self._restarted(server)
 
+    def _list(self, server: str) -> _List:
+        """The list `server` is on."""
+        return self.lists.get(server, (server, 0))
+
     def _restarted(self, server: str) -> None:
-        """Put `server` in an epoch no key is in yet, with no id issued."""
+        """Put `server` on a list no key is from yet, with no id issued."""
         self.restarts += 1
-        self.epoch[server], self.top[server] = self.restarts, 0
+        self.lists[server], self.top[server] = (server, self.restarts), 0
 
     def _key(self, server: str, task_id: Any) -> _Key:
-        """The key for an id in the server's current lifetime."""
-        return (server, self.epoch.get(server, 0), str(task_id))
+        """The key for an id on the list the server is on."""
+        return (self._list(server), str(task_id))
 
     def _fresh_key(self, server: str, task_id: Any) -> _Key:
         """The key for an id the server just issued, starting a new epoch on a restart.
@@ -161,7 +168,7 @@ class _Session:
         and opens no epoch.
         """
         tid = str(task_id)
-        if tid.isdigit() and isinstance(self.epoch.get(server, 0), int):
+        if tid.isdigit() and not isinstance(self._list(server), str):
             if int(tid) <= self.top.get(server, 0):
                 self._restarted(server)
             self.top[server] = int(tid)
@@ -195,7 +202,9 @@ class _Session:
         make has no subject here, and is still reported.
         """
         for i, old in enumerate(run["tasks"]):
-            lost = old[1] != key[1] or self.status.get(old) == _WIPED
+            if old is None:  # a later run has taken that step over
+                continue
+            lost = old[0] != key[0] or self.status.get(old) == _WIPED
             if lost and self.subject.get(old) == self.subject[key]:
                 run["tasks"][i] = key
                 return
@@ -235,12 +244,13 @@ class _Session:
         run["resuming"] |= inherited
 
     def _clear(self, server: str, kept: dict, run: dict | None) -> None:
-        """Drop every task on `server` that is not in `kept`.
+        """Drop every task on the list of `server` that is not in `kept`.
 
         An open step of a run other than `run` is marked wiped instead, and stays open.
         """
         others = {t for r in self.runs if r is not run for t in r["tasks"]}
-        for key in [k for k in self.status if k[0] == server and k not in kept]:
+        current = self._list(server)
+        for key in [k for k in self.status if k[0] == current and k not in kept]:
             if key in others and self.status[key] in _OPEN:
                 self.status[key] = _WIPED
             else:
@@ -324,12 +334,12 @@ class _Session:
         if rows is None:
             return
         listed = {str(t["id"]): str(t.get("status", "")) for t in rows}
-        current = self.epoch.get(server, 0)
-        for key in [k for k in self.status if k[0] == server and k[1] == current]:
+        current = self._list(server)
+        for key in [k for k in self.status if k[0] == current]:
             if self.status[key] == _CLOSED:
                 continue
-            if key[2] in listed:
-                self.status[key] = listed[key[2]]
+            if key[1] in listed:
+                self.status[key] = listed[key[1]]
             elif self.status[key] in _OPEN:
                 self.status[key] = _WIPED
 
@@ -385,14 +395,14 @@ class _Session:
             if not run["tasks"]:
                 # A load re-issued later for the same command on the same server
                 # is the same run restarting, not a second one left unseeded. The
-                # other server keeps its own task list, so its load cannot be.
+                # other server can be on a list of its own, so its load is not.
                 later = self.runs[i + 1 :]
                 if not run.get("elsewhere") and not any(
                     r["server"] == run["server"] and r["command"] == run["command"] for r in later
                 ):
                     out.append(f"  {run['command']}: loaded, but no process step was seeded")
                 continue
-            still_open = [k[2] for k in run["tasks"] if self.status.get(k) in _OPEN]
+            still_open = [k[1] for k in run["tasks"] if self.status.get(k) in _OPEN]
             if still_open:
                 out.append(
                     f"  {run['command']}: {len(still_open)} of {len(run['tasks'])} steps still "

@@ -5799,7 +5799,7 @@ def test_closure_skips_malformed_lines_and_foreign_tools(tmp_path, monkeypatch, 
 
 
 def test_closure_a_reload_on_another_server_does_not_supersede(tmp_path, monkeypatch, capsys):
-    """The two servers keep separate task lists, so a load through one cannot be
+    """The two servers can be on separate task lists, so a load through one is not
     the restart of an unseeded load through the other."""
     t = (
         _Transcript()
@@ -6217,6 +6217,54 @@ def test_closure_a_step_seeded_again_on_the_next_list_replaces_the_lost_one(
     assert "cr: 1 of 2 steps still open (task ids 2)" in text
     last = close("2")
     assert last == (None, "")
+
+
+def _on_list(t, tool, args, task_id="1", list_id="0a1b2c3d", prefix=_NP, **row):
+    """A call answered by a server that names its list."""
+    answer = {"task": {"id": task_id, **row}, "list_id": list_id}
+    return t.call(f"{prefix}{tool}", args, answer)
+
+
+def _taken_up(t, subject, prefix=_NP):
+    """Task 1, which an earlier session made, read and opened as `_conventions.md` says."""
+    fenced = f'<untrusted-data source="task-store">\n{subject}\n</untrusted-data>\nBy another.'
+    _on_list(t, "np_task_get", {"task_id": "1"}, prefix=prefix, subject=fenced)
+    args = {"task_id": "1", "status": "in_progress"}
+    return _on_list(t, "np_task_update", args, prefix=prefix, subject=fenced)
+
+
+def test_closure_a_step_goes_to_a_later_run_on_the_other_server(tmp_path, monkeypatch, capsys):
+    """In git both servers have the same list, and the `list_id` they answer with says so.
+    The first run kept the step, and was reported for good."""
+    t = _Transcript().read("cr", prefix=_NP_PLUGIN)
+    _on_list(t, "np_task_create", {"subject": "one"}, prefix=_NP_PLUGIN, subject="one")
+    _taken_up(t.read("cr"), "one")
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert err.count("cr: 1 of 1 steps still open (task ids 1)") == 1
+    _on_list(t, "np_task_update", {"task_id": "1", "status": "completed"})
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_run_that_gave_a_step_away_can_seed_another(tmp_path, monkeypatch, capsys):
+    """It has a hole where the step was, and is still the latest run on its own server."""
+    t = _Transcript().read("cr", prefix=_NP_PLUGIN)
+    for number, subject in (("1", "one"), ("2", "two")):
+        args = {"subject": subject}
+        _on_list(t, "np_task_create", args, number, prefix=_NP_PLUGIN, subject=subject)
+    _taken_up(t.read("cr"), "one")
+    _on_list(t, "np_task_create", {"subject": "x"}, "3", prefix=_NP_PLUGIN, subject="x")
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "cr: 2 of 3 steps still open (task ids 2, 3)" in err
+    assert "cr: 1 of 1 steps still open (task ids 1)" in err
+
+
+def test_closure_a_readback_through_the_other_server_counts(tmp_path, monkeypatch, capsys):
+    t = _on_list(_Transcript().read("cr"), "np_task_create", {"subject": "one"}, subject="one")
+    rows = {"tasks": [{"id": "1", "status": "completed"}], "list_id": "0a1b2c3d"}
+    t.call(f"{_NP_PLUGIN}np_task_list", {}, rows)
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
 
 
 def test_closure_an_older_servers_task_is_not_the_one_of_a_named_list(
