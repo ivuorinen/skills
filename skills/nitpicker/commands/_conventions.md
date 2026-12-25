@@ -203,10 +203,11 @@ Severity reflects actual risk, never preference.
     and the file is still the one it was given.
 
   Copy each file before and compare after. Where a change alters meaning, such as
-  a renumbered list that breaks its cross-references, edit those lines back and
-  write them so that the formatter leaves them alone. Never put the whole copy
-  back: someone else may have changed the file since. A line that no longer reads
-  as the formatter left it is such a newer edit: leave it, and name it in the summary.
+  a renumbered list that breaks its cross-references, edit those lines back, each
+  by replacing the exact text the formatter left, and write them so that the
+  formatter leaves them alone. Never put the whole copy back: someone else may
+  have changed the file since. Where that exact text is no longer there, someone
+  has: leave the line, and name it in the summary.
 
   An `aggregator` row is the project's own code. It can write anywhere, use the
   network and install what it lacks, so consent to writes does not cover it. Run
