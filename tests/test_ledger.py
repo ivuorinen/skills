@@ -7,6 +7,7 @@ otherwise pass every refusal test.
 
 import io
 import json
+import os
 import runpy
 import subprocess
 import sys
@@ -71,6 +72,47 @@ def test_a_symlinked_ledger_file_is_refused_and_its_target_untouched(tmp_path):
     with pytest.raises(ledger.findings.FindingError, match="symlink"):
         ledger.read(runs, "r1")
     assert outside.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX-only special file")
+def test_a_pipe_in_place_of_a_ledger_is_refused_and_not_waited_on(tmp_path):
+    """To open one for reading waits for a writer, for good where none comes."""
+    _, runs = _repo(tmp_path)
+    runs.mkdir(parents=True)
+    os.mkfifo(runs / "r1.jsonl")
+    for use in (_candidate, lambda r: ledger.read(r, "r1"), lambda r: ledger.summary(r, "r1")):
+        with pytest.raises(ledger.LedgerError, match=r"r1\.jsonl is not a regular file"):
+            use(runs)
+
+
+def test_a_ledger_is_read_up_to_its_limit_only(tmp_path):
+    _, runs = _repo(tmp_path)
+    _candidate(runs)
+    path = runs / "r1.jsonl"
+    line = path.read_bytes()
+    path.write_bytes(line.rstrip(b"\n").ljust(ledger._MAX_BYTES - 1) + b"\n")
+    assert len(ledger.read(runs, "r1")) == 1
+    os.truncate(path, 1 << 40)
+    with pytest.raises(ledger.LedgerError, match=r"is larger than \d+ bytes; start another run"):
+        ledger.read(runs, "r1")
+
+
+@pytest.mark.parametrize(
+    ("held", "said"),
+    [
+        (b"[" * 100_000 + b"]" * 100_000, "line 1 is not JSON"),
+        (b"\xff\n", "is not UTF-8 text"),
+    ],
+    ids=["nested-too-deep", "undecodable"],
+)
+def test_a_ledger_that_cannot_be_parsed_is_an_error_and_is_left_alone(tmp_path, held, said):
+    _, runs = _repo(tmp_path)
+    runs.mkdir(parents=True)
+    (runs / "r1.jsonl").write_bytes(held)
+    for use in (_candidate, lambda r: ledger.read(r, "r1")):
+        with pytest.raises(ledger.LedgerError, match=said):
+            use(runs)
+    assert (runs / "r1.jsonl").read_bytes() == held
 
 
 def test_a_symlinked_runs_directory_is_refused(tmp_path):
@@ -423,6 +465,14 @@ def test_the_cli_appends_queries_and_summarises(tmp_path, capsys, monkeypatch):
     code, out, _ = _cli(capsys, "summary", "r1", "--root", str(runs))
     assert code == 0
     assert json.loads(out)["by_status"]["unverified"] == 1
+
+
+def test_an_entry_nested_too_deep_is_a_usage_error(tmp_path, capsys):
+    _, runs = _repo(tmp_path)
+    deep = "[" * 100_000 + "]" * 100_000
+    code, out, err = _cli(capsys, "append", "r1", "--root", str(runs), "--entry", deep)
+    assert (code, out) == (2, "")
+    assert "--entry must be a JSON object" in err
 
 
 def test_the_cli_exit_codes(tmp_path, capsys):

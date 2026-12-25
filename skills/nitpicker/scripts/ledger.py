@@ -42,6 +42,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from collections import Counter
 from pathlib import Path
@@ -67,6 +68,9 @@ _FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
         frozenset({"steps", "evidence", "finding_id", "reason"}),
     ),
 }
+# What is read of one ledger. Every append reads all of it, so a run that got here is long
+# past what it can work with, and what is left at the path need not be a run's.
+_MAX_BYTES = 64 * 2**20
 _GITATTRIBUTES_BODY = (
     "# Managed by ledger.py (the nitpicker run ledger). Marks every run ledger in\n"
     "# this directory as generated, so GitHub collapses them in PR diffs.\n"
@@ -254,25 +258,45 @@ def _check_verdict(entry: dict[str, Any], tier: str | None) -> None:
 
 
 # ── storage ──────────────────────────────────────────────────────────────────
+def _held(path: Path) -> str:
+    """The text of the ledger at `path`; a FileNotFoundError when there is none.
+
+    A pipe would be waited on until something writes to it, so `path` is opened without
+    waiting, and what was opened is looked at before it is read.
+    """
+
+    def opener(name: str, flags: int) -> int:
+        return os.open(name, flags | findings._O_NOFOLLOW | findings._O_NONBLOCK)
+
+    with open(path, "rb", opener=opener) as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise LedgerError(f"{path.name} is not a regular file, so it holds no run ledger")
+        data = f.read(_MAX_BYTES + 1)
+    if len(data) > _MAX_BYTES:
+        raise LedgerError(f"{path.name} is larger than {_MAX_BYTES} bytes; start another run")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise LedgerError(f"{path.name} is not UTF-8 text ({e.reason}); repair it first") from e
+
+
 def _read(root: Path, path: Path) -> list[dict[str, Any]]:
     """Every entry in `path`, or [] when it does not exist yet."""
     findings._refuse_symlink(root, path)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        text = _held(path)
     except FileNotFoundError:
         return []
-    with os.fdopen(fd, encoding="utf-8") as f:
-        # `\n` only: ensure_ascii=False leaves U+2028 raw inside a record, and
-        # splitlines() would break the record there.
-        lines = f.read().split("\n")
     entries: list[dict[str, Any]] = []
-    for n, line in enumerate(lines, 1):
+    # `\n` only: ensure_ascii=False leaves U+2028 raw inside a record, and
+    # splitlines() would break the record there.
+    for n, line in enumerate(text.split("\n"), 1):
         if not line.strip():
             continue
         try:
             entry: object = json.loads(line)
-        except json.JSONDecodeError as e:
-            raise LedgerError(f"{path.name} line {n} is not JSON ({e.msg}); repair it first") from e
+        except (json.JSONDecodeError, RecursionError) as e:  # the latter: nested too deep
+            raise LedgerError(f"{path.name} line {n} is not JSON ({e}); repair it first") from e
         if not isinstance(entry, dict) or cast("dict[str, Any]", entry).get("kind") not in KINDS:
             raise LedgerError(f"{path.name} line {n} is not a ledger entry")
         entries.append(cast("dict[str, Any]", entry))
@@ -390,9 +414,9 @@ def _entry_arg(raw: str) -> object:
     text = sys.stdin.read() if raw == "-" else raw
     try:
         return json.loads(text)
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, RecursionError) as e:
         raise _UsageError(
-            f"--entry must be a JSON object ({e.msg}). Received: {findings.redact(text[:80])!r}"
+            f"--entry must be a JSON object ({e}). Received: {findings.redact(text[:80])!r}"
         ) from e
 
 

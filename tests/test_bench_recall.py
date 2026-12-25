@@ -937,13 +937,14 @@ def test_the_audited_copys_run_ledgers_are_counted_and_none_when_absent(tmp_path
     (runs / "run-c.jsonl").write_text("{torn\n", encoding="utf-8")
     (runs / "run-d.jsonl").write_bytes(b'"\xff"\n')
     (runs / "run-e.jsonl").write_text("[" * 100_000, encoding="utf-8")
+    _leave(runs / "run-f.jsonl", "a pipe")
     counts = _mod.grade_case(_DECOY_CASE, root)["ledger"]
     assert counts == {
         "verified": 1,
         "refuted": 0,
         "unverified": 0,
         "open_hypotheses": 1,
-        "unreadable": 3,
+        "unreadable": 4,
     }
     other = _mod.grade_case(_DECOY_CASE, _audited(tmp_path / "second", {}))
     totals = _mod.aggregate([_mod.grade_case(_DECOY_CASE, root), other])
