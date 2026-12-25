@@ -1391,6 +1391,14 @@ def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
         "fmt :::= gofmt\n",
         "SOURCES = a \\\nfmt: b\n",
         "# a note \\\nfmt: b\n",
+        " \tdefine BODY\nfmt:\n\tx\n \tendef\n",
+        "\tdefine BODY\nfmt:\n\tx\nendef\n",
+        "define BODY\nall:\n\tendef\nfmt:\n\tx\nendef\n",
+        " \tifdef CI\nfmt:\n\tx\n \tendif\n",
+        "\tifdef CI\nfmt:\n\tx\n\tendif\n",
+        "all:\n\tifdef CI\nfmt:\n\tx\n",
+        "all:\n\tendif\nifdef CI\nfmt:\n\tx\nendif\n",
+        "\tfmt:\n\tx\n",
     ],
     ids=[
         "define",
@@ -1404,6 +1412,14 @@ def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
         "immediate-assignment",
         "continued-value",
         "continued-comment",
+        "define-after-a-space-and-a-tab",
+        "define-after-a-tab",
+        "endef-after-a-tab",
+        "conditional-after-a-space-and-a-tab",
+        "conditional-after-a-tab",
+        "conditional-text-in-a-recipe",
+        "conditional-after-a-recipe-with-its-end",
+        "rule-after-a-tab",
     ],
 )
 def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
@@ -1423,8 +1439,13 @@ def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
         "fmt: dep; X=1 gofmt -w .\n",
         "fmt: FLAGS = -w\nfmt: dep\n\tx\n",
         "define BODY\nifeq (a,b)\nendef\nfmt:\n\tx\n",
+        "define BODY\n \tendef\nfmt:\n\tx\n",
         "ifdef CI\nX = 1\nendif # CI\nfmt:\n\tx\n",
-        "all:\n\tdefine x\n\tifeq x\nfmt:\n\tx\n",
+        "  fmt:\n\tx\n",
+        " \tfmt:\n\tx\n",
+        "all:\n\tx\n  fmt : dep\n\tx\n",
+        "all:\n\tifdef CI\n\tendif\nfmt:\n\tx\n",
+        "all:\n\tendif\nfmt:\n\tx\n",
         "define-docs:\n\tx\nifdef-docs:\n\tx\nfmt:\n\tx\n",
     ],
     ids=[
@@ -1435,8 +1456,13 @@ def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
         "recipe-after-a-prerequisite",
         "a-variable-and-a-rule",
         "conditional-text-in-define",
+        "after-a-define-that-ends-after-a-tab",
         "after-a-conditional",
-        "words-in-a-recipe",
+        "after-spaces",
+        "after-a-space-and-a-tab",
+        "after-spaces-and-a-recipe",
+        "after-a-conditional-in-a-recipe",
+        "after-the-end-of-one-in-a-recipe",
         "words-in-a-target",
     ],
 )
@@ -1444,6 +1470,54 @@ def test_a_make_rule_is_found_whatever_is_around_it(tmp_path, makefile):
     assert _formatters(_repo(tmp_path, {"Makefile": makefile})) == [
         _row("Makefile", "aggregator", "make fmt")
     ]
+
+
+_FMT = "fmt:\n\tx\n"
+_ALL = "all:\n\tx\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "source"),
+    [
+        ({"GNUmakefile": _FMT}, "GNUmakefile"),
+        ({"makefile": _FMT}, "makefile"),
+        ({"GNUmakefile": _FMT, "makefile": _FMT, "Makefile": _FMT}, "GNUmakefile"),
+        ({"makefile": _FMT, "Makefile": _ALL}, "makefile"),
+        ({"GNUmakefile": _ALL, "Makefile": _FMT}, None),
+        ({"makefile": _ALL, "Makefile": _FMT}, None),
+        ({"GNUmakefile/kept": "", "Makefile": _FMT}, None),
+    ],
+    ids=[
+        "GNUmakefile",
+        "makefile",
+        "all-three",
+        "makefile-first",
+        "GNUmakefile-without-the-target",
+        "makefile-without-the-target",
+        "a-directory-of-that-name",
+    ],
+)
+def test_a_make_target_is_one_of_the_file_that_make_reads(tmp_path, files, source):
+    """make reads the first of its names that is there, and no other one."""
+    rows = [_row(source, "aggregator", "make fmt")] if source else []
+    assert _formatters(_repo(tmp_path, files)) == rows
+
+
+def test_a_broken_link_keeps_make_from_the_next_makefile(tmp_path):
+    """make looks for the name in the directory's listing, and a broken link is in it."""
+    root = _repo(tmp_path, {"Makefile": _FMT})
+    (root / "GNUmakefile").symlink_to("nowhere")
+    assert _formatters(root) == []
+
+
+def test_a_root_that_cannot_be_listed_has_no_makefile(tmp_path, monkeypatch):
+    root = _repo(tmp_path, {"Makefile": _FMT, "go.mod": "module x\n"})
+
+    def refused(_path):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(cp.Path, "iterdir", refused)
+    assert _formatters(root) == [_row("go.mod", "formatter", "gofmt -w")]
 
 
 def test_a_makefile_with_its_own_recipe_prefix_is_named_not_read(tmp_path):

@@ -675,21 +675,26 @@ def _enclosing(outline: list[tuple[str, int, int]], line: int) -> str:
 _MISE_NAMES = ("format", "fmt", "fix")
 _NPM_NAMES = ("format", "fmt", "lint:fix")
 _MAKE_NAMES = ("fmt", "format")
+# The names GNU make looks for, in its order: it reads the first one that is there.
+_MAKEFILES = ("GNUmakefile", "makefile", "Makefile")
 # mise's file-task naming: `format.sh` runs as `format`, and so does
 # `format/_default`. Only an executable file is a task.
 _MISE_FILES = ("{}", "{}.sh", "{}.py", "{}.js", "{}.ps1", "{}/_default")
 # A rule line: one or more targets, then `:` or `::`. Not the `:=`, `::=` or `:::=` of an
 # assignment, and not `fmt: FLAGS = -w`, which sets a variable and makes no target.
+# Spaces may lead it, but no tab: that line is a recipe's, or an error.
 _MAKE_RULE = re.compile(
-    r"([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)*)[ \t]*::?(?![:=])"
+    r"(?: [ \t]*)?([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)*)[ \t]*::?(?![:=])"
     r"(?![ \t]*(?:(?:override|export|unexport|private)[ \t]+)*"
     r"[^\s:#=;$]+[ \t]*(?:[+?!]|:{1,3})?=)"
 )
-# The lines that open and close a block. A line that starts with a tab is a recipe's.
-_MAKE_DEFINE = re.compile(r" *(?:(?:override|export|private)[ \t]+)*define(?=[ \t]|$)")
-_MAKE_ENDEF = re.compile(r" *endef(?=[ \t#]|$)")
-_MAKE_IF = re.compile(r" *if(?:n?eq|n?def)(?=[ \t(]|$)")
-_MAKE_ENDIF = re.compile(r" *endif(?=[ \t#]|$)")
+# The lines that open and close a block. After a tab, make takes one for a recipe's where
+# a rule is open. That is not followed here: `sh` has no such commands, so it counts as a
+# block's there too. An `endef` after a tab closes nothing, as in make.
+_MAKE_DEFINE = re.compile(r"[ \t]*(?:(?:override|export|private)[ \t]+)*define(?=[ \t]|$)")
+_MAKE_ENDEF = re.compile(r"(?: [ \t]*)?endef(?=[ \t#]|$)")
+_MAKE_IF = re.compile(r"[ \t]*if(?:n?eq|n?def)(?=[ \t(]|$)")
+_MAKE_ENDIF = re.compile(r"[ \t]*endif(?=[ \t#]|$)")
 
 # What `inventory` reports under `formatters`: aggregators, which run the project's own
 # code; then single tools, which format the files they are given; then `.editorconfig` as
@@ -708,7 +713,7 @@ FORMATTERS: tuple[tuple[str, str, str, str], ...] = (
     ("aggregator", ".mise/tasks", "mise-dir", "mise run {}"),
     ("aggregator", ".config/mise/tasks", "mise-dir", "mise run {}"),
     ("aggregator", "package.json", "npm-script", "npm run {}"),
-    ("aggregator", "Makefile", "make-target", "make {}"),
+    *(("aggregator", name, "make-target", "make {}") for name in _MAKEFILES),
     ("formatter", "pyproject.toml", "tool-ruff", "ruff format"),
     ("formatter", "ruff.toml", "exists", "ruff format"),
     ("formatter", ".ruff.toml", "exists", "ruff format"),
@@ -802,7 +807,7 @@ def _make_targets(text: str) -> list[str]:
         elif _MAKE_IF.match(line):
             conditionals += 1
         elif _MAKE_ENDIF.match(line):
-            conditionals -= 1
+            conditionals = max(0, conditionals - 1)
         elif not conditionals and (rule := _MAKE_RULE.match(line)):
             declared.update(rule[1].split())
     return [n for n in _MAKE_NAMES if n in declared]
@@ -844,12 +849,25 @@ def _mise_file_tasks(root: Path, directory: Path) -> list[str]:
     return found
 
 
+def _makefile(root: Path) -> str:
+    """The file `make` reads in `root`, or "" where there is none.
+
+    make goes by the names in the directory's listing. A directory or a broken link
+    there keeps it from the next name, although it cannot read that one.
+    """
+    try:
+        listed = {path.name for path in root.iterdir()}
+    except OSError:
+        return ""
+    return next((name for name in _MAKEFILES if name in listed), "")
+
+
 def _declared(root: Path, source: str, read: str) -> list[str] | None:
     """The names `source` declares, `[""]` for a bare match, None when unparseable."""
     path = root / source
     if read == "mise-dir":
         return _mise_file_tasks(root, path)
-    if not _contained_file(path, root):
+    if not _contained_file(path, root) or (read == "make-target" and source != _makefile(root)):
         return []
     if read == "exists":
         return [""]
