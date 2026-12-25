@@ -59,6 +59,11 @@ _TASK_BYTES = 2**11
 _ANCHOR_BYTES = 2**7
 GIT_TIMEOUT = 10
 _CUT_SHORT = "git did not finish, so it is not known where the task list is. Send the call again."
+_BAD_CONFIG = (
+    "git cannot read its config here, so it is not known where the task list is. Repair what "
+    "`git status` names in the project, then send the call again."
+)
+_BAD_CONFIG_RE = re.compile(rb"fatal: bad (\w+ )?config ")
 # No more than this is read of a file, and a larger one has no fingerprint.
 _MAX_BYTES = 4 * 2**20
 # A listing reads no further file once it has read this much: it looks at what every session
@@ -135,6 +140,7 @@ def _ask_git(root: Path, *question: str) -> bytes | None:
 
     One that was cut short has not said that there is no repository, so it is a
     TaskStoreError: with a list in memory instead, a run did not see the project's own.
+    So is one to a git that cannot read its config, which can be repaired.
 
     One question a call: the answers are paths, a path can hold a newline, and git
     separates two answers with nothing else. `core.fsmonitor` and `core.hooksPath`
@@ -142,6 +148,8 @@ def _ask_git(root: Path, *question: str) -> bytes | None:
     `pr_common` does for the same reason.
     """
     env = {k: v for k, v in os.environ.items() if k not in _DISCOVERY_ENV}
+    # Its errors in English, for `_BAD_CONFIG_RE`.
+    env["LC_ALL"] = "C"
     pinned = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
     try:
         # No shell, and `question` is made of literals in `locate` and `_names`.
@@ -159,6 +167,11 @@ def _ask_git(root: Path, *question: str) -> bytes | None:
         raise TaskStoreError(_CUT_SHORT) from exc
     if proc.returncode < 0:
         raise TaskStoreError(_CUT_SHORT)
+    # git exits alike where there is no repository, where it does not trust the owner of one
+    # or know its format, and here. The others can be so for good, and are None: with an
+    # error there, no task could be tracked at all.
+    if _BAD_CONFIG_RE.search(proc.stderr):
+        raise TaskStoreError(_BAD_CONFIG)
     return proc.stdout.removesuffix(b"\n") if proc.returncode == 0 else None
 
 
@@ -246,7 +259,8 @@ def locate(root: Path) -> Path | None:
     None also when git is missing, on a platform without `fcntl` (Windows), where nothing
     would lock the shared file, and where no list can be `_started`: the caller then keeps
     the list in memory and reports `persistent: false`, which is the honest answer each
-    time. A TaskStoreError when git does not finish, in `GIT_TIMEOUT` or at all.
+    time. A TaskStoreError when git does not finish, in `GIT_TIMEOUT` or at all, and when
+    it cannot read its config, which can be repaired.
     """
     if findings.fcntl is None:
         return None

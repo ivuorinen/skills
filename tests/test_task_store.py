@@ -335,6 +335,45 @@ def test_a_git_that_is_cut_short_is_an_error_and_not_an_answer(tmp_path, monkeyp
     assert task_store.locate(repo) is not None
 
 
+@pytest.mark.parametrize(
+    "broken", [b"[broken\n", b"[core]\n\tbare = maybe\n"], ids=["line", "value"]
+)
+@pytest.mark.parametrize("whose", ["repository", "user"])
+def test_a_config_git_cannot_read_is_an_error_and_not_an_answer(
+    tmp_path, monkeypatch, whose, broken
+):
+    """git exits as it does where there is no repository. A run began on a list in memory,
+    and stayed on it once the config was repaired."""
+    repo, home = _repo(tmp_path / "repo"), tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    config = repo / ".git/config" if whose == "repository" else home / ".gitconfig"
+    sound = config.read_bytes() if config.exists() else b""
+    path = task_store.locate(repo)
+    config.write_bytes(sound + broken)
+    with pytest.raises(task_store.TaskStoreError, match="cannot read its config"):
+        task_store.locate(repo)
+    config.write_bytes(sound)
+    assert path is not None and task_store.locate(repo) == path
+
+
+@pytest.mark.parametrize("why", ["its owner", "its format", "it leads nowhere"])
+def test_a_repository_git_does_not_use_is_none(tmp_path, monkeypatch, why):
+    """That can be so for good, in a container say. With an error there, no task could be
+    tracked at all."""
+    repo = _repo(tmp_path / "repo")
+    if why == "its owner":
+        monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    elif why == "its format":
+        (repo / ".git/config").write_text("[core]\n\trepositoryformatversion = 99\n")
+    else:
+        repo = tmp_path / "worktree"
+        repo.mkdir()
+        (repo / ".git").write_text(f"gitdir: {tmp_path / 'gone'}\n", encoding="utf-8")
+    assert task_store.locate(repo) is None
+
+
 needs_permissions = pytest.mark.skipif(
     not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root opens a file of any mode"
 )
