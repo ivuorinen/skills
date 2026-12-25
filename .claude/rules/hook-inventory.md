@@ -151,9 +151,9 @@ entries in the file. `.claude/settings.json` holds the authoritative list;
   snapshot with `cp` instead.
 - matcher `Bash` — `graphify-guard search`, which runs `graphify hook-guard search`
 - matcher `Read|Glob` — `graphify-guard read`, which runs `graphify hook-guard read`
-- matcher `mcp__(plugin_…_)?nitpicker__np_(new_finding|resolve_finding|write_index|process_sarif)`
-  — `deny-stale-mcp-write-hook.py`, which denies a findings-store or SARIF MCP
-  write while `git status -- skills/nitpicker/scripts` is non-empty or
+- matcher `mcp__(plugin_…_)?nitpicker__np_(new_finding|resolve_finding|write_index|process_sarif|ledger_append)`
+  — `deny-stale-mcp-write-hook.py`, which denies a findings-store, run-ledger or
+  SARIF MCP write while `git status -- skills/nitpicker/scripts` is non-empty or
   unreadable, and names the CLI command to use instead
   (`.claude/rules/mcp-stale-server.md`).
 - matcher the context-mode shell tools only — `deny-unguarded-cd-hook.py`,

@@ -200,7 +200,7 @@
         ]
       },
       {
-        "matcher": "mcp__(plugin_[A-Za-z0-9-]+_)?nitpicker__np_(new_finding|resolve_finding|write_index|process_sarif)",
+        "matcher": "mcp__(plugin_[A-Za-z0-9-]+_)?nitpicker__np_(new_finding|resolve_finding|write_index|process_sarif|ledger_append)",
         "hooks": [
           {
             "type": "command",

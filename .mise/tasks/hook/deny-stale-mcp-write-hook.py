@@ -1,18 +1,18 @@
 #!/usr/bin/env -S uv run --quiet
-# [MISE] description="PreToolUse hook — refuse a store MCP write while shipped scripts are edited"
+# [MISE] description="PreToolUse hook — refuse an audit MCP write while shipped scripts are edited"
 # [MISE] hide=true
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""PreToolUse hook — refuse a findings-store MCP write while the shipped scripts are edited.
+"""PreToolUse hook — refuse an audit MCP write while the shipped scripts are edited.
 
 The MCP server imports the shipped modules once at startup and keeps executing
-them, so after an edit under `skills/nitpicker/scripts` a store write runs code
-that is no longer on disk. CLAUDE.md tells the agent to switch to the CLI, and
-only a non-blocking `[warn]` prefix backed that — `np_process_sarif` carries
-none. A stale `redact()` wrote an unredacted credential into the append-only
-ledger that way (audit-9bc6eb39); this hook turns the mandate into a denial
-(agent-hooks-eaa13a08).
+them, so after an edit under `skills/nitpicker/scripts` a write to the findings
+store or a run ledger runs code that is no longer on disk. CLAUDE.md tells the
+agent to switch to the CLI, and only a non-blocking `[warn]` prefix backed that —
+`np_process_sarif` carries none. A stale `redact()` wrote an unredacted credential
+into the append-only ledger that way (audit-9bc6eb39); this hook turns the mandate
+into a denial (agent-hooks-eaa13a08).
 
 Fails closed: when git cannot say whether the scripts are edited, the write is
 refused, because a ledger record is permanent and the CLI is always available.
@@ -33,12 +33,13 @@ from _hooklib import guard_deadline, load_event_strict, repo_root
 REPO_ROOT = repo_root()
 SCRIPTS = "skills/nitpicker/scripts"
 
-# The CLI spelling of each store-writing tool, which loads fresh on every call.
+# The CLI spelling of each tool that writes an audit record, which loads fresh on every call.
 _CLI = {
     "np_new_finding": f"python3 {SCRIPTS}/findings.py new",
     "np_resolve_finding": f"python3 {SCRIPTS}/findings.py resolve",
     "np_write_index": f"python3 {SCRIPTS}/findings.py index",
     "np_process_sarif": f"python3 {SCRIPTS}/process-sarif.py",
+    "np_ledger_append": f"python3 {SCRIPTS}/ledger.py append",
 }
 
 
@@ -73,7 +74,7 @@ def main() -> None:
         else "edited: " + ", ".join(entry[3:] for entry in edited[:5])
     )
     print(
-        f"  DENIED  {tool} writes the findings store through the MCP server, but\n"
+        f"  DENIED  {tool} writes an audit record through the MCP server, but\n"
         f"          {SCRIPTS} is {state}.\n"
         "          The server runs the modules it imported at startup, so this write\n"
         "          would run code that is not on disk. Use the CLI, which loads fresh:\n"
