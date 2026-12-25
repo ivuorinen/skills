@@ -379,6 +379,9 @@ def test_a_repository_git_does_not_use_is_none(tmp_path, monkeypatch, why):
     repo = _repo(tmp_path / "repo")
     if why == "its owner":
         monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        # A machine's own config can trust every owner, and GitHub's runners have one that does.
+        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     elif why == "its format":
         (repo / ".git/config").write_text("[core]\n\trepositoryformatversion = 99\n")
     else:
