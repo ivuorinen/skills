@@ -184,38 +184,39 @@ Severity reflects actual risk, never preference.
   them: the step would read `current` after one of the others had changed, where one
   without anchors reads `unverified` to the next run.
 - **Format with the project's own tools.** After a run writes files, it runs
-  the project's formatter on exactly those files, then its linters, and never
+  the project's formatters on exactly those files, then its linters, and never
   spends an edit on whitespace, indentation, wrapping or list numbering a
   formatter produces. The formatters are `inventory`'s `formatters` rows
-  (`np_context_pack`, else `context_pack.py`); take the first row whose tool
-  the preflight below finds, and install nothing. pre-commit and prek install
-  what their hooks lack before they run them, and neither says beforehand that
-  something is missing: an installed git hook does not show it, and prek's
-  `--dry-run` installs too. So take their row only where this session has seen
-  them run on files of the same types with the hook configuration as it is now,
-  in a commit or the project's check say, or where the user agrees to the
-  install. An entry that takes no file arguments
-  (a mise task, npm script or make target) runs only when every uncommitted
-  change in the tree is the run's own. Before any entry runs, copy with `cp`
-  every file that `git status --porcelain -uall` names, the user's as well as the
-  run's: a formatter can reach past the files it is given, as `rustfmt` does into
-  the modules they declare. An ignored file is in neither that list nor the index,
-  and no diff shows a change to it. So unless the entry is known to write only the
-  files it is given, copy the ignored files of its types too
-  (`git ls-files -oi --exclude-standard -- '*.rs'`), or take the next row where they
-  are too many to copy. Run it, then diff, and compare each copy with its file:
-  - a change to a file the run did not write is undone: from its copy, or from
-    the index where it has none, which is exact since it was unmodified then;
-  - a change that alters meaning, such as a renumbered list that breaks its
-    cross-references, is undone from the copy, and the source is
-    rewritten so the formatter leaves it alone.
+  (`np_context_pack`, else `context_pack.py`). For each file take the first
+  `formatter` row that handles files of its type and whose tool the preflight
+  below finds, and install nothing. Run the entry as it is, with the file added:
+  it then changes no other file. Only `rustfmt` goes on into the modules a file
+  declares, so run it in the file's directory with the file on stdin, and write
+  back what it prints if it exits 0. Copy each file before and compare after: a
+  change that alters meaning, such as a renumbered list that breaks its
+  cross-references, is undone from the copy, and the source is rewritten so the
+  formatter leaves it alone.
+
+  An `aggregator` row is the project's own code. It can write anywhere, use the
+  network and install what it lacks, so consent to writes does not cover it. Run
+  it only where the user, a plan they approved or the project's instructions for
+  agents say to run that entry. Even then:
+  - one that takes no file arguments (a mise task, npm script or make target)
+    runs only when every uncommitted change in the tree is the run's own;
+  - a mise task runs with `MISE_AUTO_INSTALL=false`;
+  - pre-commit and prek install what a hook lacks and do not say so beforehand,
+    not even with prek's `--dry-run`. Run them only where this session has seen
+    the same one run on files of the same types with the hook configuration as it
+    is now, or where the user agrees to the install.
+
+  A file that no row handles is written to `.editorconfig`. If an aggregator
+  that was not run could have formatted it, name its entry in the summary.
 
   Never format generated files: the findings store, `INDEX.md`, the run
   ledger. This runs only where the user already consented to writes: fixes,
   `cr` implementations, `execute-plan` tasks, and the documents a command
   writes. Never during a read-only audit, and never inside a third-party tree
-  that `skill-safety` or `deps` inspects: a project's format script is that
-  project's code. With no formatter row, write to `.editorconfig`.
+  that `skill-safety` or `deps` inspects.
 - **Standalone or in the default flow.** Every command runs either standalone
   or as part of the default `audit` flow; a command file states scope only
   where it differs from this.
