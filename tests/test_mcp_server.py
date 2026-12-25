@@ -2111,7 +2111,10 @@ def test_a_list_that_has_issued_no_id_is_chosen_again(tmp_path, monkeypatch):
     _structured(_call(mod, "np_task_create", anchored))
     assert tasks_file.is_file()
     project.rename(tmp_path / "moved")
-    assert _structured(_call(mod, "np_task_list", {}))["persistent"] is True
+    # Not a list in memory in its place, nor an empty one: either would hide the task.
+    result = _call(mod, "np_task_list", {})
+    assert result["isError"] is True
+    assert "tasks.json: cannot read the task list" in result["content"][0]["text"]
 
 
 def test_anchors_stay_with_the_root_the_list_was_chosen_for(tmp_path, monkeypatch):

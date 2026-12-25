@@ -16,9 +16,11 @@ store is the process, as before, and the tools say so with `persistent: false`.
 Every mutation reads the file and writes it back under `findings.store_lock`
 through `findings._atomic_write`, the one writer every store file goes
 through, so a crash mid-write leaves the previous file and two servers writing
-in turn keep both writes. A file this module cannot read as a list it wrote is
-an error naming it: it is never overwritten or emptied, because the tasks in it
-may be the only record of where an interrupted run stopped.
+in turn keep both writes. All of it is done in one folder held open meanwhile, so
+it stays with one list where the path comes to lead to another. A file this module
+cannot read as a list it wrote is an error naming it: it is never overwritten or
+emptied, because the tasks in it may be the only record of where an interrupted run
+stopped.
 """
 
 import contextlib
@@ -372,9 +374,10 @@ def _parse(path: Path, raw: Any) -> State:
     return state
 
 
-def _unlinked(path: str, flags: int) -> int:
-    """`open`'s opener for a path that must be no link. A pipe there opens at once."""
-    return os.open(path, flags | _O_NOFOLLOW | _O_NONBLOCK)
+def _unlinked(path: str, flags: int, folder: int | None = None) -> int:
+    """`open`'s opener for a path that must be no link, in `folder` where that is given.
+    A pipe there opens at once."""
+    return os.open(path, flags | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=folder)
 
 
 def _direct(path: Path) -> None:
@@ -391,20 +394,57 @@ def _direct(path: Path) -> None:
         )
 
 
-def _load(path: Path) -> State | None:
-    """The state in `path`; None when the file does not exist yet.
+def _folder(path: Path) -> int:
+    """A descriptor of the folder `path` is in, which is made where there is none.
+
+    Opened from the top down, following no link, so one that is put in after `_direct`
+    looked leads nowhere. The git dir is not made: it is gone with its project.
+    """
+    top, folder = Path(path.anchor), path.parent
+    how = _O_SEARCH | _O_DIRECTORY | _O_NOFOLLOW
+    git_dir = _beneath(top, folder.parent.relative_to(top), how)
+    try:
+        # There already but for the first time. Where it cannot be made, it does not open.
+        with contextlib.suppress(OSError):
+            os.mkdir(folder.name, dir_fd=git_dir)
+        return os.open(folder.name, how, dir_fd=git_dir)
+    finally:
+        os.close(git_dir)
+
+
+@contextlib.contextmanager
+def _opened(path: Path | None) -> Generator[int | None, None, None]:
+    """The `_folder` of `path`, held open for the block, or None for a list in memory.
+
+    What is locked, read and written by its name in there is in one folder, wherever the
+    path has come to lead meanwhile.
+    """
+    if path is None:
+        yield None
+        return
+    _direct(path)
+    try:
+        folder = _folder(path)
+    except OSError as exc:
+        raise TaskStoreError(
+            f"{path}: cannot read the task list ({exc.strerror}). If the project was moved, "
+            "restart the server."
+        ) from None
+    try:
+        yield folder
+    finally:
+        os.close(folder)
+
+
+def _load(path: Path, folder: int) -> State | None:
+    """The state in the file `path` names in `folder`; None when there is none yet.
 
     A symlink is refused, as `_direct` says. So is anything else that is not a file: a
     pipe would be read until something wrote to it, under the lock every other session
     waits for.
-
-    Opened from the top down, following no link, so one that is put in after `_direct`
-    looked leads nowhere.
     """
-    _direct(path)
-    top = Path(path.anchor)
     try:
-        with open(path.relative_to(top), "rb", opener=partial(_beneath, top)) as f:
+        with open(path.name, "rb", opener=partial(_unlinked, folder=folder)) as f:
             if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                 raise TaskStoreError(f"{path}: is not a regular file, so it holds no task list")
             data = f.read()
@@ -496,13 +536,13 @@ class Store:
         """Whether this is a list in memory that has issued no id."""
         return self.path is None and self._memory["next_id"] == 1
 
-    def _stored(self, path: Path) -> State:
+    def _stored(self, path: Path, folder: int) -> State:
         """The file's state, its ids counting on from the highest this process has seen.
 
         Deleting the file is the repair `_malformed` offers. Counting from 1 again
         gave an id the caller still held to a different task.
         """
-        state = _load(path) or _empty(self._list_id)
+        state = _load(path, folder) or _empty(self._list_id)
         self._next_id = state["next_id"] = max(self._next_id, state["next_id"])
         return state
 
@@ -512,7 +552,15 @@ class Store:
         What has expired is left out here and not at the write. There, a change to such a
         task was accepted and dropped in one call.
         """
-        state = copy.deepcopy(self._memory) if self.path is None else self._stored(self.path)
+        with _opened(self.path) as folder:
+            return self._current(folder)
+
+    def _current(self, folder: int | None) -> State:
+        """What `read` gives, from the `folder` that is held open."""
+        if self.path is None or folder is None:
+            state = copy.deepcopy(self._memory)
+        else:
+            state = self._stored(self.path, folder)
         _prune(state)
         return state
 
@@ -542,14 +590,12 @@ class Store:
             said[task["id"]], left = _checked(task, root, self.session, left)
         return said
 
-    def _lock(self) -> contextlib.AbstractContextManager:
+    def _lock(self, folder: int | None) -> contextlib.AbstractContextManager:
         """This list's own lock. The folder holds a list for each root in the worktree."""
         if self.path is None:
             return contextlib.nullcontext()
-        # The lock is a file too, made where there is none.
-        _direct(self.path)
         which = self.path.stem.removeprefix("tasks")
-        return findings.store_lock(self.path.parent, f".lock{which}")
+        return findings.store_lock(self.path.parent, f".lock{which}", folder)
 
     @contextlib.contextmanager
     def transaction(self) -> Generator[State, None, None]:
@@ -569,8 +615,8 @@ class Store:
         TaskStoreError, and nothing of it is stored. That holds for every session alike. What
         a task takes within `_TASK_BYTES` never makes the list larger.
         """
-        with self._lock():
-            state = self.read()
+        with _opened(self.path) as folder, self._lock(folder):
+            state = self._current(folder)
             before, size = (
                 {tid: _version(task) for tid, task in state["tasks"].items()},
                 _size(state),
@@ -596,7 +642,7 @@ class Store:
             if self.path is None:
                 self._memory = state
             else:
-                findings._atomic_write(self.path, _dump(state), mode=0o600)
+                findings._atomic_write(self.path, _dump(state), 0o600, folder)
                 self._next_id = state["next_id"]
                 # Should this file go, the list that follows is another one.
                 self._list_id = secrets.token_hex(4)
@@ -732,7 +778,7 @@ def _anchor(root: Path, text: str) -> str:
     return rel if start is None else f"{rel}:{start}-{end}"
 
 
-def _beneath(root: Path, path: str, flags: int) -> int:
+def _beneath(root: Path, path: str | Path, flags: int) -> int:
     """`open`'s opener for `path` under `root`: one component at a time, following no link.
 
     The caller resolved every link in `path`, so one met here was planted since,

@@ -501,7 +501,7 @@ def test_a_file_in_place_of_the_folder_holds_no_list(tmp_path):
 def test_a_list_that_another_session_starts_meanwhile_is_the_list(tmp_path, monkeypatch):
     root = _repo(tmp_path / "repo")
 
-    def held(folder, _name):
+    def held(folder, *_a, **_k):
         _write(folder / "tasks.json", [_record()])
         raise task_store.findings.FindingError("locked by another session")
 
@@ -858,7 +858,7 @@ def test_a_list_that_a_link_put_in_later_leads_from_is_refused(tmp_path, replace
     assert {path: path.stat().st_mtime_ns for path in other.path.parent.iterdir()} == held
 
 
-@pytest.mark.parametrize("replaced", ["repo", "repo/.git"])
+@pytest.mark.parametrize("replaced", ["repo", "repo/.git", "repo/.git/nitpicker"])
 def test_a_link_put_in_after_the_look_for_one_is_not_followed(tmp_path, monkeypatch, replaced):
     """The path was gone through again to open the file, and by then it can lead elsewhere."""
     mine, other = (
@@ -877,6 +877,78 @@ def test_a_link_put_in_after_the_look_for_one_is_not_followed(tmp_path, monkeypa
     monkeypatch.setattr(task_store, "_direct", then_swapped)
     with pytest.raises(task_store.TaskStoreError, match="cannot read the task list"):
         mine.read()
+
+
+@pytest.mark.parametrize("by", ["link", "folder"])
+@pytest.mark.parametrize("replaced", ["repo", "repo/.git", "repo/.git/nitpicker"])
+def test_a_change_is_stored_in_the_folder_it_was_read_in(tmp_path, replaced, by):
+    """The path was gone through once more for the write. Where it led to another project by
+    then, that one's list was replaced by this one's, and not under its lock."""
+    mine, other = (
+        task_store.Store(task_store.locate(_repo(tmp_path / name)), "s")
+        for name in ("repo", "other")
+    )
+    with other.transaction() as state:
+        task_store.add(state, "s", "theirs")
+    here, there = tmp_path / replaced, tmp_path / replaced.replace("repo", "other")
+    with mine.transaction() as state:
+        task_store.add(state, "s", "mine")
+        here.rename(tmp_path / "gone")
+        if by == "link":
+            here.symlink_to(there)
+        else:
+            there.rename(here)
+    kept = tmp_path / "gone" / mine.path.relative_to(here)
+    for path, subject in ((mine.path, "theirs"), (kept, "mine")):
+        tasks = json.loads(path.read_text(encoding="utf-8"))["tasks"]
+        assert [task["subject"] for task in tasks] == [subject]
+        assert sorted(p.name for p in path.parent.iterdir()) == [".lock", "tasks.json"]
+
+
+@pytest.mark.parametrize("by", ["another", "nothing"])
+@pytest.mark.parametrize("after", ["_beneath", "_folder"])
+def test_the_list_is_locked_and_read_in_the_folder_that_was_opened(
+    tmp_path, monkeypatch, after, by
+):
+    """The folder is made there too. Two sessions that each lock another one do not wait for
+    each other, and a list read elsewhere would be stored here."""
+    mine, other = (
+        task_store.Store(task_store.locate(_repo(tmp_path / name)), "s")
+        for name in ("repo", "other")
+    )
+    with other.transaction() as state:
+        task_store.add(state, "s", "theirs")
+    other.path.with_name(".lock").unlink()
+    mine.path.parent.rename(tmp_path / "unused")
+    opened = getattr(task_store, after)
+
+    def then_swapped(*args):
+        folder = opened(*args)
+        (tmp_path / "repo").rename(tmp_path / "gone")
+        if by == "another":
+            (tmp_path / "other").rename(tmp_path / "repo")
+        return folder
+
+    monkeypatch.setattr(task_store, after, then_swapped)
+    with mine.transaction() as state:
+        assert state["tasks"] == {}
+        task_store.add(state, "s", "mine")
+    kept = tmp_path / "gone" / ".git/nitpicker"
+    assert sorted(p.name for p in kept.iterdir()) == [".lock", "tasks.json"]
+    if by == "another":
+        assert [p.name for p in mine.path.parent.iterdir()] == ["tasks.json"]
+    else:
+        assert not (tmp_path / "repo").exists()
+
+
+def test_a_project_that_is_gone_is_not_made_again(tmp_path):
+    """A change made each folder on the path anew, and in them a list no session would find."""
+    repo = _repo(tmp_path / "repo")
+    store = task_store.Store(task_store.locate(repo), "s")
+    repo.rename(tmp_path / "moved")
+    with pytest.raises(task_store.TaskStoreError, match="cannot read the task list"):
+        _add_then_fail(store)
+    assert not repo.exists()
 
 
 @pytest.mark.parametrize("piped", ["tasks.json", ".lock"])
