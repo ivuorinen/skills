@@ -5572,6 +5572,56 @@ def test_closure_ignores_failed_calls(tmp_path, monkeypatch, capsys):
     assert "no process step was seeded" in err
 
 
+def _refused(t, tool="np_task_create", prefix=_NP):
+    """A call of `tool` that the nitpicker list refused."""
+    return t.call(f"{prefix}{tool}", {}, "the task list is full", error=True)
+
+
+@pytest.mark.parametrize("tool", ["np_task_create", "np_task_update"])
+@pytest.mark.parametrize("tracker", ["TaskCreate", "TodoWrite"])
+def test_closure_a_run_the_list_refused_can_use_the_harness_tracker(
+    tmp_path, monkeypatch, capsys, tool, tracker
+):
+    """`_conventions.md` sends a run there when its first change is refused, and the run
+    was then told at each stop that it had seeded nothing."""
+    t = _refused(_Transcript().read("cr"), tool).call(tracker, {}, "Task #1 created")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        lambda t: t.call("TaskCreate", {}, "ok"),
+        lambda t: _refused(t.call("TaskCreate", {}, "ok")),
+        lambda t: _refused(t).call("TaskCreate", {}, "no", error=True),
+        lambda t: _refused(t, "np_task_get").call("TaskCreate", {}, "ok"),
+        lambda t: _refused(t, prefix=_NP_PLUGIN).call("TaskCreate", {}, "ok"),
+        lambda t: _refused(t).read("pr").call("TaskCreate", {}, "ok"),
+    ],
+    ids=["not-refused", "before", "failed", "read-refused", "other-server", "next-command"],
+)
+def test_closure_the_harness_tracker_stands_in_only_for_a_refused_list(
+    tmp_path, monkeypatch, capsys, calls
+):
+    """In every other case the run seeded nothing where its steps belong."""
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, calls(_Transcript().read("cr")))
+    assert code == "remind"
+    assert "cr: loaded, but no process step was seeded" in err
+
+
+def test_closure_steps_the_list_takes_after_all_are_followed(tmp_path, monkeypatch, capsys):
+    """A refusal says nothing of the steps the list holds later."""
+    t = _refused(_Transcript().read("cr")).call("TaskCreate", {}, "ok").create("1")
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "cr: 1 of 1 steps still open" in err
+
+
+def test_closure_a_harness_task_before_any_command_is_no_commands(tmp_path, monkeypatch, capsys):
+    t = _refused(_Transcript()).call("TaskCreate", {}, "ok")
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
 def test_closure_reads_status_from_the_list_readback(tmp_path, monkeypatch, capsys):
     """The readback is authoritative: a status it reports wins, a missing id was deleted."""
     t = _Transcript().read("cr").create("1").create("2").listing({"1": "completed"})
@@ -5674,7 +5724,8 @@ def test_command_closure_reminder_runs_as_a_script(tmp_path, monkeypatch, capsys
 def test_closure_skips_malformed_lines_and_foreign_tools(tmp_path, monkeypatch, capsys):
     t = _Transcript().call("mcp__other__np_task_create", {}, {"task": {"id": "9"}})
     prompt = {"type": "user", "message": {"content": "plain"}}
-    t.lines += ["not json", json.dumps(prompt), json.dumps([1])]
+    text = {"type": "assistant", "message": {"content": [{"type": "text", "text": "words"}]}}
+    t.lines += ["not json", json.dumps(prompt), json.dumps(text), json.dumps([1])]
     t.read("cr").create("1").update("1", "completed")
     assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
 

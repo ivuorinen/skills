@@ -42,8 +42,12 @@ from _hooklib import load_event, report_skip, stop_feedback
 # Tool names carry the server qualifier: `mcp__nitpicker__np_…` for the
 # project-scope server, `mcp__plugin_<plugin>_nitpicker__np_…` for the plugin
 # one. Outside git the two hold separate task lists whose ids collide, so state
-# is keyed by server as well as id.
-_TOOL = re.compile(r"^mcp__(?P<server>[A-Za-z0-9_-]*nitpicker)__(?P<tool>np_[a-z_]+)$")
+# is keyed by server as well as id. The harness's own trackers have no qualifier.
+_TOOL = re.compile(
+    r"^(?:mcp__(?P<server>[A-Za-z0-9_-]*nitpicker)__)?(?P<tool>np_[a-z_]+|TaskCreate|TodoWrite)$"
+)
+# The first change a run makes to the list is one of these.
+_FIRST_CHANGES = frozenset({"np_task_create", "np_task_update"})
 # `wiped`: an np_todo_write cleared the step, or an np_task_update deleted it,
 # before it closed. Not a server
 # status — this hook's own mark, so a replacement cannot erase the evidence that
@@ -99,8 +103,9 @@ class _Session:
     (server, epoch, task id) — to the task's last known status, and a run's `tasks`
     hold those keys. A task that is not in `made` was in the list before this
     session: it is inherited, and a run that read or opened one is `resuming`. A step
-    that closed and that a later run took over is None in the run it closed in. One
-    handler per nitpicker tool that moves any of them.
+    that closed and that a later run took over is None in the run it closed in. A run
+    whose first change the list refused is `refused`, and `elsewhere` once it has used
+    the harness's tracker after that. One handler per tool that moves any of them.
 
     The epoch exists because every task list counts its ids from 1, and a server
     that restarts mid-session can come back with another list while the transcript
@@ -342,6 +347,20 @@ class _Session:
         if run is not None:
             run["tasks"] = [k for k in run["tasks"] if k in kept] + list(fresh)
 
+    def refused(self, server: str, tool: str) -> None:
+        """A change the list refused lets the latest run use the harness's tracker."""
+        run = self._latest(server)
+        if run is not None and tool in _FIRST_CHANGES:
+            run["refused"] = True
+
+    def harness_seed(self, _server: str, _args: dict, _result: Any) -> None:
+        """An entry in the harness's tracker is a step of the latest run, if it was refused.
+
+        Ceiling: it is not followed there, so one left open brings no reminder.
+        """
+        if self.runs and self.runs[-1].get("refused"):
+            self.runs[-1]["elsewhere"] = True
+
     def reminders(self) -> list[str]:
         """One line per run with open steps, or loaded with none seeded."""
         out: list[str] = []
@@ -351,7 +370,7 @@ class _Session:
                 # is the same run restarting, not a second one left unseeded. The
                 # other server keeps its own task list, so its load cannot be.
                 later = self.runs[i + 1 :]
-                if not any(
+                if not run.get("elsewhere") and not any(
                     r["server"] == run["server"] and r["command"] == run["command"] for r in later
                 ):
                     out.append(f"  {run['command']}: loaded, but no process step was seeded")
@@ -372,6 +391,8 @@ _HANDLERS = {
     "np_task_update": _Session.task_update,
     "np_task_list": _Session.task_list,
     "np_todo_write": _Session.todo_write,
+    "TaskCreate": _Session.harness_seed,
+    "TodoWrite": _Session.harness_seed,
 }
 
 
@@ -396,7 +417,8 @@ def open_steps(lines: list[str]) -> list[str]:
     """One reminder line per loaded command that is not closed.
 
     A call whose result is an error changed nothing on the server, so only a
-    successful result is folded into the state.
+    successful result is folded into the state. Of the others only a refused first
+    change counts: it sends the run to the harness's tracker.
     """
     session = _Session()
     calls: dict[str, tuple[str, str, dict]] = {}
@@ -406,13 +428,15 @@ def open_steps(lines: list[str]) -> list[str]:
             if match and match["tool"] in _HANDLERS:
                 args = block.get("input")
                 calls[str(block.get("id"))] = (
-                    match["server"],
+                    match["server"] or "",
                     match["tool"],
                     args if isinstance(args, dict) else {},
                 )
-        elif block.get("type") == "tool_result" and not block.get("is_error"):
+        elif block.get("type") == "tool_result":
             call = calls.pop(str(block.get("tool_use_id")), None)
-            if call:
+            if call and block.get("is_error"):
+                session.refused(*call[:2])
+            elif call:
                 server, tool, args = call
                 result = _json(_text(block.get("content")))
                 session.heard(server, result)
