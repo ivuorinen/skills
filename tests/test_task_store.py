@@ -713,6 +713,9 @@ def test_an_unknown_id_names_itself():
                 "tasks": [_record(authors=dict.fromkeys(task_store.AUTHORED, 1))],
             }
         ).encode(),
+        json.dumps(
+            {"schema": 1, "list_id": "0a1b2c3d", "next_id": 2, "tasks": [_record(revision=True)]}
+        ).encode(),
     ],
     ids=[
         "not-json",
@@ -740,6 +743,7 @@ def test_an_unknown_id_names_itself():
         "anchor-without-fingerprint",
         "field-without-an-author",
         "author-not-a-string",
+        "bool-revision",
     ],
 )
 def test_a_malformed_file_is_an_error_and_is_never_overwritten(tmp_path, content):

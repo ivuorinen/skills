@@ -335,7 +335,8 @@ def _is_anchor(raw: Any) -> bool:
 def _is_task(raw: Any, next_id: int) -> bool:
     if not isinstance(raw, dict):
         return False
-    if any(not isinstance(raw.get(key), kind) for key, kind in _FIELDS.items()):
+    # The type itself: a bool is an int to isinstance.
+    if any(type(raw.get(key)) is not kind for key, kind in _FIELDS.items()):
         return False
     if raw["status"] not in STATUSES or raw["origin"] not in ORIGINS:
         return False
