@@ -691,9 +691,10 @@ _MAKE_ENDEF = re.compile(r" *endef(?=[ \t#]|$)")
 _MAKE_IF = re.compile(r" *if(?:n?eq|n?def)(?=[ \t(]|$)")
 _MAKE_ENDIF = re.compile(r" *endif(?=[ \t#]|$)")
 
-# What `inventory` reports under `formatters`, in the order a run prefers them:
-# aggregators, which run the project's own set; then single tools; then
-# `.editorconfig` as the style source, reported only when nothing above it is.
+# What `inventory` reports under `formatters`: aggregators, which run the project's own
+# code; then single tools, which format the files they are given; then `.editorconfig` as
+# the style source, reported only when nothing above it is. markdownlint-cli2 adds the
+# `globs` of its configuration to those files unless told not to.
 # Each row is (kind, source, how the source is read, entry), and `{}` in an
 # entry is the task, script or target name found. This tuple is the list:
 # `_conventions.md` § Execution says how a run uses the rows, never which exist.
@@ -735,7 +736,7 @@ FORMATTERS: tuple[tuple[str, str, str, str], ...] = (
         )
     ),
     *(
-        ("formatter", name, "exists", "markdownlint-cli2 --fix")
+        ("formatter", name, "exists", "markdownlint-cli2 --no-globs --fix")
         for name in (
             ".markdownlint-cli2.jsonc",
             ".markdownlint-cli2.yaml",
@@ -759,35 +760,37 @@ FORMATTERS: tuple[tuple[str, str, str, str], ...] = (
 )
 
 
-def _keys(parsed: object, *path: str) -> frozenset[str]:
-    """The string keys of the table at `path` in parsed JSON or TOML; empty when absent.
+def _table(parsed: object, *path: str) -> dict[str, object]:
+    """The table at `path` in parsed JSON or TOML; empty when absent.
 
-    A value of the wrong shape (`"scripts": []`) reads as no keys: the file
+    A value of the wrong shape (`"scripts": []`) reads as an empty one: the file
     parsed, and it declares nothing this module can run.
     """
     for key in path:
         parsed = cast("dict[str, object]", parsed).get(key) if isinstance(parsed, dict) else None
-    if not isinstance(parsed, dict):
-        return frozenset()
-    return frozenset(k for k in cast("dict[object, object]", parsed) if isinstance(k, str))
+    return cast("dict[str, object]", parsed) if isinstance(parsed, dict) else {}
 
 
 def _mise_toml(text: str) -> list[str]:
-    tasks = _keys(tomllib.loads(text), "tasks")
+    tasks = _table(tomllib.loads(text), "tasks")
     return [n for n in _MISE_NAMES if n in tasks]
 
 
 def _npm_scripts(text: str) -> list[str]:
-    scripts = _keys(json.loads(text), "scripts")
-    return [n for n in _NPM_NAMES if n in scripts]
+    """npm has no script where the value is no string, and an empty one does nothing."""
+    scripts = _table(json.loads(text), "scripts")
+    return [n for n in _NPM_NAMES if isinstance(run := scripts.get(n), str) and run.strip()]
 
 
 def _make_targets(text: str) -> list[str]:
     """The targets of the rules outside every `define` and every conditional.
 
-    make is not run, so which branch it takes is not known. A target it does not have
-    would be reported ahead of the single tools, and taken instead of one that works.
+    make is not run, so which branch it takes is not known, and a target it does not have
+    is not reported. Where the file sets the prefix of a recipe's lines, no line can be
+    told from a rule, and it counts as one that does not parse.
     """
+    if ".RECIPEPREFIX" in text:
+        raise ValueError("the Makefile sets .RECIPEPREFIX")
     declared: set[str] = set()
     defines = conditionals = 0
     for line in text.replace("\\\n", " ").split("\n"):
@@ -805,11 +808,11 @@ def _make_targets(text: str) -> list[str]:
 
 
 def _tool_ruff(text: str) -> list[str]:
-    return [""] if "ruff" in _keys(tomllib.loads(text), "tool") else []
+    return [""] if "ruff" in _table(tomllib.loads(text), "tool") else []
 
 
 def _prettier_key(text: str) -> list[str]:
-    return [""] if "prettier" in _keys(json.loads(text)) else []
+    return [""] if "prettier" in _table(json.loads(text)) else []
 
 
 _FORMATTER_READERS = {
@@ -834,7 +837,7 @@ def _mise_file_tasks(root: Path, directory: Path) -> list[str]:
     for name in _MISE_NAMES:
         for pattern in _MISE_FILES:
             path = directory / pattern.format(name)
-            if _contained_file(path, root) and path.stat().st_mode & 0o111:
+            if _contained_file(path, root) and os.access(path, os.X_OK):
                 found.append(name)
                 break
     return found
@@ -855,8 +858,8 @@ def _declared(root: Path, source: str, read: str) -> list[str] | None:
     try:
         return _FORMATTER_READERS[read](text)
     except (ValueError, RecursionError):
-        # Both `json.JSONDecodeError` and `tomllib.TOMLDecodeError` are ValueErrors. Text
-        # nested deeper than the parser can follow is not.
+        # `json.JSONDecodeError`, `tomllib.TOMLDecodeError` and the refusal of a Makefile
+        # are ValueErrors. Text nested deeper than the parser can follow is not.
         return None
 
 

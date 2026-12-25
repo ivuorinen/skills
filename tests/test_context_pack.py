@@ -1335,7 +1335,7 @@ def _row(source: str, kind: str, entry: str) -> dict[str, str]:
         ({".prettierrc.json": "{}"}, _row(".prettierrc.json", "formatter", "prettier --write")),
         (
             {".markdownlint-cli2.jsonc": "{}"},
-            _row(".markdownlint-cli2.jsonc", "formatter", "markdownlint-cli2 --fix"),
+            _row(".markdownlint-cli2.jsonc", "formatter", "markdownlint-cli2 --no-globs --fix"),
         ),
         (
             {".markdownlint.yaml": "default: true\n"},
@@ -1357,10 +1357,18 @@ def test_inventory_reports_each_configured_formatter(tmp_path, files, row):
         {"pyproject.toml": "[project]\nname = 'x'\n"},
         {"mise.toml": "[tools]\npython = '3.12'\n"},
         {"package.json": '{"scripts": ["format"]}'},
+        {"package.json": '{"scripts": {"format": null, "fmt": 1, "lint:fix": " "}}'},
         {"package.json": "[]"},
         {"Makefile": "format := yes\nbuild: deps\n"},
     ],
-    ids=["no-tool-ruff", "no-mise-tasks", "scripts-not-a-table", "not-an-object", "assignment"],
+    ids=[
+        "no-tool-ruff",
+        "no-mise-tasks",
+        "scripts-not-a-table",
+        "scripts-npm-does-not-run",
+        "not-an-object",
+        "assignment",
+    ],
 )
 def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
     root = _repo(tmp_path, files)
@@ -1400,7 +1408,7 @@ def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
 )
 def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
     """`make fmt` has no rule to run for any of these, or none that is known without
-    running make, and its row would be taken before the formatter that works."""
+    running make."""
     root = _repo(tmp_path, {"Makefile": makefile + "all:\n\techo\n", "go.mod": "module x\n"})
     assert _formatters(root) == [_row("go.mod", "formatter", "gofmt -w")]
 
@@ -1436,6 +1444,15 @@ def test_a_make_rule_is_found_whatever_is_around_it(tmp_path, makefile):
     assert _formatters(_repo(tmp_path, {"Makefile": makefile})) == [
         _row("Makefile", "aggregator", "make fmt")
     ]
+
+
+def test_a_makefile_with_its_own_recipe_prefix_is_named_not_read(tmp_path):
+    """A recipe's line looks like a rule there. make has no `fmt` in this file."""
+    makefile = ".RECIPEPREFIX = .\nbuild:\n.echo fmt: x\n"
+    root = _repo(tmp_path, {"Makefile": makefile, "go.mod": "module x\n"})
+    pack = cp.build(root=root, goal="", mode="inventory")
+    assert pack["formatters"] == [_row("go.mod", "formatter", "gofmt -w")]
+    assert 'formatters: could not parse ["Makefile"]' in pack["notes"]
 
 
 def test_editorconfig_is_the_style_source_only_when_nothing_formats(tmp_path):
@@ -1493,6 +1510,21 @@ def test_mise_file_tasks_follow_mises_naming_and_need_the_exec_bit(tmp_path):
         _row("mise-tasks", "aggregator", "mise run format"),
         _row(".config/mise/tasks", "aggregator", "mise run fmt"),
     ]
+
+
+def test_a_mise_file_task_deleted_while_it_is_looked_at_is_no_task(tmp_path, monkeypatch):
+    root = _repo(tmp_path, {"mise-tasks/format": "#!/bin/sh\n", "go.mod": "module x\n"})
+    (root / "mise-tasks" / "format").chmod(0o755)
+    contained = cp._contained_file
+
+    def then_deleted(path: Path, root: Path) -> bool:
+        found = contained(path, root)
+        if path.name == "format":
+            path.unlink(missing_ok=True)
+        return found
+
+    monkeypatch.setattr(cp, "_contained_file", then_deleted)
+    assert _formatters(root) == [_row("go.mod", "formatter", "gofmt -w")]
 
 
 def test_a_config_linked_from_outside_the_root_is_not_reported(tmp_path):
