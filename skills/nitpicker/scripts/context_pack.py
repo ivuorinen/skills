@@ -678,9 +678,18 @@ _MAKE_NAMES = ("fmt", "format")
 # mise's file-task naming: `format.sh` runs as `format`, and so does
 # `format/_default`. Only an executable file is a task.
 _MISE_FILES = ("{}", "{}.sh", "{}.py", "{}.js", "{}.ps1", "{}/_default")
-# A rule line: one or more targets, then `:` or `::`, never the `:=` of an
-# assignment.
-_MAKE_RULE = re.compile(r"^([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)*)[ \t]*::?(?!=)", re.M)
+# A rule line: one or more targets, then `:` or `::`. Not the `:=`, `::=` or `:::=` of an
+# assignment, and not `fmt: FLAGS = -w`, which sets a variable and makes no target.
+_MAKE_RULE = re.compile(
+    r"([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)*)[ \t]*::?(?![:=])"
+    r"(?![ \t]*(?:(?:override|export|unexport|private)[ \t]+)*"
+    r"[^\s:#=;$]+[ \t]*(?:[+?!]|:{1,3})?=)"
+)
+# The lines that open and close a block. A line that starts with a tab is a recipe's.
+_MAKE_DEFINE = re.compile(r" *(?:(?:override|export|private)[ \t]+)*define(?=[ \t]|$)")
+_MAKE_ENDEF = re.compile(r" *endef(?=[ \t#]|$)")
+_MAKE_IF = re.compile(r" *if(?:n?eq|n?def)(?=[ \t(]|$)")
+_MAKE_ENDIF = re.compile(r" *endif(?=[ \t#]|$)")
 
 # What `inventory` reports under `formatters`, in the order a run prefers them:
 # aggregators, which run the project's own set; then single tools; then
@@ -774,7 +783,24 @@ def _npm_scripts(text: str) -> list[str]:
 
 
 def _make_targets(text: str) -> list[str]:
-    declared = {target for rule in _MAKE_RULE.finditer(text) for target in rule[1].split()}
+    """The targets of the rules outside every `define` and every conditional.
+
+    make is not run, so which branch it takes is not known. A target it does not have
+    would be reported ahead of the single tools, and taken instead of one that works.
+    """
+    declared: set[str] = set()
+    defines = conditionals = 0
+    for line in text.replace("\\\n", " ").split("\n"):
+        if _MAKE_DEFINE.match(line):
+            defines += 1
+        elif defines:
+            defines -= bool(_MAKE_ENDEF.match(line))
+        elif _MAKE_IF.match(line):
+            conditionals += 1
+        elif _MAKE_ENDIF.match(line):
+            conditionals -= 1
+        elif not conditionals and (rule := _MAKE_RULE.match(line)):
+            declared.update(rule[1].split())
     return [n for n in _MAKE_NAMES if n in declared]
 
 

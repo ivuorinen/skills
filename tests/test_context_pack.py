@@ -1369,6 +1369,75 @@ def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
     assert not [n for n in pack["notes"] if n.startswith("formatters:")]
 
 
+@pytest.mark.parametrize(
+    "makefile",
+    [
+        "define BODY\nfmt:\n\tx\nendef\n",
+        "override define BODY\ndefine INNER\nendef\nfmt:\nendef\n",
+        "ifeq (0,1)\nfmt:\n\tx\nendif\n",
+        "ifdef CI\nall:\nelse\n  ifndef GO\nX = 1\n  endif\nfmt:\n\tx\nendif\n",
+        "fmt: FLAGS = -w\n",
+        "fmt: private export FLAGS ?= -w\n",
+        "fmt: FLAGS := -w\n",
+        "fmt ::= gofmt\n",
+        "fmt :::= gofmt\n",
+        "SOURCES = a \\\nfmt: b\n",
+        "# a note \\\nfmt: b\n",
+    ],
+    ids=[
+        "define",
+        "define-in-define",
+        "conditional",
+        "after-a-nested-conditional",
+        "target-variable",
+        "target-variable-with-modifiers",
+        "target-variable-expanded",
+        "posix-assignment",
+        "immediate-assignment",
+        "continued-value",
+        "continued-comment",
+    ],
+)
+def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
+    """`make fmt` has no rule to run for any of these, or none that is known without
+    running make, and its row would be taken before the formatter that works."""
+    root = _repo(tmp_path, {"Makefile": makefile + "all:\n\techo\n", "go.mod": "module x\n"})
+    assert _formatters(root) == [_row("go.mod", "formatter", "gofmt -w")]
+
+
+@pytest.mark.parametrize(
+    "makefile",
+    [
+        "fmt::\n\tx\n",
+        "fmt: $(filter-out a=b,$(SRC))\n\tx\n",
+        "fmt: $(SRC:=.fmt)\n\tx\n",
+        "fmt: ; X=1 gofmt -w .\n",
+        "fmt: dep; X=1 gofmt -w .\n",
+        "fmt: FLAGS = -w\nfmt: dep\n\tx\n",
+        "define BODY\nifeq (a,b)\nendef\nfmt:\n\tx\n",
+        "ifdef CI\nX = 1\nendif # CI\nfmt:\n\tx\n",
+        "all:\n\tdefine x\n\tifeq x\nfmt:\n\tx\n",
+        "define-docs:\n\tx\nifdef-docs:\n\tx\nfmt:\n\tx\n",
+    ],
+    ids=[
+        "double-colon",
+        "equals-in-a-prerequisite",
+        "suffix-in-a-prerequisite",
+        "recipe-on-the-line",
+        "recipe-after-a-prerequisite",
+        "a-variable-and-a-rule",
+        "conditional-text-in-define",
+        "after-a-conditional",
+        "words-in-a-recipe",
+        "words-in-a-target",
+    ],
+)
+def test_a_make_rule_is_found_whatever_is_around_it(tmp_path, makefile):
+    assert _formatters(_repo(tmp_path, {"Makefile": makefile})) == [
+        _row("Makefile", "aggregator", "make fmt")
+    ]
+
+
 def test_editorconfig_is_the_style_source_only_when_nothing_formats(tmp_path):
     root = _repo(tmp_path, {".editorconfig": "root = true\n", "go.mod": "module x\n"})
     assert _formatters(root) == [_row("go.mod", "formatter", "gofmt -w")]
