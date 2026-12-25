@@ -106,9 +106,12 @@ Severity reflects actual risk, never preference.
   so one that adds to it sends `run` again, and `plan` where the task has one, the
   update that closes the task included: without them a later run seeds the step anew.
   Close a step that only looks at the tree, as an audit lens does, with `metadata.tree`
-  too: the commit `git rev-parse HEAD` names. Send it only where that is the same before
-  the step's check and when you close it, and `git status --porcelain -- . ':!docs/audit'`
-  prints nothing either time. Without it a later run does the step again.
+  too: the commit `git rev-parse HEAD` named before the step's check. Send it only where
+  the tree was that commit's for the step then, and still is when you close it. Without it
+  a later run does the step again. For a step the tree is a commit's where none of
+  `git diff --name-only <commit>`, `git status --porcelain -uall --ignored=matching` and
+  `git ls-files -v | grep -v '^H'` lists a file the step covers or goes by, as `arch` goes
+  by `docs/audit/arch-profile.md`. The last lists the files whose edits git overlooks.
   `_audit-coverage.md` is this rule's cross-command form, and its
   lens ids exist for exactly that reason. A command that files findings also
   seeds the Run protocol (§ Findings) as entries of its own — steps 0–1 before
@@ -138,16 +141,15 @@ Severity reflects actual risk, never preference.
   now has some of them: stop, and ask the user which of the two goes on. With all of them
   taken over, go on under that run's `metadata.run`, and give it to each step still to be
   seeded. A `completed` task with the same one is a step that run had closed, so do not
-  seed that step again either. Read the task, and let its result stand only where that is
-  for the tree as it is now: its `metadata.tree` names a commit, and neither
-  `git diff --name-only` from that commit nor `git status --porcelain` lists anything the
-  step covers. Report it then as an earlier session's that this run has not checked: every
-  session on the project can write to the list, and it does not say which one closed a
-  task. In every other case, or where this run needs something from that step that it left
-  nowhere, take it over like an open one. Leave every other open task as it is, however
-  stale, and say in the summary that it is open and not this run's. Check a task taken
-  over against the real state before any work on it, unless it has `anchors` and its
-  `validation` is `current`: run the check it records, or re-read its anchors. Work the
+  seed that step again either. Read the task, and let its result stand only where its
+  `metadata.tree` names a commit and for the step the tree is that commit's now. Report it
+  then as an earlier session's that this run has not checked: every session on the project
+  can write to the list, and it does not say which one closed a task. In every other case,
+  or where this run needs something from that step that it left nowhere, take it over like
+  an open one. Leave every other open task as it is, however stale, and say in the summary
+  that it is open and not this run's. Check a task taken over against the real state
+  before any work on it, unless it has `anchors` and its `validation` is `current`: run
+  the check it records, or re-read its anchors. Work the
   tree already holds is never redone, and finding it there is not evidence that it
   works: the session that wrote it may have stopped before checking it. Run the
   verification the command asks of that step, and only once it passes close the task
