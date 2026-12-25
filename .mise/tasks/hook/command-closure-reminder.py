@@ -24,7 +24,8 @@ or says what it is waiting on. It repeats once per turn while steps stay open,
 the same shape `stop-reminder.py` has.
 
 Ceiling: it sees only runs that loaded the command through `np_read_command` and
-tracked with `np_task_*`, so Copilot, pi, CI and a CLI-fallback run are outside
+tracked with `np_task_*`, or with the harness's tracker where the list refused them,
+so Copilot, pi, CI and a CLI-fallback run are outside
 it — they keep the prose rule and its printed step record. It checks that seeded
 steps were closed, never that the work behind them was done: it raises the cost
 of skipping from nothing to closing a step that did not run.
@@ -41,12 +42,16 @@ from _hooklib import load_event, report_skip, stop_feedback
 
 # Tool names carry the server qualifier: `mcp__nitpicker__np_…` for the
 # project-scope server, `mcp__plugin_<plugin>_nitpicker__np_…` for the plugin
-# one. The harness's own trackers have no qualifier.
+# one. The harness's own trackers have none, so their server is `_HARNESS`.
 _TOOL = re.compile(
-    r"^(?:mcp__(?P<server>[A-Za-z0-9_-]*nitpicker)__)?(?P<tool>np_[a-z_]+|TaskCreate|TodoWrite)$"
+    r"^(?:mcp__(?P<server>[A-Za-z0-9_-]*nitpicker)__(?P<tool>np_[a-z_]+)"
+    r"|(?P<own>TaskCreate|TaskUpdate|TodoWrite))$"
 )
+_HARNESS = ""
+# TaskCreate answers with a sentence, and only that has the new id.
+_HARNESS_ID = re.compile(r"Task #(\S+) created")
 # The first change a run makes to the list is one of these.
-_FIRST_CHANGES = frozenset({"np_task_create", "np_task_update"})
+_FIRST_CHANGES = frozenset({"np_task_create", "np_task_update", "np_todo_write"})
 # `wiped`: an np_todo_write cleared the step, an np_task_update deleted it or it was
 # gone from a listing, before it closed. Not a server
 # status — this hook's own mark, so a replacement cannot erase the evidence that
@@ -62,7 +67,8 @@ _INHERITED = re.compile(
 )
 _CLOSE_STEPS = (
     "Close each step with np_task_update and read the list back with np_task_list "
-    "before reporting (_conventions.md § Execution). If the run is waiting on the "
+    "before reporting (_conventions.md § Execution), or do both in the harness's "
+    "tracker where the steps are there. If the run is waiting on the "
     "user or on background work, say so; if the command was read without being run, "
     "say that."
 )
@@ -119,13 +125,13 @@ _Key = tuple[_List, str]
 class _Session:
     """Command runs and task statuses, rebuilt from the transcript in order.
 
-    A run is `{server, command, tasks, resuming}`; `status` maps a task key —
+    A run is `{server, trackers, command, tasks, resuming}`; `status` maps a task key —
     (list, task id) — to the task's last known status, and a run's `tasks`
     hold those keys. A task that is not in `made` was in the list before this
     session: it is inherited, and a run that read or opened one is `resuming`. A step
-    that closed and that a later run took over is None in the run it closed in. A run
-    whose first change the list refused is `refused`, and `elsewhere` once it has used
-    the harness's tracker after that. One handler per tool that moves any of them.
+    that closed and that a later run took over is None in the run it closed in. `trackers`
+    are the servers whose tasks can be the run's steps: its own, and `_HARNESS` too where
+    the list refused its first change. One handler per tool that moves any of them.
 
     The list is in the key because every task list counts its ids from 1, and a server
     that restarts mid-session can come back with another list while the transcript
@@ -188,8 +194,8 @@ class _Session:
         return key
 
     def _latest(self, server: str) -> dict | None:
-        """The most recent run loaded through `server`, if any."""
-        return next((r for r in reversed(self.runs) if r["server"] == server), None)
+        """The most recent run whose steps can be on `server`, if any."""
+        return next((r for r in reversed(self.runs) if server in r["trackers"]), None)
 
     def _closed(self, run: dict) -> bool:
         """True when the run seeded steps and none of them is still open."""
@@ -268,8 +274,8 @@ class _Session:
 
     def read_command(self, server: str, args: dict, _result: Any) -> None:
         """A command load opens a run."""
-        command = str(args.get("command", ""))
-        self.runs.append({"server": server, "command": command, "tasks": [], "resuming": False})
+        run = {"server": server, "trackers": {server}, "command": str(args.get("command", ""))}
+        self.runs.append(run | {"tasks": [], "resuming": False})
 
     def task_create(self, server: str, args: dict, result: Any) -> None:
         """A created task joins the latest run on its server, unless that run closed.
@@ -387,19 +393,43 @@ class _Session:
         if run is not None:
             run["tasks"] = [k for k in run["tasks"] if k in kept] + list(fresh)
 
-    def refused(self, server: str, tool: str) -> None:
-        """A change the list refused lets the latest run use the harness's tracker."""
-        run = self._latest(server)
-        if run is not None and tool in _FIRST_CHANGES:
-            run["refused"] = True
+    def answered(self, server: str, tool: str, refused: bool) -> None:
+        """How the list took a run's first change says where the run's steps can be.
 
-    def harness_seed(self, _server: str, _args: dict, _result: Any) -> None:
-        """An entry in the harness's tracker is a step of the latest run, if it was refused.
-
-        Ceiling: it is not followed there, so one left open brings no reminder.
+        `_conventions.md` sends a run to the harness's tracker when it was refused. One
+        that the list then takes after all has its steps there, and what is in the
+        harness's tracker is the agent's own.
         """
-        if self.runs and self.runs[-1].get("refused"):
-            self.runs[-1]["elsewhere"] = True
+        run = self._latest(server)
+        if run is not None and not run["tasks"] and tool in _FIRST_CHANGES:
+            run["trackers"] = {server, _HARNESS} if refused else {server}
+
+    def harness_create(self, server: str, args: dict, result: Any) -> None:
+        """TaskCreate, as the np_task_create it stands in for."""
+        made = _HARNESS_ID.match(str(result))
+        if made:
+            self.task_create(server, args, {"task": {"id": made[1]}})
+
+    def harness_update(self, server: str, args: dict, result: Any) -> None:
+        """TaskUpdate, as an np_task_update.
+
+        The transcript has the call as it was sent, and the harness takes other names for
+        the id than its own. Ceiling: a subagent's update is not read, nor is a listing
+        here, so a step that a subagent closed is reported until the run closes it too.
+        """
+        named = next((args[k] for k in ("taskId", "task_id", "id") if k in args), "")
+        self.task_update(server, {"task_id": named, "status": args.get("status")}, result)
+
+    def harness_todos(self, server: str, args: dict, _result: Any) -> None:
+        """TodoWrite, as an np_todo_write that keeps no row.
+
+        An entry has no id, so its text is one: the next call sends the whole list again,
+        with the entries of every run in it.
+        """
+        todos = args.get("todos")
+        if isinstance(todos, list):
+            rows = [{"id": _field(t, "content"), "status": _field(t, "status")} for t in todos]
+            self.todo_write(server, args, {"tasks": rows})
 
     def reminders(self) -> list[str]:
         """One line per run with open steps, or loaded with none seeded."""
@@ -410,7 +440,7 @@ class _Session:
                 # is the same run restarting, not a second one left unseeded. The
                 # other server can be on a list of its own, so its load is not.
                 later = self.runs[i + 1 :]
-                if not run.get("elsewhere") and not any(
+                if not any(
                     r["server"] == run["server"] and r["command"] == run["command"] for r in later
                 ):
                     out.append(f"  {run['command']}: loaded, but no process step was seeded")
@@ -431,8 +461,9 @@ _HANDLERS = {
     "np_task_update": _Session.task_update,
     "np_task_list": _Session.task_list,
     "np_todo_write": _Session.todo_write,
-    "TaskCreate": _Session.harness_seed,
-    "TodoWrite": _Session.harness_seed,
+    "TaskCreate": _Session.harness_create,
+    "TaskUpdate": _Session.harness_update,
+    "TodoWrite": _Session.harness_todos,
 }
 
 
@@ -465,22 +496,25 @@ def open_steps(lines: list[str]) -> list[str]:
     for block in _blocks(lines):
         if block.get("type") == "tool_use":
             match = _TOOL.match(str(block.get("name", "")))
-            if match and match["tool"] in _HANDLERS:
+            tool = match and (match["tool"] or match["own"])
+            if match and tool in _HANDLERS:
                 args = block.get("input")
                 calls[str(block.get("id"))] = (
-                    match["server"] or "",
-                    match["tool"],
+                    match["server"] or _HARNESS,
+                    tool,
                     args if isinstance(args, dict) else {},
                 )
         elif block.get("type") == "tool_result":
             call = calls.pop(str(block.get("tool_use_id")), None)
-            if call and block.get("is_error"):
-                session.refused(*call[:2])
-            elif call:
+            if call:
                 server, tool, args = call
-                result = _json(_text(block.get("content")))
-                session.heard(server, result)
-                _HANDLERS[tool](session, server, args, result)
+                refused = bool(block.get("is_error"))
+                session.answered(server, tool, refused)
+                if not refused:
+                    text = _text(block.get("content"))
+                    result = _json(text)
+                    session.heard(server, result)
+                    _HANDLERS[tool](session, server, args, text if result is None else result)
     return session.reminders()
 
 
