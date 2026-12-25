@@ -682,9 +682,11 @@ _MAKEFILES = ("GNUmakefile", "makefile", "Makefile")
 _MISE_FILES = ("{}", "{}.sh", "{}.py", "{}.js", "{}.ps1", "{}/_default")
 # A rule line: one or more targets, then `:` or `::`. Not the `:=`, `::=` or `:::=` of an
 # assignment, and not `fmt: FLAGS = -w`, which sets a variable and makes no target.
-# Spaces may lead it, but no tab: that line is a recipe's, or an error.
+# Spaces may lead it, but no tab: that line is a recipe's, or an error. A directive's
+# name may not: `export fmt:` exports a variable.
 _MAKE_RULE = re.compile(
-    r"(?: [ \t]*)?([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)*)[ \t]*::?(?![:=])"
+    r"(?: [ \t]*)?(?!(?:(?:un)?export|undefine|vpath|(?:-|s)?include|-?load)[ \t])"
+    r"([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)*)[ \t]*::?(?![:=])"
     r"(?![ \t]*(?:(?:override|export|unexport|private)[ \t]+)*"
     r"[^\s:#=;$]+[ \t]*(?:[+?!]|:{1,3})?=)"
 )

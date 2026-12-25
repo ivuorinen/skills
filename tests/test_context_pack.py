@@ -1403,6 +1403,10 @@ def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
         "ifdef NOPE\nendif = 1\nfmt:\n\tx\nendif\n",
         "X = a\\\\\nifdef NOPE\nfmt:\n\tx\nendif\n",
         "X = a\\\\\\\nfmt: b\n",
+        "export fmt: x\n",
+        "undefine fmt:\n",
+        "vpath fmt: x\n",
+        "-include fmt: x\n",
         "\tfmt:\n\tx\n",
     ],
     ids=[
@@ -1429,6 +1433,10 @@ def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
         "variable-named-endif",
         "conditional-after-two-backslashes",
         "continued-after-two-backslashes",
+        "export",
+        "undefine",
+        "vpath",
+        "include",
         "rule-after-a-tab",
     ],
 )
@@ -1459,6 +1467,7 @@ def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
         "ifdef CI\n\tifdef GO\n\t\tX = 1\n\n# a note\n\tendif\nendif\nfmt:\n\tx\n",
         "X = a\\\\\nfmt:\n\tx\n",
         "define-docs:\n\tx\nifdef-docs:\n\tx\nfmt:\n\tx\n",
+        "export-docs include fmt:\n\tx\n",
     ],
     ids=[
         "double-colon",
@@ -1478,6 +1487,7 @@ def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
         "after-a-conditional-that-tabs-set-in",
         "after-two-backslashes",
         "words-in-a-target",
+        "directives-names-in-targets",
     ],
 )
 def test_a_make_rule_is_found_whatever_is_around_it(tmp_path, makefile):
