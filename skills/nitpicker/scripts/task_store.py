@@ -53,6 +53,10 @@ FILE_NAME = "tasks.json"
 # own open ones; another one cannot tell that it is there. One with a link to a task that is
 # kept is kept too.
 RETENTION = timedelta(days=7)
+# How long a completed task that another session has written to stays before a call can delete
+# it. Nothing brings it back after that, so this is the time its run has to see that it was
+# closed and to open it again: a day, so that a run left overnight has it too.
+REOPENING = timedelta(days=1)
 # A list takes no change that makes it larger than this, by what `_size` says of its tasks.
 # What sessions leave open has no other end, and each session reads, lists and writes back
 # all of it.
@@ -658,7 +662,8 @@ class Store:
                     "`subject` as it is, by which a later run knows the task. If it added a task, "
                     "use another tracker where this was the run's first change to the list, else "
                     "ask the user which tasks can be deleted: an open one is a run's unfinished "
-                    "work."
+                    "work, and one that another session has written to can be deleted once it has "
+                    "been completed for a day."
                 )
             if self.path is None:
                 self._memory = state
@@ -909,6 +914,11 @@ def _checked(task: dict, root: Path | None, session: str, left: float) -> tuple[
             return "stale", left
         known = known and found != UNREADABLE
     return ("current" if known else "unverified"), left
+
+
+def reopenable(task: dict) -> bool:
+    """Whether the completed `task` was changed within `REOPENING`."""
+    return datetime.now(UTC) - datetime.fromisoformat(task["updated"]) < REOPENING
 
 
 def link(blocker: dict, blocked: dict) -> None:

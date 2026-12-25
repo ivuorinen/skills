@@ -77,8 +77,10 @@ Severity reflects actual risk, never preference.
   then refuses to change another list's task. Take over an earlier session's entry with
   a first update that sets it `in_progress`, even when it already is. An entry this
   run neither made nor took over is not its to change, close or delete, except to
-  delete one that the user names. An open one is set `completed` for that first: the
-  server deletes no open entry that another session has written to. A server
+  delete one that the user names. One that another session has written to is deleted only
+  once it has been `completed` for a day, so that its run can still open it again. Set an
+  open one `completed`, and say in the summary that it can be deleted a day later and
+  leaves the list by itself after seven. A server
   still running from before an upgrade answers without a `list_id`, refuses it and
   `anchors`, and keeps a list of its own that shows none of the entries here. A run
   that begins on one seeds every step there, sends neither, and says in its summary

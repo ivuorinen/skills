@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -1943,6 +1944,14 @@ def _update(mod, args: dict) -> dict:
     return _call(mod, "np_task_update", {"list_id": list_id} | args)
 
 
+def _last_changed(tasks_file: Path, tid: str, hours: int) -> None:
+    """Have the list say that task `tid` was last changed so many hours ago."""
+    stored = json.loads(tasks_file.read_text(encoding="utf-8"))
+    (task,) = [t for t in stored["tasks"] if t["id"] == tid]
+    task["updated"] = (datetime.now(UTC) - timedelta(hours=hours)).isoformat(timespec="seconds")
+    tasks_file.write_text(json.dumps(stored), encoding="utf-8")
+
+
 def _create(mod, subject: str, **extra) -> str:
     return _structured(_call(mod, "np_task_create", {"subject": subject, **extra}))["task"]["id"]
 
@@ -2261,12 +2270,13 @@ def test_a_link_another_server_adds_ends_current(tmp_path):
 
 def test_a_link_another_server_removes_ends_current(tmp_path):
     """Removing a task changes each row linked to it, which no update names."""
-    _git_repo(tmp_path)
+    tasks_file = _git_repo(tmp_path)
     mine, other = _load(), _load()
     blocker, step = _create(mine, "first"), _create(mine, "second")
     link = {"task_id": blocker, "add_blocks": [step], "status": "completed"}
     _structured(_update(mine, link))
     assert _validation(mine, step) == "current"
+    _last_changed(tasks_file, blocker, hours=25)
     for tid in (blocker, step):
         _structured(_call(other, "np_task_get", {"task_id": tid}))
     _structured(_update(other, {"task_id": blocker, "status": "deleted"}))
@@ -2290,8 +2300,34 @@ def test_another_sessions_open_task_is_closed_before_it_is_deleted(tmp_path, sta
     assert "set it `completed`" in refused["content"][0]["text"]
     assert tasks_file.read_bytes() == before
     _structured(_update(mine, {"task_id": tid, "status": "completed"}))
+    _last_changed(tasks_file, tid, hours=25)
+    _structured(_call(mine, "np_task_get", {"task_id": tid}))
     _structured(_update(mine, deletion))
     assert _structured(_call(mine, "np_task_list", {}))["tasks"] == []
+
+
+def test_a_task_another_session_wrote_to_stays_for_a_day_once_it_is_closed(tmp_path):
+    """Closed and deleted in two calls, one after the other, it was gone before its run
+    could see that it had been closed and open it again."""
+    tasks_file = _git_repo(tmp_path)
+    mine, other = _load(), _load()
+    tid, own = _create(other, "theirs"), _create(mine, "mine")
+    _structured(_call(mine, "np_task_get", {"task_id": tid}))
+    _structured(_update(mine, {"task_id": tid, "status": "completed"}))
+    for hours in (0, 23):
+        _last_changed(tasks_file, tid, hours)
+        _structured(_call(mine, "np_task_get", {"task_id": tid}))
+        before = tasks_file.read_bytes()
+        refused = _update(mine, {"task_id": tid, "status": "deleted"})
+        assert refused["isError"] is True
+        assert f"task '{tid}' was changed less than a day ago" in refused["content"][0]["text"]
+        assert tasks_file.read_bytes() == before
+    # Its run finds it, and can go on with it.
+    _structured(_call(other, "np_task_get", {"task_id": tid}))
+    again = _structured(_update(other, {"task_id": tid, "status": "in_progress"}))
+    assert again["task"]["status"] == "in_progress"
+    # What this session alone has written to is its own to delete, open or not.
+    _structured(_update(mine, {"task_id": own, "status": "deleted"}))
 
 
 def test_a_task_another_session_changed_is_read_before_it_is_updated(tmp_path):
@@ -2665,7 +2701,7 @@ def test_an_anchor_outside_the_root_or_out_of_order_is_refused(tmp_path, anchor,
 
 
 def test_text_from_an_earlier_server_is_fenced_and_unanchored_tasks_unverified(tmp_path):
-    _git_repo(tmp_path)
+    tasks_file = _git_repo(tmp_path)
     (tmp_path / "app.py").write_text("x\n", encoding="utf-8")
     (tmp_path / "lib.py").write_text("x\n", encoding="utf-8")
     earlier = _load()
@@ -2707,6 +2743,7 @@ def test_text_from_an_earlier_server_is_fenced_and_unanchored_tasks_unverified(t
     assert updated["task"]["description"].startswith(fence)
     row = _structured(_call(later, "np_task_list", {}))["tasks"][0]
     assert row["subject"] == "step 1"
+    _last_changed(tasks_file, done, hours=25)
     _structured(_call(later, "np_task_get", {"task_id": done}))
     gone = _structured(_update(later, {"task_id": done, "status": "deleted"}))
     assert gone["task"]["subject"].startswith(fence)
@@ -2858,7 +2895,7 @@ def test_todo_write_replaces_only_its_own_entries():
 def test_todo_write_keeps_an_entry_another_session_wrote(tmp_path):
     """One session's list erased another's, open entries included, and git holds no
     copy. An entry that had been read, if only to look at it, was still erased."""
-    _git_repo(tmp_path)
+    tasks_file = _git_repo(tmp_path)
     mine, other = _load(), _load()
     theirs = _structured(_call(other, "np_todo_write", _todos("theirs")))["tasks"][0]["id"]
     first = _structured(_call(mine, "np_todo_write", _todos("mine 1", "mine 2")))["tasks"]
@@ -2877,6 +2914,8 @@ def test_todo_write_keeps_an_entry_another_session_wrote(tmp_path):
     # To remove one of those takes a call that names it.
     for tid in (theirs, own["id"]):
         _structured(_update(mine, {"task_id": tid, "status": "completed"}))
+        _last_changed(tasks_file, tid, hours=25)
+        _structured(_call(mine, "np_task_get", {"task_id": tid}))
         _structured(_update(mine, {"task_id": tid, "status": "deleted"}))
     (row,) = _structured(_call(mine, "np_todo_write", _todos("mine 5")))["tasks"]
     assert row["subject"] == "mine 5"
