@@ -1239,6 +1239,25 @@ def test_retention_changes_no_task_it_keeps(tmp_path):
     assert mine.seen(after["3"])
 
 
+def test_an_open_todo_entry_leaves_the_list_too(tmp_path):
+    """A client that only sends its whole todo list never closes what an earlier session
+    of its left. Each restart added a list of them, until no session could add a task."""
+    path = _path(tmp_path)
+    old = (datetime.now(UTC) - task_store.RETENTION - timedelta(hours=1)).isoformat()
+    _write(
+        path,
+        [
+            _record("1", origin="todo", updated=old),
+            _record("2", origin="todo", updated=old, status="in_progress"),
+            _record("3", origin="todo", created=old),
+            _record("4", updated=old),
+            _record("5", origin="todo", updated=old, blocks=["6"]),
+            _record("6", updated=old, blocked_by=["5"]),
+        ],
+    )
+    assert [*task_store.Store(path, "s").read()["tasks"]] == ["3", "4", "5", "6"]
+
+
 def test_retention_goes_through_the_links_once(tmp_path):
     """Each change runs it with the list locked. A chain of old tasks that an open one
     holds was gone through once for every pair of them, at every change."""

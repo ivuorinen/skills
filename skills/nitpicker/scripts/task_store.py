@@ -46,7 +46,9 @@ STATUSES = ("pending", "in_progress", "completed")
 FILE_NAME = "tasks.json"
 # A completed task older than this is no longer on the list, and the next write takes it
 # out of the file. An open one is kept however old it is: it is the record of unfinished
-# work. So is a completed one with a link to a task that is kept.
+# work. Not so an entry of a todo list, open or not. Its session sends that list whole each
+# time, and nothing closes what it leaves when it ends. One with a link to a task that is
+# kept is kept too.
 RETENTION = timedelta(days=7)
 # A list takes no change that makes it larger than this, by what `_size` says of its tasks.
 # What sessions leave open has no other end, and each session reads, lists and writes back
@@ -444,7 +446,7 @@ def _version(task: dict) -> str:
 
 
 def _prune(state: State) -> None:
-    """Drop the completed tasks past `RETENTION`, and change no row that stays.
+    """Drop the completed tasks and todo entries past `RETENTION`, and change no row that stays.
 
     `delete` takes a task's links out of the rows at their other end. Those can be
     another session's, which has not read the change and did not ask for one, so a task
@@ -455,7 +457,8 @@ def _prune(state: State) -> None:
     old = {
         tid: task
         for tid, task in state["tasks"].items()
-        if task["status"] == "completed" and datetime.fromisoformat(task["updated"]) < cutoff
+        if (task["status"] == "completed" or task["origin"] == "todo")
+        and datetime.fromisoformat(task["updated"]) < cutoff
     }
     stay = [task for tid, task in state["tasks"].items() if tid not in old]
     while stay:
