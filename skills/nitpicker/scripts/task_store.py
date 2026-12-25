@@ -65,7 +65,11 @@ _BAD_CONFIG = (
     "git cannot read its config here, so it is not known where the task list is. Repair what "
     "`git status` names in the project, then send the call again."
 )
-_BAD_CONFIG_RE = re.compile(rb"fatal: bad (\w+ )?config ")
+# A line or a value in it, a file that does not open, one that is no file, a circle.
+_BAD_CONFIG_RE = re.compile(
+    rb"fatal: (bad (\w+ )?config |unable to access '"
+    rb"|unknown error occurred while reading the config|exceeded maximum include depth)"
+)
 # No more than this is read of a file, and a larger one has no fingerprint.
 _MAX_BYTES = 4 * 2**20
 # A listing reads no further file once it has read this much: it looks at what every session

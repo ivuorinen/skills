@@ -16,6 +16,9 @@ _TOOL = (
     Path(__file__).resolve().parent.parent / "skills" / "nitpicker" / "scripts" / "task_store.py"
 )
 task_store = load_path("task_store", _TOOL)
+needs_permissions = pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root opens a file of any mode"
+)
 
 
 def _git(*args: str, cwd: Path) -> None:
@@ -358,6 +361,31 @@ def test_a_config_git_cannot_read_is_an_error_and_not_an_answer(
     assert path is not None and task_store.locate(repo) == path
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        pytest.param(lambda config: config.touch(mode=0), id="closed", marks=needs_permissions),
+        pytest.param(lambda config: config.mkdir(), id="folder"),
+        pytest.param(lambda config: config.symlink_to(config.name), id="loop"),
+        pytest.param(
+            lambda config: config.write_text("[include]\n\tpath = config\n", encoding="utf-8"),
+            id="circle",
+        ),
+    ],
+)
+def test_a_config_git_cannot_open_is_an_error_too(tmp_path, fault):
+    """git has other words for each of these than for a line it cannot make out."""
+    repo = _repo(tmp_path / "repo")
+    config, path = repo / ".git/config", task_store.locate(repo)
+    config.rename(tmp_path / "sound")
+    fault(config)
+    with pytest.raises(task_store.TaskStoreError, match="cannot read its config"):
+        task_store.locate(repo)
+    config.rename(tmp_path / "faulty")
+    (tmp_path / "sound").rename(config)
+    assert path is not None and task_store.locate(repo) == path
+
+
 def test_git_is_asked_for_its_errors_in_english(tmp_path, monkeypatch):
     """One of them is told from the others by its words, and git translates them."""
     repo, said, run = _repo(tmp_path / "repo"), [], subprocess.run
@@ -389,11 +417,6 @@ def test_a_repository_git_does_not_use_is_none(tmp_path, monkeypatch, why):
         repo.mkdir()
         (repo / ".git").write_text(f"gitdir: {tmp_path / 'gone'}\n", encoding="utf-8")
     assert task_store.locate(repo) is None
-
-
-needs_permissions = pytest.mark.skipif(
-    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root opens a file of any mode"
-)
 
 
 @needs_permissions
