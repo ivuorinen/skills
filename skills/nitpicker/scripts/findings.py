@@ -55,7 +55,7 @@ import time
 from collections.abc import Sequence
 from itertools import pairwise
 from pathlib import Path
-from typing import IO, cast
+from typing import IO, Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import md_fences
@@ -338,6 +338,17 @@ class FindingError(Exception):
 # What reading a text as JSON can raise. A JSONDecodeError is one ValueError of it, and a
 # number of more than 4300 digits is another; a RecursionError is text nested too deep.
 NOT_JSON = (ValueError, RecursionError)
+
+
+def parsed_line(line: str) -> Any:
+    """What one line of a JSONL file holds; an error in `NOT_JSON` when that is no JSON.
+
+    Nor is half of a surrogate pair, though JSON can spell one: no UTF-8 text holds it, so
+    what was read could be neither printed nor stored again.
+    """
+    value = json.loads(line)
+    json.dumps(value, ensure_ascii=False).encode("utf-8")
+    return value
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -961,7 +972,7 @@ def read_ledger(root: Path, errors: list[str] | None = None) -> list[dict]:
         if not s:
             continue
         try:
-            rec = json.loads(s)
+            rec = parsed_line(s)
         except NOT_JSON as e:
             _note(errors, f"{p}:{i}: invalid JSON: {e}")
             continue
@@ -1006,7 +1017,7 @@ def _ledger_summary(root: Path) -> dict[str, tuple[str, str]]:
                 if not s:
                     continue
                 try:
-                    rec = json.loads(s)
+                    rec = parsed_line(s)
                 except NOT_JSON:
                     continue  # `validate` reports these; the index just skips them
                 if not isinstance(rec, dict):
@@ -1034,6 +1045,31 @@ def append_ledger(root: Path, record: dict) -> None:
     append_jsonl(root, ledger_path(root), record)
 
 
+def _write_whole(fd: int, data: bytes, p: Path) -> None:
+    """Write and commit `data` at the end of `fd`, or leave the file as it was and raise.
+
+    The caller still holds the record, so no evidence is lost with the bytes taken back,
+    and what is left of a record would make every later append refuse the file.
+    """
+    end = os.lseek(fd, 0, os.SEEK_END)
+    try:
+        written = os.write(fd, data)
+        if written != len(data):
+            raise FindingError(
+                f"{p}: short write ({written}/{len(data)} bytes); nothing was stored"
+            )
+        os.fsync(fd)
+    except (OSError, FindingError) as e:
+        try:
+            os.ftruncate(fd, end)
+        except OSError as kept:
+            raise FindingError(
+                f"{e}, but what was written could not be removed ({kept}): "
+                f"repair the last line of {p} before retrying"
+            ) from e
+        raise
+
+
 def append_jsonl(root: Path, p: Path, record: dict) -> None:
     """Append one record to the JSONL file `p` under `root`, as one write(2) plus fsync.
 
@@ -1053,9 +1089,10 @@ def append_jsonl(root: Path, p: Path, record: dict) -> None:
     merge two records into one unparseable line, a short write would commit half
     a record, and fsyncing the file does not commit a name that did not exist
     before. Any of the three would leave `resolve` deleting an open file whose
-    ledger record does not exist. Raise on the first two — like write_ledger,
-    the damaged bytes are the only surviving evidence — and fsync the parent for
-    the third, which write_ledger already does for its rename.
+    ledger record does not exist. Raise on the first — like write_ledger, the
+    damaged bytes are the only surviving evidence — take the second back and
+    raise (`_write_whole`), and fsync the parent for the third, which
+    write_ledger already does for its rename.
     """
     # security-3fbe26a3: a committed `resolved.jsonl` symlink turned this append
     # into a write to `~/.bashrc` and the fchmod below into a chmod of it. Refuse
@@ -1089,13 +1126,7 @@ def append_jsonl(root: Path, p: Path, record: dict) -> None:
                     f"{p}: last line is truncated (no trailing newline) — "
                     "repair the ledger before resolving"
                 )
-        written = os.write(fd, data)
-        if written != len(data):
-            raise FindingError(
-                f"{p}: short write ({written}/{len(data)} bytes) — "
-                "ledger truncated, repair before retrying"
-            )
-        os.fsync(fd)
+        _write_whole(fd, data, p)
     finally:
         os.close(fd)
     if created:
@@ -2023,6 +2054,18 @@ def validate_file(path: Path, text: str | None = None) -> list[str]:  # noqa: C9
     return errors
 
 
+def _extra_errors(rec: dict, where: str) -> list[str]:
+    """What is wrong with the keys a record keeps under `extra`, each prefixed `where: `.
+
+    The anchors are held to their form, as an open finding's are, and not to the source:
+    it has moved on where the finding is fixed.
+    """
+    extra = rec.get("extra") or {}
+    if not isinstance(extra, dict) or not all(isinstance(v, str) for v in extra.values()):
+        return [f"{where}: extra must map each key to a string"]
+    return [f"{where}: {error}" for error in _anchor_errors(extra)]
+
+
 def validate_ledger_record(  # noqa: C901
     rec: dict, path: Path, lineno: int | None = None
 ) -> list[str]:
@@ -2060,7 +2103,7 @@ def validate_ledger_record(  # noqa: C901
     auditor = rec.get("auditor", "")
     if auditor and not _AUDITOR.match(auditor):
         err(f"invalid auditor {auditor!r}")
-    return errors
+    return errors + _extra_errors(rec, where)
 
 
 def validate_store(root: Path) -> list[str]:
@@ -2124,7 +2167,7 @@ def _validate_store_locked(root: Path) -> list[str]:  # noqa: C901
             if not s:
                 continue
             try:
-                rec = json.loads(s)
+                rec = parsed_line(s)
             except NOT_JSON as e:
                 errors.append(f"{lpath}:{i}: invalid JSON: {e}")
                 continue

@@ -118,8 +118,10 @@ id — folding a line range into the id would rehash the same defect after an
 unrelated edit above it.
 
 A location that cannot be fingerprinted — a directory, a subsystem name, a file
-that moved, a range that ends past the file — is stored without one and
-reported by `recheck` as `unfingerprinted`, whatever the finding's `refs` say.
+that moved, a range that ends past the file — is stored without one, and
+`recheck` never reports that finding `unchanged`. It is `unfingerprinted`,
+unless one of its `refs` has a fingerprint and is now `missing` or `changed`:
+that is reported first.
 Provenance is an optimization; it never blocks filing.
 
 ## Index refresh

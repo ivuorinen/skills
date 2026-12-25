@@ -1,5 +1,6 @@
 """Tests for skills/nitpicker/scripts/findings.py — the per-finding audit store CLI."""
 
+import errno
 import json
 import os
 import re
@@ -1878,6 +1879,24 @@ def test_the_cli_reports_a_defect_site_overlap_on_stderr(tmp_path, capsys):
 #    ledger write, so every way that write can silently not-happen is a test ───
 
 
+def test_a_record_with_a_character_utf8_cannot_write_is_a_malformed_line(tmp_path, capsys):
+    """`validate` passed it, and `list` and `show` ended in a traceback when they printed it."""
+    ledger = findings.ledger_path(tmp_path)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    good, bad = ({**GOOD_REC, "id": f"security-aabbccd{n}", "body": "b"} for n in (1, 2))
+    held = "".join(json.dumps(r) + "\n" for r in (good, bad | {"title": "half \ud800"}))
+    ledger.write_text(held, encoding="utf-8")
+    assert [e for e in findings.validate_store(tmp_path) if "surrogates not allowed" in e]
+    capsys.readouterr()
+    assert findings.main(["list", "--root", str(tmp_path)]) == 0
+    listed = capsys.readouterr()
+    assert good["id"] in listed.out and bad["id"] not in listed.out
+    assert "resolved.jsonl:2" in listed.err
+    assert findings.main(["show", bad["id"], "--root", str(tmp_path)]) == 1
+    assert bad["id"] not in findings.build_index(tmp_path)
+    assert ledger.read_text(encoding="utf-8") == held
+
+
 def test_append_ledger_refuses_truncated_last_line(tmp_path):
     """A newline-less last line would merge two records into one unparseable line."""
     _new(tmp_path)
@@ -2004,12 +2023,49 @@ def test_append_ledger_narrows_an_existing_permissive_ledger(tmp_path):
     assert stat.S_IMODE(ledger.stat().st_mode) == 0o600
 
 
-def test_append_ledger_raises_on_short_write(tmp_path, monkeypatch):
-    """A short write commits half a record; resolve would then delete a live finding."""
-    real_write = findings.os.write
-    monkeypatch.setattr(findings.os, "write", lambda fd, data: real_write(fd, data[:5]))
-    with pytest.raises(findings.FindingError, match="short write"):
+def _disk_full(*_args) -> None:
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def _five_bytes_of(write):
+    return lambda fd, data: write(fd, data[:5])
+
+
+@pytest.mark.parametrize(
+    ("call", "failing", "said"),
+    [
+        ("write", _five_bytes_of(os.write), "short write"),
+        ("write", _disk_full, "No space left"),
+        ("fsync", _disk_full, "No space left"),
+    ],
+    ids=["short-write", "no-write", "not-committed"],
+)
+@pytest.mark.parametrize("held", ["", '{"id": "x"}\n'], ids=["first", "second"])
+def test_an_append_that_does_not_land_whole_is_taken_back(
+    tmp_path, monkeypatch, call, failing, said, held
+):
+    """It raises, or resolve would delete a live finding. The half a record it left made
+    every later append refuse the ledger, until somebody repaired the file by hand."""
+    ledger = findings.ledger_path(tmp_path)
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    if held:
+        ledger.write_text(held, encoding="utf-8")
+    with monkeypatch.context() as broken:
+        broken.setattr(findings.os, call, failing)
+        with pytest.raises((findings.FindingError, OSError), match=said):
+            findings.append_ledger(tmp_path, {"id": "y"})
+    assert ledger.read_text(encoding="utf-8") == held
+    findings.append_ledger(tmp_path, {"id": "y"})
+    assert ledger.read_text(encoding="utf-8") == held + '{"id": "y"}\n'
+
+
+def test_an_append_that_cannot_be_taken_back_says_what_is_left(tmp_path, monkeypatch):
+    monkeypatch.setattr(findings.os, "write", _five_bytes_of(os.write))
+    monkeypatch.setattr(findings.os, "ftruncate", _disk_full)
+    with pytest.raises(findings.FindingError, match=r"short write .*No space left.*repair") as e:
         findings.append_ledger(tmp_path, {"id": "y"})
+    assert "short write" in str(e.value.__cause__)
+    assert findings.ledger_path(tmp_path).read_text(encoding="utf-8") == '{"id"'
 
 
 def test_resolve_leaves_no_orphan_when_ledger_append_refuses(tmp_path):
@@ -2658,6 +2714,16 @@ def test_validate_ledger_record_accepts_the_baseline_fixture():
         ({"severity": "enormous"}, "invalid severity"),
         ({"category": "banana"}, "invalid category"),
         ({"auditor": "Not An Auditor"}, "invalid auditor"),
+        ({"extra": {"refs": "nowhere"}}, "malformed refs"),
+        ({"extra": {"refs": '["nowhere"]'}}, "malformed refs"),
+        ({"extra": {"verification": "certain"}}, "invalid verification 'certain'"),
+        ({"extra": {"verification": "verified"}}, "no anchor is fingerprinted"),
+        (
+            {"extra": {"verification": "verified", "location": "src/auth.py:2"}},
+            "no anchor is fingerprinted",
+        ),
+        ({"extra": {"refs": ["src/auth.py:2"]}}, "extra must map each key to a string"),
+        ({"extra": ["src/auth.py:2"]}, "extra must map each key to a string"),
     ],
 )
 def test_validate_ledger_record_rejects_each_malformed_field(mutation, expected):
@@ -2665,6 +2731,24 @@ def test_validate_ledger_record_rejects_each_malformed_field(mutation, expected)
     errors = findings.validate_ledger_record(rec, Path("resolved.jsonl"), 7)
     assert any(expected in e for e in errors), errors
     assert all(e.startswith("resolved.jsonl:7: ") for e in errors)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        None,
+        {},
+        {"cve": "CVE-2024-1234", "location": "src/auth.py:2", "location_sha": "gone"},
+        {"verification": "unverified"},
+        {"verification": "verified", "location": "a.py:2", "location_sha": "abcdef0123456789"},
+        {"verification": "verified", "refs": '["a.py:2@abcdef0123456789", "b.py:3"]'},
+    ],
+)
+def test_validate_ledger_record_accepts_what_a_resolved_finding_can_carry(extra):
+    """The anchors are held to their form only. The source they name has moved on, which is
+    what a fix does."""
+    rec = {**GOOD_REC, "extra": extra}
+    assert findings.validate_ledger_record(rec, Path("resolved.jsonl"), 7) == []
 
 
 # --- store hygiene helpers and ledger-read guards (tests-47aa18b9) ---
