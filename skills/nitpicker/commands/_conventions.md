@@ -188,9 +188,13 @@ Severity reflects actual risk, never preference.
   spends an edit on whitespace, indentation, wrapping or list numbering a
   formatter produces. The formatters are `inventory`'s `formatters` rows
   (`np_context_pack`, else `context_pack.py`); take the first row whose tool
-  the preflight below finds, and install nothing. pre-commit and prek count as
-  found only when the repository's git hook is installed, since a first run
-  otherwise installs hook environments. An entry that takes no file arguments
+  the preflight below finds, and install nothing. pre-commit and prek install
+  what their hooks lack before they run them, and neither says beforehand that
+  something is missing: an installed git hook does not show it, and prek's
+  `--dry-run` installs too. So take their row only where this session has seen
+  them run on files of the same types with the hook configuration as it is now,
+  in a commit or the project's check say, or where the user agrees to the
+  install. An entry that takes no file arguments
   (a mise task, npm script or make target) runs only when every uncommitted
   change in the tree is the run's own. Snapshot the written files with `cp`,
   run, then diff:
