@@ -8,10 +8,12 @@ fails here instead of shipping quietly, and they pin the keys of a bench run
 record, which is committed and so published.
 
 Ceiling: the scan reads source, so it sees an import statement, a call to
-`importlib.import_module` or `__import__` with a literal name, and a subprocess
-or `os.system` call whose command is a literal. A module name assembled at
-runtime, or a command held in a variable, passes unseen. So does a connection
-made by code loaded from a path string; `ring-deps` lists those loads.
+`importlib.import_module` or `__import__` with a literal name, and a call of
+`subprocess`, `os` or `asyncio` that starts a program and whose command is a
+literal, each also under the name a `from` import gives it. A module name
+assembled at runtime, a command held in a variable, or a function bound to
+another name by an assignment passes unseen. So does a connection made by code
+loaded from a path string; `ring-deps` lists those loads.
 """
 
 import argparse
@@ -31,16 +33,45 @@ NETWORK_MODULES = frozenset(
     {"urllib.request", "http.client", "socket", "ssl", "ftplib", "smtplib", "xmlrpc.client"}
 )
 NETWORK_COMMANDS = frozenset({"curl", "wget", "nc"})
-_RUNNERS = frozenset({"run", "Popen", "call", "check_call", "check_output", "system", "popen"})
+# `os.exec*` and `os.spawn*` are families: by their beginning, in `_runs`.
+_RUNNERS = frozenset(
+    {
+        "run",
+        "Popen",
+        "call",
+        "check_call",
+        "check_output",
+        "getoutput",
+        "getstatusoutput",
+        "system",
+        "popen",
+        "startfile",
+        "posix_spawn",
+        "posix_spawnp",
+        "create_subprocess_exec",
+        "create_subprocess_shell",
+    }
+)
 
 
 def _network_name(name: str) -> bool:
     return any(name == m or name.startswith(f"{m}.") for m in NETWORK_MODULES)
 
 
-def _callee(node: ast.Call) -> str:
+def _aliases(tree: ast.AST) -> dict[str, str]:
+    """Each name a `from` import binds in the file, with the name it has where it is from."""
+    return {
+        alias.asname: alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.asname
+    }
+
+
+def _callee(node: ast.Call, aliases: dict[str, str]) -> str:
     if isinstance(node.func, ast.Name):
-        return node.func.id
+        return aliases.get(node.func.id, node.func.id)
     return node.func.attr if isinstance(node.func, ast.Attribute) else ""
 
 
@@ -48,7 +79,7 @@ def _literal(node: ast.expr) -> str | None:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
-def _imports(node: ast.AST) -> set[str]:
+def _imports(node: ast.AST, aliases: dict[str, str]) -> set[str]:
     if isinstance(node, ast.Import):
         return {alias.name for alias in node.names if _network_name(alias.name)}
     if isinstance(node, ast.ImportFrom) and node.module and not node.level:
@@ -56,29 +87,39 @@ def _imports(node: ast.AST) -> set[str]:
             return {node.module}
         names = {f"{node.module}.{alias.name}" for alias in node.names}
         return {name for name in names if _network_name(name)}
-    if isinstance(node, ast.Call) and _callee(node) in {"__import__", "import_module"}:
+    if isinstance(node, ast.Call) and _callee(node, aliases) in {"__import__", "import_module"}:
         name = _literal(node.args[0]) if node.args else None
         return {name} if name and _network_name(name) else set()
     return set()
 
 
-def _commands(node: ast.AST) -> set[str]:
-    if not (isinstance(node, ast.Call) and _callee(node) in _RUNNERS and node.args):
+def _runs(name: str) -> bool:
+    return name in _RUNNERS or (name.startswith(("exec", "spawn")) and name != "exec")
+
+
+def _command(value: ast.expr) -> str:
+    """The program that `value` names as a command line or as the start of one, or ""."""
+    if isinstance(value, ast.List | ast.Tuple) and value.elts:
+        value = value.elts[0]
+    words = (_literal(value) or "").split()
+    return Path(words[0]).name if words else ""
+
+
+def _commands(node: ast.AST, aliases: dict[str, str]) -> set[str]:
+    """Every argument is looked at: the command is not the first of each, nor always by place."""
+    if not (isinstance(node, ast.Call) and _runs(_callee(node, aliases))):
         return set()
-    first = node.args[0]
-    if isinstance(first, ast.List | ast.Tuple) and first.elts:
-        first = first.elts[0]
-    words = (_literal(first) or "").split()
-    command = Path(words[0]).name if words else ""
-    return {command} if command in NETWORK_COMMANDS else set()
+    given = [*node.args, *(k.value for k in node.keywords)]
+    return {_command(value) for value in given} & NETWORK_COMMANDS
 
 
 def network_reach(path: Path) -> set[str]:
     """The network modules `path` imports and the network commands it runs."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    aliases = _aliases(tree)
     hits: set[str] = set()
     for node in ast.walk(tree):
-        hits |= _imports(node) | _commands(node)
+        hits |= _imports(node, aliases) | _commands(node, aliases)
     return hits
 
 
@@ -140,6 +181,15 @@ def test_the_store_the_ledger_and_the_packer_reach_no_network_even_through_an_im
         ("import subprocess\nsubprocess.run(['curl', 'https://example.test'])\n", "curl"),
         ("import os\nos.system('wget -q https://example.test')\n", "wget"),
         ("from subprocess import Popen\nPopen(('/bin/nc', 'host', '1'))\n", "nc"),
+        ("from subprocess import run as r\nr(['curl', 'https://example.test'])\n", "curl"),
+        ("def f():\n    from os import system as s\n    s('wget x')\n", "wget"),
+        ("from importlib import import_module as load\nload('socket')\n", "socket"),
+        ("import subprocess\nsubprocess.run(args=['curl', 'x'])\n", "curl"),
+        ("import subprocess\nsubprocess.getoutput('curl x')\n", "curl"),
+        ("import os\nos.execvp('curl', ['curl', 'x'])\n", "curl"),
+        ("import os\nos.spawnlp(os.P_WAIT, 'wget', 'wget', 'x')\n", "wget"),
+        ("import os\nos.posix_spawn('/usr/bin/nc', ['nc'], {})\n", "nc"),
+        ("import asyncio\nasyncio.create_subprocess_shell('curl x')\n", "curl"),
     ],
     ids=[
         "import",
@@ -152,6 +202,15 @@ def test_the_store_the_ledger_and_the_packer_reach_no_network_even_through_an_im
         "subprocess-list",
         "os-system-string",
         "popen-tuple-path",
+        "runner-under-an-alias",
+        "alias-in-a-function",
+        "import-module-under-an-alias",
+        "command-by-keyword",
+        "getoutput",
+        "exec",
+        "spawn-after-its-mode",
+        "posix-spawn",
+        "asyncio-shell",
     ],
 )
 def test_a_planted_network_reach_is_flagged(tmp_path, source, hit):
@@ -166,7 +225,10 @@ def test_local_neighbours_of_a_network_module_are_not_flagged(tmp_path):
         "import urllib.parse\nfrom urllib import error\nimport json, os, subprocess\n"
         "from . import socket\nimport importlib\nimportlib.import_module(name)\n"
         "subprocess.run(['git', 'status'])\nsubprocess.run([])\nsubprocess.run(cmd)\n"
-        "os.system('')\nprint('curl https://example.test')\nwrapper.run\n",
+        "os.system('')\nprint('curl https://example.test')\nwrapper.run\n"
+        # An alias stands for what it was imported as, and for nothing by its own name.
+        "from tools import describe as run\nrun(['curl', 'x'])\n"
+        "subprocess.run(['git', 'curl'], cwd='src')\n",
         encoding="utf-8",
     )
     assert network_reach(planted) == set()
