@@ -95,7 +95,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import TextIO
+from typing import TextIO, TypeGuard
 
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "skills/nitpicker/scripts"))
@@ -168,7 +168,10 @@ RECORD_KEYS = (
     "rows",
     "totals",
 )
-RECORD_SCHEMA = 1
+# 2 since each row has the fields of `_ADDED_IN_2`. A record of schema 1 is still compared:
+# no gate reads them, and what it lacks is null, which is unknown and not zero.
+RECORD_SCHEMA = 2
+_ADDED_IN_2 = ("verified_tp", "verified_false_positives", "ledger")
 
 # What a comparison reads from every row, and the type a run gives it. The token
 # fields are not here: null is a value they may hold, and `_whole` judges them.
@@ -840,6 +843,15 @@ _TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_wr
 _GATED_DIGITS = 12
 
 
+def _verified_precision(rows: list[dict]) -> float | None:
+    """The precision over findings filed as verified, or None where a row did not count them."""
+    hits = _whole([r["verified_tp"] for r in rows])
+    decoys = _whole([r["verified_false_positives"] for r in rows])
+    if hits is None or decoys is None or not hits + decoys:
+        return None
+    return round(hits / (hits + decoys), 4)
+
+
 def _labelled(rows: list[dict]) -> dict:
     """The labelled metrics, each None when its denominator is empty.
 
@@ -850,8 +862,6 @@ def _labelled(rows: list[dict]) -> dict:
     """
     tp = sum(r["tp"] for r in rows)
     fp = sum(r["false_positives"] for r in rows)
-    vtp = sum(r["verified_tp"] for r in rows)
-    vfp = sum(r["verified_false_positives"] for r in rows)
     critical = [r for r in rows if r["severity_floor"] == "critical"]
     tokens = _whole([r.get(f) for r in rows for f in _TOKEN_FIELDS])
     return {
@@ -860,7 +870,7 @@ def _labelled(rows: list[dict]) -> dict:
         "duplicates_on_target": sum(r["duplicates_on_target"] for r in rows),
         "unlabelled": sum(r["unlabelled"] for r in rows),
         "precision_labeled": round(tp / (tp + fp), _GATED_DIGITS) if tp + fp else None,
-        "verified_precision": round(vtp / (vtp + vfp), 4) if vtp + vfp else None,
+        "verified_precision": _verified_precision(rows),
         "critical_recall": (
             round(sum(r["tp"] for r in critical) / len(critical), _GATED_DIGITS)
             if critical
@@ -1166,18 +1176,26 @@ def _read_json(path: Path) -> object:
         raise RecallError(f"cannot read {path}: {exc}") from exc
 
 
-def _run_record_at(path: Path) -> dict:
-    """A schema-1 run record from `path`, or a UsageError naming what is wrong."""
-    record = _read_json(path)
-    if not (
+def _is_run_record(record: object) -> TypeGuard[dict]:
+    """Whether `record` has the shape of a run record, of either schema."""
+    return (
         isinstance(record, dict)
-        and record.get("schema") == RECORD_SCHEMA
+        and type(record.get("schema")) is int
+        and 1 <= record["schema"] <= RECORD_SCHEMA
         and isinstance(record.get("rows"), list)
         and all(isinstance(r, dict) and isinstance(r.get("id"), str) for r in record["rows"])
-    ):
-        raise UsageError(f"{path} is not a schema-{RECORD_SCHEMA} run record")
+    )
+
+
+def _run_record_at(path: Path) -> dict:
+    """The run record at `path`, of either schema, or a UsageError naming what is wrong."""
+    record = _read_json(path)
+    if not _is_run_record(record):
+        raise UsageError(f"{path} is not a run record of schema 1 or {RECORD_SCHEMA}")
     if problem := _unmeasured(record):
         raise UsageError(f"{path}: {problem}")
+    if record["schema"] == 1:
+        record["rows"] = [r | dict.fromkeys(_ADDED_IN_2) for r in record["rows"]]
     return record
 
 
@@ -1205,7 +1223,7 @@ def _unmeasured(record: dict) -> str:
     if not (isinstance(record["corpus_digest"], str) and record["corpus_digest"]):
         return "corpus_digest must be a non-empty string"
     for row in record["rows"]:
-        if problem := _row_problem(row):
+        if problem := _row_problem(row, record["schema"]):
             return f"the row for {row['id']} {problem}"
     # By their number alone, one observation given twice stood for the one that is not there.
     for case in sorted(observed):
@@ -1227,12 +1245,17 @@ def _is_ledger(value: object) -> bool:
     )
 
 
-def _row_problem(row: dict) -> str:
-    """What `row` holds that no run writes, or ""."""
+def _mistyped(row: dict, schema: int) -> list[str]:
+    """The fields of a row of `schema` that `row` lacks, or that hold another type."""
     wrong = [field for field, kind in _ROW_TYPES.items() if type(row.get(field)) is not kind]
-    if not _is_ledger(row.get("ledger", "missing")):
-        wrong.append("ledger")
-    if wrong:
+    if schema == 1:
+        return [field for field in wrong if field not in _ADDED_IN_2]
+    return wrong if _is_ledger(row.get("ledger", "missing")) else [*wrong, "ledger"]
+
+
+def _row_problem(row: dict, schema: int) -> str:
+    """What `row` holds that no run of `schema` writes, or ""."""
+    if wrong := _mistyped(row, schema):
         return f"was not graded: {', '.join(wrong)}"
     counts = (*_ROW_TYPES, *_TOKEN_FIELDS)
     negative = [f for f in counts if isinstance(row.get(f), int) and row[f] < 0]

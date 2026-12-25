@@ -2861,7 +2861,7 @@ def _rows(repeat: int = 5, ids: str = "ab") -> list[dict]:
 def _recorded(rows: list[dict]) -> dict:
     """A run record over `rows`, stating the totals they add up to."""
     return {
-        "schema": 1,
+        "schema": 2,
         "date": "2026-12-21T10:00:00+00:00",
         "corpus_digest": "c0ffee",
         "skill_digest": "base",
@@ -3157,16 +3157,67 @@ def test_a_malformed_acceptance_file_is_a_usage_error(tmp_path, capsys, accept):
     assert "Error:" in capsys.readouterr().err
 
 
-def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys):
-    assert _compare_files(tmp_path, {"schema": 2}, _record()) == 2
-    assert "not a schema-1 run record" in capsys.readouterr().err
+@pytest.mark.parametrize("schema", [3, 0, True, None, "2", [1]])
+def test_a_file_that_is_not_a_run_record_is_a_usage_error(tmp_path, capsys, schema):
+    assert _compare_files(tmp_path, _record() | {"schema": schema}, _record()) == 2
+    assert "is not a run record of schema 1 or 2" in capsys.readouterr().err
+
+
+def _of_schema_1(record: dict) -> dict:
+    """`record` as it was written before a row had the verified counts and the ledger."""
+    rows = [{k: v for k, v in r.items() if k not in _mod._ADDED_IN_2} for r in record["rows"]]
+    totals = {
+        k: v for k, v in record["totals"].items() if k not in ("verified_precision", "ledger")
+    }
+    return record | {"schema": 1, "rows": rows, "totals": totals}
+
+
+@pytest.mark.parametrize("old", ["base", "cand", "both"])
+def test_a_record_of_schema_1_is_compared_by_the_gates_it_can_answer(tmp_path, capsys, old):
+    """The fields it lacks are in no gate, and without them every record written before
+    was refused as not graded."""
+    base, cand = _record(), _record(a=_MISSED | {"findings_filed": 5})
+    expected = {}
+    for name, sides in (
+        ("new", (base, cand)),
+        (
+            "old",
+            tuple(
+                _of_schema_1(r) if old in (side, "both") else r
+                for side, r in (("base", base), ("cand", cand))
+            ),
+        ),
+    ):
+        code = _compare_files(tmp_path, *sides, _ACCEPT, "--json")
+        report = json.loads(capsys.readouterr().out)
+        expected[name] = (code, report["checks"], report["result"])
+    assert expected["old"] == expected["new"]
+    assert expected["new"][0] == 4
+    assert _compare_files(tmp_path, _of_schema_1(base), _record()) == 0
+
+
+def test_what_a_record_of_schema_1_lacks_is_unknown_and_not_zero(tmp_path):
+    path = tmp_path / "old.json"
+    path.write_text(json.dumps(_of_schema_1(_record())), encoding="utf-8")
+    rows = _mod._run_record_at(path)["rows"]
+    assert {(r["verified_tp"], r["verified_false_positives"], r["ledger"]) for r in rows} == {
+        (None, None, None)
+    }
+    totals = _mod.aggregate(rows)
+    assert (totals["verified_precision"], totals["ledger"]) == (None, None)
+    measured = _mod.aggregate([_row(verified_tp=1), _row(verified_tp=1)])
+    assert measured["verified_precision"] == 1.0
+    mixed = _mod.aggregate(
+        [_row(verified_tp=1), _row(verified_tp=None, verified_false_positives=1)]
+    )
+    assert mixed["verified_precision"] is None
 
 
 @pytest.mark.parametrize(
     "record",
     [
         {
-            "schema": 1,
+            "schema": 2,
             "repeat": 5,
             "rows": [],
             "totals": {"precision_labeled": 1, "critical_recall": 1},
