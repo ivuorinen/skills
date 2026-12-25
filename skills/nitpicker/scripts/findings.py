@@ -908,7 +908,7 @@ def read_ledger(root: Path, errors: list[str] | None = None) -> list[dict]:
             continue
         try:
             rec = json.loads(s)
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, RecursionError) as e:  # the latter: nested too deep
             _note(errors, f"{p}:{i}: invalid JSON: {e}")
             continue
         if not isinstance(rec, dict):
@@ -953,7 +953,7 @@ def _ledger_summary(root: Path) -> dict[str, tuple[str, str]]:
                     continue
                 try:
                     rec = json.loads(s)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, RecursionError):
                     continue  # `validate` reports these; the index just skips them
                 if not isinstance(rec, dict):
                     continue
@@ -1151,7 +1151,7 @@ def read_baseline(root: Path, errors: list[str] | None = None) -> set[str]:
         return set()
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, json.JSONDecodeError, RecursionError) as e:
         _note(errors, f"{p}: unreadable baseline, treating as empty: {e}")
         return set()
     ids = data.get("ids") if isinstance(data, dict) else None
@@ -1899,7 +1899,7 @@ def _validate_store_locked(root: Path) -> list[str]:  # noqa: C901
                 continue
             try:
                 rec = json.loads(s)
-            except json.JSONDecodeError as e:
+            except (json.JSONDecodeError, RecursionError) as e:
                 errors.append(f"{lpath}:{i}: invalid JSON: {e}")
                 continue
             if not isinstance(rec, dict):

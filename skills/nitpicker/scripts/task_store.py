@@ -466,7 +466,7 @@ def _load(path: Path, folder: int) -> State | None:
         raise TaskStoreError(f"{path}: cannot read the task list ({exc.strerror})") from None
     try:
         raw = json.loads(data)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise _malformed(path, f"not JSON ({exc})") from None
     return _parse(path, raw)
 

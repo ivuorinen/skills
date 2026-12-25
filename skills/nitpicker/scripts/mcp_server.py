@@ -1970,7 +1970,7 @@ def serve(stdin: TextIO, stdout: TextIO) -> None:
             continue
         try:
             req = json.loads(line)
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, RecursionError) as e:  # the latter: nested too deep
             # JSON-RPC 2.0: an unparseable frame gets a -32700 with id null. The
             # id is unrecoverable from a broken frame, so silence would leave a
             # client with an outstanding request blocked until its own timeout.

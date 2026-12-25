@@ -1658,6 +1658,34 @@ def test_cli_mutation_leaves_index_fresh(tmp_path, mutation):
     assert (tmp_path / "INDEX.md").read_text(encoding="utf-8") == after_mutation
 
 
+_TOO_DEEP = "[" * 100_000 + "]" * 100_000
+
+
+def test_a_ledger_line_nested_too_deep_is_reported_like_any_malformed_one(tmp_path, capsys):
+    """`json` gives up with a RecursionError there, which is no JSONDecodeError. One such
+    line stopped every command that reads the ledger."""
+    fid = _new(tmp_path).stem
+    findings.resolve_finding(tmp_path, fid, "fixed", "done")
+    with findings.ledger_path(tmp_path).open("a", encoding="utf-8") as f:
+        f.write(_TOO_DEEP + "\n")
+    assert any(":2: invalid JSON" in e for e in findings.validate_store(tmp_path))
+    errors: list[str] = []
+    assert [rec["id"] for rec in findings.read_ledger(tmp_path, errors)] == [fid]
+    assert ":2: invalid JSON" in errors[0]
+    assert findings.main(["list", "--root", str(tmp_path), "--status", "fixed"]) == 0
+    assert fid in capsys.readouterr().out
+    findings.write_index(tmp_path)
+    assert "| security  | 0    | 1 " in (tmp_path / "INDEX.md").read_text(encoding="utf-8")
+
+
+def test_a_baseline_nested_too_deep_is_reported(tmp_path):
+    _new(tmp_path)
+    findings.baseline_path(tmp_path).write_text(_TOO_DEEP, encoding="utf-8")
+    errors: list[str] = []
+    assert findings.read_baseline(tmp_path, errors) == set()
+    assert "unreadable baseline" in errors[0]
+
+
 def test_read_baseline_reports_corruption_instead_of_masking_it(tmp_path):
     """A damaged baseline must be distinguishable from an empty one."""
     _new(tmp_path)

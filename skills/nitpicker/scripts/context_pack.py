@@ -854,8 +854,9 @@ def _declared(root: Path, source: str, read: str) -> list[str] | None:
         return None
     try:
         return _FORMATTER_READERS[read](text)
-    except ValueError:
-        # Both `json.JSONDecodeError` and `tomllib.TOMLDecodeError` are ValueErrors.
+    except (ValueError, RecursionError):
+        # Both `json.JSONDecodeError` and `tomllib.TOMLDecodeError` are ValueErrors. Text
+        # nested deeper than the parser can follow is not.
         return None
 
 

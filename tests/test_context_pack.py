@@ -1453,6 +1453,22 @@ def test_an_unparseable_config_is_named_not_read_as_no_formatter(tmp_path):
     assert 'formatters: could not parse ["package.json", "pyproject.toml"]' in pack["notes"]
 
 
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("package.json", '{"x": ' + "[" * 100_000 + "]" * 100_000 + "}"),
+        ("mise.toml", "x = " + "[" * 100_000 + "]" * 100_000 + "\n"),
+    ],
+    ids=["json", "toml"],
+)
+def test_a_config_nested_too_deep_is_named_as_unparseable(tmp_path, name, text):
+    """The parser gives up with a RecursionError, which is no ValueError."""
+    root = _repo(tmp_path, {name: text, "go.mod": "module x\n"}, commit=False)
+    pack = cp.build(root=root, goal="", mode="inventory")
+    assert pack["formatters"] == [_row("go.mod", "formatter", "gofmt -w")]
+    assert f'formatters: could not parse ["{name}"]' in pack["notes"]
+
+
 def test_a_binary_config_is_named_as_unparseable(tmp_path):
     root = _repo(tmp_path, {}, commit=False)
     (root / "Makefile").write_bytes(b"fmt:\0\n")
