@@ -1,4 +1,5 @@
 import errno
+import json
 import sys
 from pathlib import Path
 
@@ -35,6 +36,23 @@ def resolve_before_313(monkeypatch):
         return path
 
     monkeypatch.setattr(Path, "resolve", raising)
+
+
+@pytest.fixture
+def json_on_a_small_stack(monkeypatch):
+    """`json` as it is where the stack is small: a RecursionError for text nested 1,000 deep.
+
+    How deep it goes depends on the interpreter, and on a newer one on the machine's stack
+    (`ulimit -s`): text that is nested too deep on one machine is read on the next.
+    """
+    loads = json.loads
+
+    def limited(text: str | bytes, **kwargs):
+        if "[" * 1_000 in text if isinstance(text, str) else b"[" * 1_000 in text:
+            raise RecursionError("nested too deep")
+        return loads(text, **kwargs)
+
+    monkeypatch.setattr(json, "loads", limited)
 
 
 @pytest.fixture(autouse=True)

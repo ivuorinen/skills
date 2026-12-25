@@ -1456,11 +1456,12 @@ def test_an_unparseable_config_is_named_not_read_as_no_formatter(tmp_path):
 @pytest.mark.parametrize(
     ("name", "text"),
     [
-        ("package.json", '{"x": ' + "[" * 100_000 + "]" * 100_000 + "}"),
-        ("mise.toml", "x = " + "[" * 100_000 + "]" * 100_000 + "\n"),
+        ("package.json", '{"x": ' + "[" * 1_000 + "]" * 1_000 + "}"),
+        ("mise.toml", "x = " + "[" * 1_000 + "]" * 1_000 + "\n"),
     ],
     ids=["json", "toml"],
 )
+@pytest.mark.usefixtures("json_on_a_small_stack")
 def test_a_config_nested_too_deep_is_named_as_unparseable(tmp_path, name, text):
     """The parser gives up with a RecursionError, which is no ValueError."""
     root = _repo(tmp_path, {name: text, "go.mod": "module x\n"}, commit=False)

@@ -1658,9 +1658,10 @@ def test_cli_mutation_leaves_index_fresh(tmp_path, mutation):
     assert (tmp_path / "INDEX.md").read_text(encoding="utf-8") == after_mutation
 
 
-_TOO_DEEP = "[" * 100_000 + "]" * 100_000
+_TOO_DEEP = "[" * 1_000 + "]" * 1_000
 
 
+@pytest.mark.usefixtures("json_on_a_small_stack")
 def test_a_ledger_line_nested_too_deep_is_reported_like_any_malformed_one(tmp_path, capsys):
     """`json` gives up with a RecursionError there, which is no JSONDecodeError. One such
     line stopped every command that reads the ledger."""
@@ -1678,6 +1679,7 @@ def test_a_ledger_line_nested_too_deep_is_reported_like_any_malformed_one(tmp_pa
     assert "| security  | 0    | 1 " in (tmp_path / "INDEX.md").read_text(encoding="utf-8")
 
 
+@pytest.mark.usefixtures("json_on_a_small_stack")
 def test_a_baseline_nested_too_deep_is_reported(tmp_path):
     _new(tmp_path)
     findings.baseline_path(tmp_path).write_text(_TOO_DEEP, encoding="utf-8")

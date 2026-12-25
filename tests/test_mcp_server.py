@@ -781,8 +781,9 @@ def test_non_dict_params_does_not_kill_loop():
 
 
 @pytest.mark.parametrize(
-    "frame", ["{not json", "[" * 100_000 + "]" * 100_000], ids=["not-json", "nested-too-deep"]
+    "frame", ["{not json", "[" * 1_000 + "]" * 1_000], ids=["not-json", "nested-too-deep"]
 )
+@pytest.mark.usefixtures("json_on_a_small_stack")
 def test_unparseable_frame_gets_a_parse_error_reply(frame):
     # JSON-RPC 2.0: -32700 with id null. Dropping the frame silently leaves a
     # client with an outstanding request blocked until its own timeout.
@@ -2479,8 +2480,9 @@ def test_an_update_never_lands_on_a_task_that_took_over_its_id(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "held", ["{not json", "[" * 100_000 + "]" * 100_000], ids=["not-json", "nested-too-deep"]
+    "held", ["{not json", "[" * 1_000 + "]" * 1_000], ids=["not-json", "nested-too-deep"]
 )
+@pytest.mark.usefixtures("json_on_a_small_stack")
 def test_a_malformed_task_file_is_an_error_and_is_left_alone(tmp_path, held):
     tasks_file = _git_repo(tmp_path)
     tasks_file.parent.mkdir(parents=True)
