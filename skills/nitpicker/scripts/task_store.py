@@ -123,7 +123,8 @@ _LIST_ID_RE = re.compile(r"[0-9a-f]{8}")
 # stored, and fenced when a process other than its author reads it back. `authors`
 # holds the session that wrote each one, apart from `session`: a status change is no
 # evidence about text it did not touch. `session` is the only one to have updated the
-# task, and empty once a second one has.
+# task, and empty once a second one has: `np_todo_write` replaces the entries it names. A
+# link from another task is an update of a task, and not of a todo entry.
 TEXT_FIELDS = ("subject", "description", "active_form", "owner", "metadata")
 # What `authors` names a session for: every text field, and the anchor paths.
 AUTHORED = (*TEXT_FIELDS, "anchors")
@@ -612,7 +613,9 @@ class Store:
         said: dict[str, str] = {}
         left: float = _LISTING_BYTES
         for task in sorted(tasks, key=self.seen, reverse=True):
-            said[task["id"]], left = _checked(task, root, self.session, left)
+            # A link another session gave a todo entry of this one leaves its `session`.
+            own = self.session if self.seen(task) else ""
+            said[task["id"]], left = _checked(task, root, own, left)
         return said
 
     def _lock(self, folder: int | None) -> contextlib.AbstractContextManager:
@@ -634,7 +637,8 @@ class Store:
 
         Every row that changed here and that another session made or updated loses its
         `session`. They are found by comparing, since a link and a deletion both write to
-        rows no caller named.
+        rows no caller named. A todo entry keeps it where only its links changed: without
+        it the entry is not replaced by the next list its session sends, which has it again.
 
         A change that makes the list larger, where it is then over `_LIST_BYTES`, is a
         TaskStoreError, and nothing of it is stored. That holds for every session alike. What
@@ -647,9 +651,16 @@ class Store:
                 _size(state),
             )
             unseen = {tid for tid, version in before.items() if self._seen.get(tid) != version}
+            entries = {
+                tid: task["revision"]
+                for tid, task in state["tasks"].items()
+                if task["origin"] == "todo"
+            }
             yield state
             for tid, task in state["tasks"].items():
-                if task["session"] != self.session and _version(task) != before.get(tid):
+                if task["session"] == self.session or _version(task) == before.get(tid):
+                    continue
+                if entries.get(tid) != task["revision"]:
                     task["session"] = ""
             if max(size, _LIST_BYTES) < _size(state):
                 raise TaskStoreError(

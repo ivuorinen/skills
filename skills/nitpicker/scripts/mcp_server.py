@@ -1775,8 +1775,8 @@ def _task_update(args: dict) -> dict:
     "Replace the entries this session made with np_todo_write by `todos` — each with "
     "`content`, `status` (pending, in_progress, completed) and `active_form` — the way "
     "Claude Code's TodoWrite replaces its list. Every other task is kept: one made with "
-    "np_task_create, and an entry another session made or changed, which only "
-    "np_task_update removes. An entry nobody has updated for seven days leaves the list, "
+    "np_task_create, and an entry another session made or, not counting links, changed, which "
+    "only np_task_update removes. An entry nobody has updated for seven days leaves the list, "
     "open or not; an open one of this session does so only once another session writes to "
     "the list. While an entry to replace is linked to a task that another "
     "session made or changed since np_task_get last returned it here, the call is an error "
@@ -1804,8 +1804,8 @@ def _todo_write(args: dict) -> dict:
     (audit-3db25f1e), and the check runs first so a rejected call leaves the
     existing list intact rather than half-replaced.
 
-    Only entries with `origin: "todo"` that no other session has written to are
-    replaced. The list now outlives the session and both servers share it, so clearing
+    Only entries with `origin: "todo"` that no other session has written to, links
+    aside, are replaced. The list now outlives the session and both servers share it, so clearing
     everything erased the steps a run tracked with np_task_create — including the
     open tasks of an earlier session that the resume protocol exists to pick up —
     and clearing every todo entry erased another session's. That this session has

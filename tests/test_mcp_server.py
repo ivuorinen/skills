@@ -2921,6 +2921,43 @@ def test_todo_write_keeps_an_entry_another_session_wrote(tmp_path):
     assert row["subject"] == "mine 5"
 
 
+def test_a_link_another_session_adds_leaves_a_todo_entry_its_own(tmp_path):
+    """The entry was no longer one of its session's, which had been told nothing: its next
+    list came beside the old entry and not in place of it."""
+    _git_repo(tmp_path)
+    mine, other = _load(), _load()
+    (entry,) = _structured(_call(mine, "np_todo_write", _todos("step")))["tasks"]
+    _structured(_call(other, "np_task_get", {"task_id": entry["id"]}))
+    theirs = _create(other, "theirs")
+    _structured(_update(other, {"task_id": theirs, "add_blocked_by": [entry["id"]]}))
+    # It is a change all the same, and one that this session has not read yet.
+    (row, _) = _structured(_call(mine, "np_task_list", {}))["tasks"]
+    assert (row["id"], row["validation"]) == (entry["id"], "unverified")
+    unread = _call(mine, "np_todo_write", _todos("step", "next"))
+    assert f"task '{theirs}' holds a change by another session" in unread["content"][0]["text"]
+    _structured(_call(mine, "np_task_get", {"task_id": theirs}))
+    rows = _structured(_call(mine, "np_todo_write", _todos("step", "next")))["tasks"]
+    assert [t["subject"] for t in rows[1:]] == ["step", "next"]
+    assert (rows[0]["id"], rows[0]["blocked_by"]) == (theirs, [])
+
+
+def test_a_link_another_session_removes_leaves_a_todo_entry_its_own(tmp_path):
+    _git_repo(tmp_path)
+    mine, other = _load(), _load()
+    theirs = _create(other, "theirs")
+    (_, entry) = _structured(_call(mine, "np_todo_write", _todos("step")))["tasks"]
+    _structured(_call(mine, "np_task_get", {"task_id": theirs}))
+    _structured(_update(mine, {"task_id": entry["id"], "add_blocks": [theirs]}))
+    for tid in (theirs, entry["id"]):
+        _structured(_call(other, "np_task_get", {"task_id": tid}))
+    _structured(_update(other, {"task_id": theirs, "status": "completed"}))
+    _last_changed(tmp_path / ".git" / "nitpicker" / "tasks.json", theirs, hours=25)
+    _structured(_call(other, "np_task_get", {"task_id": theirs}))
+    _structured(_update(other, {"task_id": theirs, "status": "deleted"}))
+    (row,) = _structured(_call(mine, "np_todo_write", _todos("step")))["tasks"]
+    assert (row["subject"], row["id"] != entry["id"]) == ("step", True)
+
+
 def test_todo_write_answers_with_the_list_it_stored(tmp_path):
     """The rows were built before the write dropped expired tasks, so the answer
     listed a task that np_task_get could not find."""
