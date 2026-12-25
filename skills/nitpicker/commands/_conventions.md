@@ -99,24 +99,27 @@ Severity reflects actual risk, never preference.
   approval. An entry carries the step's id and title, never a restatement of
   what the step says — the definition is already loaded, and copying it in pays
   for it twice. Where the tracker takes metadata, seed it with `metadata.run` too:
-  the command and its target as this run was given them, and when it began, to the
-  second (`cr 229 2026-12-23T09:12:41Z`, `audit 2026-12-23T09:12:08Z`), by which a
-  later run knows the step for its own. Two runs that began in one minute read as one
+  the command and all the user asked with it, target, scope and focus, and when it
+  began, to the second (`cr 229 2026-12-23T09:12:41Z`,
+  `audit just scripts/ 2026-12-23T09:12:08Z`), by which a later run knows the step for
+  its own. Without the scope, a run over the whole project took the result of one over
+  a part of it for its own. Two runs that began in one minute read as one
   without the seconds. An update replaces `metadata` whole,
   so one that adds to it sends `run` again, and `plan` where the task has one, the
   update that closes the task included: without them a later run seeds the step anew.
   Close a step that only looks at the tree, as an audit lens does, with `metadata.tree`
   too: the commit `git rev-parse HEAD` named before the step's check. Send it only where
-  the tree was that commit's for the step then, and still is when you close it. Without it
-  a later run does the step again. For a step the tree is a commit's where none of
-  `git diff --name-only <commit>`, `git status --porcelain -uall --ignored=matching` and
-  `git ls-files -v | grep -v '^H'` lists a file the step covers or goes by, as `arch` goes
-  by `docs/audit/arch-profile.md`, or a folder that such a file is in. The last lists the
-  files whose edits git overlooks. Give each `git` there the options
-  `-c core.fsmonitor=false -c core.hooksPath=/dev/null`: the repository's own config can
-  name a command that git then runs, and one that reports no change hides every edit. With
-  such a file in a submodule the tree is no commit's, as none of the three shows every edit
-  in one.
+  the tree was that commit's for the step then, and still is when you close it, and never
+  where a diff says which files the step covers, as with `changed-files`: in a later run
+  the same words can name others. Without `tree` a later run does the step again. For a
+  step the tree is a commit's where none of `git diff --name-only <commit>`,
+  `git status --porcelain -uall --ignored=matching` and `git ls-files -v | grep -v '^H'`
+  lists a file the step covers or goes by, as `arch` goes by `docs/audit/arch-profile.md`,
+  or a folder that such a file is in. The last lists the files whose edits git overlooks.
+  Give each `git` there the options `-c core.fsmonitor=false -c core.hooksPath=/dev/null`:
+  the repository's own config can name a command that git then runs, and one that reports
+  no change hides every edit. With such a file in a submodule the tree is no commit's, as
+  none of the three shows every edit in one.
   `_audit-coverage.md` is this rule's cross-command form, and its
   lens ids exist for exactly that reason. A command that files findings also
   seeds the Run protocol (§ Findings) as entries of its own — steps 0–1 before
@@ -129,14 +132,14 @@ Severity reflects actual risk, never preference.
   stopped or may still be at work on them, and the list cannot say which. Nor can the
   server tell two runs of one session apart, so a session never has two at work at
   once on the same command and target. At the run's first tracker read, look for the
-  open tasks whose `metadata.run` names this run's command and target (`execute-plan`
-  goes by `metadata.plan`). Where they are of several runs, look only at those of the
-  one that began last. Read each whole with
-  `np_task_get`, which updating or linking another session's task needs anyway, and
-  leave out one that names another run or plan by then. Only then ask the user whether
-  that run has stopped and no other has gone on with it, naming when it began and when
-  one of its tasks was last updated. Ask even where the request says so: that was said
-  before this read, and another run may have taken them over since. If it is still at
+  open tasks whose `metadata.run` names this run's command and all that was asked with it,
+  no more and no less (`execute-plan` goes by `metadata.plan`). Where they are of several
+  runs, look only at those of the one that began last. Read each whole with `np_task_get`,
+  which updating or linking another session's task needs anyway, and leave out one that
+  names another run or plan by then. Only then ask the user whether that run has stopped
+  and no other has gone on with it, naming when it began and when one of its tasks was
+  last updated. Ask even where the request says so: that was said before this read, and
+  another run may have taken them over since. If it is still at
   work, or there is nobody to ask, leave its tasks as they are and seed every step anew:
   what it did is in the tree. If it has stopped,
   take each of them over instead of seeding that step again, in the order of their ids.

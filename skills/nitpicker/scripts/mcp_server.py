@@ -1527,7 +1527,8 @@ def _rows(store: task_store.Store, state: task_store.State, root: Path | None) -
     "task. Send all of them, or none where one is refused. "
     "`metadata` is any object; the commands record there how a task closed "
     "(`closed`), what a resumed run found (`resumed`), the plan it is from (`plan`) and "
-    "the run it is a step of (`run`: its command, target and start).",
+    "the run it is a step of (`run`: its command, all that was asked with it, and its "
+    "start).",
     {
         "type": "object",
         "properties": {
