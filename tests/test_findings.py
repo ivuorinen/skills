@@ -2968,10 +2968,16 @@ class TestAtomicStoreWrites:
     def test_a_temp_name_that_is_taken_is_not_written_through(self, tmp_path, monkeypatch):
         victim = _victim(tmp_path)
         monkeypatch.setattr(findings.secrets, "token_hex", lambda _n: "0")
-        (tmp_path / "f.md.0.tmp").symlink_to(victim)
+        (tmp_path / "0.tmp").symlink_to(victim)
         with pytest.raises(FileExistsError):
             findings._atomic_write(tmp_path / "f.md", "x")
         assert victim.read_text(encoding="utf-8") == "PRECIOUS\n"
+
+    def test_a_name_as_long_as_the_filesystem_takes_can_be_written(self, tmp_path):
+        """The temp file had the name of the file and more, which was then too long."""
+        path = tmp_path / ("n" * os.pathconf(tmp_path, "PC_NAME_MAX"))
+        findings._atomic_write(path, "text\n")
+        assert path.read_text(encoding="utf-8") == "text\n"
 
     def test_a_folder_that_is_held_open_is_written_in_and_the_path_is_not(self, tmp_path):
         held, named = tmp_path / "held", tmp_path / "named"

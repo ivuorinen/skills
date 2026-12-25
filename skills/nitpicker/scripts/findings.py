@@ -856,8 +856,9 @@ def _atomic_write(path: Path, text: str, mode: int = 0o644, folder: int | None =
         path = Path(path.name)
     elif path.is_symlink():
         raise FindingError(f"{path}: {_SYMLINK_REFUSED}")
-    # Not `tempfile.mkstemp`, which takes no `dir_fd`.
-    tmp = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    # Not `tempfile.mkstemp`, which takes no `dir_fd`. Without the name of `path`, which
+    # can be as long as one may be.
+    tmp = path.with_name(f"{secrets.token_hex(8)}.tmp")
     fd = os.open(
         tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o600, dir_fd=folder
     )
