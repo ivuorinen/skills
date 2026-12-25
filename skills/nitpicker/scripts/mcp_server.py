@@ -1651,6 +1651,21 @@ def _require_list(args: dict, rows: Iterable[dict]) -> None:
             )
 
 
+def _require_closed(task: dict) -> None:
+    """A ValueError where `task` is open and another session has written to it.
+
+    No call brings a deleted task back, with its notes, anchors and links, and its run may
+    be at work on it. The server cannot tell who asked for that. A completed one stays for
+    a while, so closing it first leaves the time to notice.
+    """
+    if task["status"] != "completed" and task["session"] != _SESSION:
+        raise ValueError(
+            f"task {task['id']!r} is open, another session has written to it and may still "
+            "need it, and a deleted task cannot be brought back: set it `completed` instead. "
+            "It then leaves the list after seven days, and can be deleted before that"
+        )
+
+
 @tool(
     "np_task_update",
     "Update a task: set `status` (pending, in_progress, completed, or deleted — which "
@@ -1665,7 +1680,8 @@ def _require_list(args: dict, rows: Iterable[dict]) -> None:
     "An unknown id or a self-link anywhere in the "
     "call, `deleted` sent with any other field, or a task, a linked one included, that "
     "another session made or changed since np_task_get last returned it here, is an error "
-    "and nothing is changed.",
+    "and nothing is changed. So is `deleted` for an open task that another session has "
+    "written to: set it `completed` first.",
     {
         "type": "object",
         "properties": {
@@ -1732,6 +1748,7 @@ def _task_update(args: dict) -> dict:
             raise ValueError(f"status 'deleted' cannot be sent with: {', '.join(extra)}")
         if args.get("status") == "deleted":
             _require_seen(store, task_store.linked(state, task))
+            _require_closed(task)
             task_store.delete(state, task)
             gone = {**_shown(task, root, ("id", "subject")), "status": "deleted"}
             return {"task": gone, "list_id": state["list_id"]}

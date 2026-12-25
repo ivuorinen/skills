@@ -2274,6 +2274,26 @@ def test_a_link_another_server_removes_ends_current(tmp_path):
     assert (task["blocked_by"], task["validation"]) == ([], "unverified")
 
 
+@pytest.mark.parametrize("status", ["pending", "in_progress"])
+def test_another_sessions_open_task_is_closed_before_it_is_deleted(tmp_path, status):
+    """One call took the notes, anchors and links of unfinished work for good, and its run
+    may be at work on it still. A closed task stays on the list for a while."""
+    tasks_file = _git_repo(tmp_path)
+    mine, other = _load(), _load()
+    tid = _create(other, "theirs")
+    _structured(_update(other, {"task_id": tid, "status": status}))
+    _structured(_call(mine, "np_task_get", {"task_id": tid}))
+    before, deletion = tasks_file.read_bytes(), {"task_id": tid, "status": "deleted"}
+    refused = _update(mine, deletion)
+    assert refused["isError"] is True
+    assert f"task '{tid}' is open" in refused["content"][0]["text"]
+    assert "set it `completed`" in refused["content"][0]["text"]
+    assert tasks_file.read_bytes() == before
+    _structured(_update(mine, {"task_id": tid, "status": "completed"}))
+    _structured(_update(mine, deletion))
+    assert _structured(_call(mine, "np_task_list", {}))["tasks"] == []
+
+
 def test_a_task_another_session_changed_is_read_before_it_is_updated(tmp_path):
     """An id names the latest row: a run closed work it had never seen when another
     server had rewritten the task since the run read it."""
@@ -2856,6 +2876,7 @@ def test_todo_write_keeps_an_entry_another_session_wrote(tmp_path):
     assert [t["id"] for t in rows[:-1]] == [theirs, own["id"]]
     # To remove one of those takes a call that names it.
     for tid in (theirs, own["id"]):
+        _structured(_update(mine, {"task_id": tid, "status": "completed"}))
         _structured(_update(mine, {"task_id": tid, "status": "deleted"}))
     (row,) = _structured(_call(mine, "np_todo_write", _todos("mine 5")))["tasks"]
     assert row["subject"] == "mine 5"
