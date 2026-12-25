@@ -658,11 +658,16 @@ def _agent_env() -> dict[str, str]:
 
 
 def _git(at: Path, *args: str) -> None:
-    """Run git in `at` without the user's settings, which can sign a commit or run a hook."""
+    """Run git in `at` without the user's settings, which can sign a commit or run a hook.
+
+    A commit starts git's maintenance, which newer versions leave running. It then removes
+    its lock file while the copy is in use, and whoever is copying the repository fails on it.
+    """
     env = _agent_env() | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    settings = ("user.name=nobody", "user.email=nobody@localhost", "maintenance.auto=false")
     try:
         subprocess.check_call(
-            ["git", "-c", "user.name=nobody", "-c", "user.email=nobody@localhost", *args],
+            ["git", *(word for setting in settings for word in ("-c", setting)), *args],
             cwd=at,
             env=env,
             stdout=subprocess.DEVNULL,
