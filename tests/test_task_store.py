@@ -410,6 +410,9 @@ def _of_another_owner(monkeypatch):
     # A machine's own config can trust every owner, and GitHub's runners have one that does.
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    # So can the environment this runs in, where a caller of git has put one.
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
 
 
 def test_a_directory_in_place_of_a_moved_worktree_leads_no_other_user_to_its_list(
