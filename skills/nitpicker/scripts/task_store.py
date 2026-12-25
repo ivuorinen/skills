@@ -555,7 +555,8 @@ class Store:
         raise TaskStoreError(
             f"{path}: no longer holds the list this server has been on. It was deleted, or "
             "replaced by an older copy or another list, or the project was. Restart the "
-            "server to go on with what is there now."
+            "server to go on with what is there now, and use no id from before: it can be "
+            "another task's there."
         )
 
     def read(self) -> State:

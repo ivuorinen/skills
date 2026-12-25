@@ -263,7 +263,8 @@ models, and other hosts have none. The list is a file in `<git dir>/nitpicker/`:
 one per project root and worktree, shared by both registered servers, kept across
 restarts. Outside git, on Windows, where none can be started there, or where a `.git`
 file leads to a git dir that does not name this worktree, it is in-memory
-(`persistent: false`). A list never reuses an id. They answer with
+(`persistent: false`). A list never reuses an id, unless an older copy of its file is put
+back: end every session on the project before that. They answer with
 `structuredContent` against a published `outputSchema`, with the same JSON in the
 text block for older clients.
 

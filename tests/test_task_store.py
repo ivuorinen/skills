@@ -616,10 +616,11 @@ def test_a_list_that_has_lost_tasks_is_an_error_until_a_restart(tmp_path, change
         path.unlink()
     else:
         path.write_bytes(older)
+    # A server started on the older copy issues the ids after it again, for other tasks.
     for store in (writer, reader):
-        with pytest.raises(task_store.TaskStoreError, match="Restart the server"):
+        with pytest.raises(task_store.TaskStoreError, match=r"Restart the .* no id from before"):
             store.read()
-        with pytest.raises(task_store.TaskStoreError, match="Restart the server"):
+        with pytest.raises(task_store.TaskStoreError, match=r"Restart the .* no id from before"):
             _add_then_fail(store)
     assert path.exists() is (change == "older")
     restarted = task_store.Store(path, "s")
