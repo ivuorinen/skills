@@ -1398,6 +1398,11 @@ def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
         "\tifdef CI\nfmt:\n\tx\n\tendif\n",
         "all:\n\tifdef CI\nfmt:\n\tx\n",
         "all:\n\tendif\nifdef CI\nfmt:\n\tx\nendif\n",
+        "all:\nifeq (0,1)\n\tendif\nfmt:\n\tx\nendif\n",
+        "X = 1\n\tifndef NOPE\nbuild:\n\tendif\nelse\nfmt:\n\tx\nendif\n",
+        "ifdef NOPE\nendif = 1\nfmt:\n\tx\nendif\n",
+        "X = a\\\\\nifdef NOPE\nfmt:\n\tx\nendif\n",
+        "X = a\\\\\\\nfmt: b\n",
         "\tfmt:\n\tx\n",
     ],
     ids=[
@@ -1419,6 +1424,11 @@ def test_a_config_that_declares_no_formatter_reports_none(tmp_path, files):
         "conditional-after-a-tab",
         "conditional-text-in-a-recipe",
         "conditional-after-a-recipe-with-its-end",
+        "end-of-a-conditional-in-a-recipe",
+        "end-in-the-recipe-of-a-rule-in-the-conditional",
+        "variable-named-endif",
+        "conditional-after-two-backslashes",
+        "continued-after-two-backslashes",
         "rule-after-a-tab",
     ],
 )
@@ -1446,6 +1456,8 @@ def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
         "all:\n\tx\n  fmt : dep\n\tx\n",
         "all:\n\tifdef CI\n\tendif\nfmt:\n\tx\n",
         "all:\n\tendif\nfmt:\n\tx\n",
+        "ifdef CI\n\tifdef GO\n\t\tX = 1\n\n# a note\n\tendif\nendif\nfmt:\n\tx\n",
+        "X = a\\\\\nfmt:\n\tx\n",
         "define-docs:\n\tx\nifdef-docs:\n\tx\nfmt:\n\tx\n",
     ],
     ids=[
@@ -1463,6 +1475,8 @@ def test_text_that_only_looks_like_a_make_rule_is_no_target(tmp_path, makefile):
         "after-spaces-and-a-recipe",
         "after-a-conditional-in-a-recipe",
         "after-the-end-of-one-in-a-recipe",
+        "after-a-conditional-that-tabs-set-in",
+        "after-two-backslashes",
         "words-in-a-target",
     ],
 )
@@ -1520,9 +1534,26 @@ def test_a_root_that_cannot_be_listed_has_no_makefile(tmp_path, monkeypatch):
     assert _formatters(root) == [_row("go.mod", "formatter", "gofmt -w")]
 
 
-def test_a_makefile_with_its_own_recipe_prefix_is_named_not_read(tmp_path):
-    """A recipe's line looks like a rule there. make has no `fmt` in this file."""
-    makefile = ".RECIPEPREFIX = .\nbuild:\n.echo fmt: x\n"
+@pytest.mark.parametrize(
+    "makefile",
+    [
+        ".RECIPEPREFIX = .\nbuild:\n.echo fmt: x\n",
+        "all:\n\tdefine V\nifdef NOPE\nendef\nfmt:\n\tx\nendif\n",
+        "ifdef NOPE\ndefine V\n\tendef\nifdef Z\nendef\nendif\nfmt:\n\tx\nendif\n",
+        "ifdef NOPE\ndefine V\nendef#\nifdef Z\nendef\nendif\nfmt:\n\tx\nendif\n",
+        "ifdef NOPE\ndefine V\ndefine W\nendef\nifdef Z\nendef\nendif\nfmt:\n\tx\nendif\n",
+    ],
+    ids=[
+        "its-own-recipe-prefix",
+        "define-in-a-recipe",
+        "endef-after-a-tab",
+        "endef-with-a-comment-at-once",
+        "define-in-a-define",
+    ],
+)
+def test_a_makefile_whose_lines_cannot_be_told_apart_is_named_not_read(tmp_path, makefile):
+    """What a line is there depends on what make has read before it. make has no `fmt` in
+    any of these."""
     root = _repo(tmp_path, {"Makefile": makefile, "go.mod": "module x\n"})
     pack = cp.build(root=root, goal="", mode="inventory")
     assert pack["formatters"] == [_row("go.mod", "formatter", "gofmt -w")]

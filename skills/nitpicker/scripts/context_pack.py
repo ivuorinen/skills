@@ -688,13 +688,20 @@ _MAKE_RULE = re.compile(
     r"(?![ \t]*(?:(?:override|export|unexport|private)[ \t]+)*"
     r"[^\s:#=;$]+[ \t]*(?:[+?!]|:{1,3})?=)"
 )
+# A line goes on in the next one after an odd number of backslashes, not after an even one.
+_MAKE_CONTINUED = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
 # The lines that open and close a block. After a tab, make takes one for a recipe's where
-# a rule is open. That is not followed here: `sh` has no such commands, so it counts as a
-# block's there too. An `endef` after a tab closes nothing, as in make.
+# a rule is open, and that can depend on the branches it took before. `_make_lines` and
+# `_make_targets` say what each does then.
 _MAKE_DEFINE = re.compile(r"[ \t]*(?:(?:override|export|private)[ \t]+)*define(?=[ \t]|$)")
-_MAKE_ENDEF = re.compile(r"(?: [ \t]*)?endef(?=[ \t#]|$)")
+_MAKE_ENDEF = re.compile(r"(?: [ \t]*)?endef(?:[ \t]+#|[ \t]*$)")
+# A line in a `define` that nests or ends it only in a branch make takes, or only in one
+# that it does not.
+_MAKE_UNCLEAR = re.compile(r"[ \t]*(?:define|endef)(?=[ \t#]|$)")
 _MAKE_IF = re.compile(r"[ \t]*if(?:n?eq|n?def)(?=[ \t(]|$)")
-_MAKE_ENDIF = re.compile(r"[ \t]*endif(?=[ \t#]|$)")
+_MAKE_ENDIF = re.compile(r"[ \t]*endif[ \t]*(?:#|$)")
+# A line that can begin a rule: any but a blank one, a comment and one after a tab.
+_MAKE_BEGINS = re.compile(r"(?!\t)\s*[^\s#]")
 
 # What `inventory` reports under `formatters`: aggregators, which run the project's own
 # code; then single tools, which format the files they are given; then `.editorconfig` as
@@ -788,27 +795,55 @@ def _npm_scripts(text: str) -> list[str]:
     return [n for n in _NPM_NAMES if isinstance(run := scripts.get(n), str) and run.strip()]
 
 
+def _make_lines(text: str) -> list[str]:
+    """The lines outside every `define`.
+
+    Where it cannot be told which those are, the file counts as one that does not parse:
+    it sets the prefix of a recipe's lines, it has a `define` after a tab, which can be a
+    recipe's line, or it has a line that ends or nests a `define` only in a branch that
+    make takes, or only in one that it does not.
+    """
+    if ".RECIPEPREFIX" in text:
+        raise ValueError("the Makefile sets .RECIPEPREFIX")
+    lines: list[str] = []
+    defining = False
+    for line in _MAKE_CONTINUED.sub(r"\1 ", text).split("\n"):
+        if defining:
+            defining = not _MAKE_ENDEF.match(line)
+            if defining and _MAKE_UNCLEAR.match(line):
+                raise ValueError("the end of a define cannot be told")
+        elif _MAKE_DEFINE.match(line):
+            defining = True
+            if line.startswith("\t"):
+                raise ValueError("a define can be a recipe's line")
+        else:
+            lines.append(line)
+    return lines
+
+
 def _make_targets(text: str) -> list[str]:
     """The targets of the rules outside every `define` and every conditional.
 
     make is not run, so which branch it takes is not known, and a target it does not have
-    is not reported. Where the file sets the prefix of a recipe's lines, no line can be
-    told from a rule, and it counts as one that does not parse.
+    is not reported. For that, `open_ifs` is never less than what make has open: an `if`
+    after a tab always counts, although it can be a recipe's line, and an `endif` after a
+    tab closes only such an `if` with no line in between that can begin a rule. Those two
+    are both a recipe's lines or neither is.
     """
-    if ".RECIPEPREFIX" in text:
-        raise ValueError("the Makefile sets .RECIPEPREFIX")
     declared: set[str] = set()
-    defines = conditionals = 0
-    for line in text.replace("\\\n", " ").split("\n"):
-        if _MAKE_DEFINE.match(line):
-            defines += 1
-        elif defines:
-            defines -= bool(_MAKE_ENDEF.match(line))
-        elif _MAKE_IF.match(line):
-            conditionals += 1
+    open_ifs = after_tab = 0
+    for line in _make_lines(text):
+        tab = line.startswith("\t")
+        if _MAKE_BEGINS.match(line):
+            after_tab = 0
+        if _MAKE_IF.match(line):
+            open_ifs += 1
+            after_tab += tab
         elif _MAKE_ENDIF.match(line):
-            conditionals = max(0, conditionals - 1)
-        elif not conditionals and (rule := _MAKE_RULE.match(line)):
+            closes = after_tab if tab else open_ifs
+            open_ifs -= bool(closes)
+            after_tab -= bool(after_tab)
+        elif not open_ifs and (rule := _MAKE_RULE.match(line)):
             declared.update(rule[1].split())
     return [n for n in _MAKE_NAMES if n in declared]
 
