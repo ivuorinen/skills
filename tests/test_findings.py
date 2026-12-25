@@ -2957,11 +2957,42 @@ class TestAtomicStoreWrites:
             findings.os, "fsync", lambda fd: calls.append("fsync") or real_fsync(fd)
         )
         monkeypatch.setattr(
-            findings.os, "replace", lambda a, b: calls.append("replace") or real_replace(a, b)
+            findings.os,
+            "replace",
+            lambda *a, **k: calls.append("replace") or real_replace(*a, **k),
         )
         findings._atomic_write(tmp_path / "f.md", "text\n")
         assert calls.index("fsync") < calls.index("replace")
         assert (tmp_path / "f.md").read_text(encoding="utf-8") == "text\n"
+
+    def test_a_temp_name_that_is_taken_is_not_written_through(self, tmp_path, monkeypatch):
+        victim = _victim(tmp_path)
+        monkeypatch.setattr(findings.secrets, "token_hex", lambda _n: "0")
+        (tmp_path / "0.tmp").symlink_to(victim)
+        with pytest.raises(FileExistsError):
+            findings._atomic_write(tmp_path / "f.md", "x")
+        assert victim.read_text(encoding="utf-8") == "PRECIOUS\n"
+
+    def test_a_name_as_long_as_the_filesystem_takes_can_be_written(self, tmp_path):
+        """The temp file had the name of the file and more, which was then too long."""
+        path = tmp_path / ("n" * os.pathconf(tmp_path, "PC_NAME_MAX"))
+        findings._atomic_write(path, "text\n")
+        assert path.read_text(encoding="utf-8") == "text\n"
+
+    def test_a_folder_that_is_held_open_is_written_in_and_the_path_is_not(self, tmp_path):
+        held, named = tmp_path / "held", tmp_path / "named"
+        held.mkdir()
+        named.mkdir()
+        folder = os.open(held, os.O_RDONLY)
+        try:
+            findings._atomic_write(named / "f.json", "text\n", folder=folder)
+            with pytest.raises(UnicodeEncodeError):
+                findings._atomic_write(named / "f.json", "\ud800", folder=folder)
+        finally:
+            os.close(folder)
+        assert [p.name for p in held.iterdir()] == ["f.json"]
+        assert (held / "f.json").read_text(encoding="utf-8") == "text\n"
+        assert [*named.iterdir()] == []
 
 
 def test_validate_store_waits_for_a_writer_holding_the_store_lock(tmp_path):

@@ -30,9 +30,11 @@ Analyze all of:
 
 ```text
 1. Re-validate open findings per `_conventions.md` (the `audit` auditor key).
-2. Load `_audit-coverage.md` (`np_read_reference` with
-   `name: "audit-coverage"`, else read the file) and copy every task in it into
-   your task list, per the task-list rule in `_conventions.md` — which also
+2. Settle first how the extra instructions read, as step 3 says: each task's
+   `metadata.run` has that reading. Then load `_audit-coverage.md`
+   (`np_read_reference` with `name: "audit-coverage"`, else read the file) and
+   copy every task in it into your task list, per the task-list rule in
+   `_conventions.md` — which also
    gives the form to use when the session exposes no tracker. This is
    mandatory: the list is the audit's coverage contract, and no task may be
    dropped **silently**. Dropping one on request is step 3's business.

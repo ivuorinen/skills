@@ -42,9 +42,12 @@ review surface the skill offers.
      purpose: N/A says there was nothing to look at, this says there was and
      the user chose not to. Reading them as one hides the second.
 
-  Record the state on the task itself, as `metadata.closed` through
-  `np_task_update`, so the readback `_conventions.md` requires before reporting
-  shows every lens's state in one call.
+  Record the state on the task itself, as `closed` beside `run` in its `metadata`, through
+  `np_task_update`, so the readback `_conventions.md` requires before reporting shows
+  every lens's state in one call. Report each lens in the state this run closed it in, and
+  say so where its entry has another by then: every session on the project can change an
+  entry. A lens this run did not close itself is open, whatever its entry says, until this
+  run closes it in one of these states.
 - A task in none of those states is a silently skipped lens. Silence =
   approval: an unaddressed task is an accepted blind spot. Do not close the
   audit while any task is open, and list every task's outcome in the run

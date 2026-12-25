@@ -1690,6 +1690,21 @@ def test_the_repository_of_a_copy_is_made_without_the_users_settings(tmp_path, m
     assert len(_mod._run_all([_corpus_case(tmp_path)], "agent", keep=False)) == 1
 
 
+def test_git_starts_no_maintenance_in_the_repository_of_a_copy(tmp_path, monkeypatch):
+    """Newer versions leave it running, and it removed its lock file as an agent was copying
+    the repository: a run in CI failed on it."""
+    trace, real = tmp_path / "trace", _mod.subprocess.check_call
+
+    def traced(argv, env, **kwargs):
+        return real(argv, env=env | {"GIT_TRACE": str(trace)}, **kwargs)
+
+    monkeypatch.setattr(_mod.subprocess, "check_call", traced)
+    _mod._worktree(_corpus_case(tmp_path), tmp_path / "work")
+    said = trace.read_text(encoding="utf-8")
+    assert "Add the project" in said, "the commit is in the trace"
+    assert "maintenance run" not in said and "gc --auto" not in said
+
+
 @pytest.mark.parametrize("how", ["missing", "failing"])
 def test_a_repository_that_cannot_be_made_is_an_error_and_no_traceback(
     tmp_path, monkeypatch, capsys, how

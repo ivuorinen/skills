@@ -45,11 +45,12 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import stat
 
 # One fixed git invocation, list argv, no shell.
 import subprocess  # nosec B404
 import sys
-import tempfile
 import time
 from itertools import pairwise
 from pathlib import Path
@@ -609,8 +610,11 @@ except ImportError:  # pragma: no cover — non-POSIX
 
 
 @contextlib.contextmanager
-def store_lock(root: Path):
+def store_lock(root: Path, name: str = ".lock", folder: int | None = None):
     """Hold an exclusive lock on the store for the duration of the block.
+
+    `name` is the lock file's, for a `root` that holds more than one store. `folder`
+    is as in `_atomic_write`.
 
     ponytail: flock only, no Windows path. On a platform without fcntl this
     degrades to no locking — single-writer use stays correct, concurrent use
@@ -622,17 +626,26 @@ def store_lock(root: Path):
     open adds O_NOFOLLOW so a link swapped in after that check still fails.
     Refusal raises `FindingError`, so every mutation inherits the check.
     """
-    lock = root / ".lock"
+    lock = root / name
     _refuse_symlink(root, lock)
     _refuse_project_root(root)
     if fcntl is None:  # pragma: no cover — non-POSIX
         yield
         return
-    root.mkdir(parents=True, exist_ok=True)
+    if folder is None:
+        root.mkdir(parents=True, exist_ok=True)
     # 0o600, not 0o644: the lock holds no data, but nothing outside the owner
     # needs to open it, and CodeQL's py/overly-permissive-file flags the wider mode.
-    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | _O_NOFOLLOW, 0o600)
+    # O_NONBLOCK: a pipe there would otherwise be waited on, past any deadline.
+    flags = os.O_WRONLY | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK
+    try:
+        fd = os.open(lock if folder is None else name, flags, 0o600, dir_fd=folder)
+    except OSError as exc:
+        raise FindingError(f"{lock}: cannot open the store lock ({exc.strerror})") from None
     with os.fdopen(fd, "w") as f:
+        # A pipe that something reads does open, and can be locked like a file.
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise FindingError(f"{lock}: the store lock is not a regular file")
         _acquire_with_deadline(f, lock)
         try:
             yield
@@ -641,6 +654,8 @@ def store_lock(root: Path):
 
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)  # absent on Windows, where links are rare
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)  # Windows only: no second newline translation
 
 # Seconds a writer waits for the store lock before giving up, and the poll step.
 _LOCK_TIMEOUT = 30.0
@@ -804,7 +819,7 @@ def _refuse_symlink(root: Path, path: Path | None = None) -> None:
         raise FindingError(f"{link}: {_SYMLINK_REFUSED}")
 
 
-def _atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
+def _atomic_write(path: Path, text: str, mode: int = 0o644, folder: int | None = None) -> None:
     """Replace `path` with `text` durably, or leave it exactly as it was.
 
     reliability-ce1b17bb: every store writer comes through here, because the
@@ -812,7 +827,7 @@ def _atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
     wrong, each measured:
 
     - A predictable temp name is followed when it is a symlink, so anyone able
-      to plant one had an arbitrary-file write. mkstemp creates with
+      to plant one had an arbitrary-file write. It is created with
       O_CREAT|O_EXCL, which refuses to follow a link, under a random name a
       recycled PID cannot collide with either.
     - A failed write left the temp file behind, hidden by the store's own
@@ -825,32 +840,44 @@ def _atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
     through it, so the refusal is not what stops the write; it reports the
     planted link instead of silently destroying the evidence of it.
 
-    `mode` is set explicitly because mkstemp always creates 0o600; the ledger
+    `mode` is set explicitly because the temp file is created 0o600; the ledger
     keeps that, and the git-tracked text files get the conventional 0o644.
+
+    `folder` is an open descriptor of the directory `path` is in, for a caller that
+    read what it now replaces there. Everything is then done in that directory, and
+    `path` is only its name: gone through again, it can lead to another one by now.
+    A link at `path` is the caller's to have refused.
 
     Ceiling: the directory fsync is best effort. Not every filesystem supports
     it, and the rename has already happened by then, so an error there is
     suppressed rather than raised out of a completed write.
     """
-    if path.is_symlink():
+    if folder is not None:
+        path = Path(path.name)
+    elif path.is_symlink():
         raise FindingError(f"{path}: {_SYMLINK_REFUSED}")
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
-    tmp = Path(tmp_name)
+    # Not `tempfile.mkstemp`, which takes no `dir_fd`. Without the name of `path`, which
+    # can be as long as one may be.
+    tmp = path.with_name(f"{secrets.token_hex(8)}.tmp")
+    fd = os.open(
+        tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY, 0o600, dir_fd=folder
+    )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             os.fchmod(f.fileno(), mode)
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        tmp.replace(path)
+        os.replace(tmp, path, src_dir_fd=folder, dst_dir_fd=folder)
         with contextlib.suppress(OSError):
-            dir_fd = os.open(path.parent, os.O_RDONLY)
+            dir_fd = os.open(path.parent, os.O_RDONLY, dir_fd=folder)
             try:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=folder)
         raise
 
 
