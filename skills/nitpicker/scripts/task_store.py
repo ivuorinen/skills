@@ -192,7 +192,9 @@ def _names(git_dir: bytes, root: Path, top: bytes) -> bool:
 
     It goes no further than git does: another directory at the old path of a worktree that
     was moved by hand, with a `.git` file that leads here, is that worktree to git, which
-    lets a commit there move its branch, and so its list is the one found from there.
+    lets a commit there move its branch, and so its list is the one found from there. That
+    is so only for the user who owns the repository, and can open the list as it is: git
+    has no repository in a directory of another owner, unless `safe.directory` trusts it.
     """
     folder = Path(os.fsdecode(git_dir))
     try:

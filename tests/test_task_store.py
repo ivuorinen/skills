@@ -404,16 +404,36 @@ def test_git_is_asked_for_its_errors_in_english(tmp_path, monkeypatch):
     assert set(said) == {"C"}
 
 
+def _of_another_owner(monkeypatch):
+    """Has git take each repository for another user's."""
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    # A machine's own config can trust every owner, and GitHub's runners have one that does.
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+
+
+def test_a_directory_in_place_of_a_moved_worktree_leads_no_other_user_to_its_list(
+    tmp_path, monkeypatch
+):
+    """To git it is that worktree. So it is here for the owner, who can open the list
+    anyway, and git itself refuses it where somebody else has put it there."""
+    _, linked = _with_worktree(tmp_path)
+    path, way = task_store.locate(linked), (linked / ".git").read_bytes()
+    linked.rename(tmp_path / "moved")
+    linked.mkdir()
+    (linked / ".git").write_bytes(way)
+    assert path is not None and task_store.locate(linked) == path
+    _of_another_owner(monkeypatch)
+    assert task_store.locate(linked) is None
+
+
 @pytest.mark.parametrize("why", ["its owner", "its format", "it leads nowhere"])
 def test_a_repository_git_does_not_use_is_none(tmp_path, monkeypatch, why):
     """That can be so for good, in a container say. With an error there, no task could be
     tracked at all."""
     repo = _repo(tmp_path / "repo")
     if why == "its owner":
-        monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
-        # A machine's own config can trust every owner, and GitHub's runners have one that does.
-        monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        _of_another_owner(monkeypatch)
     elif why == "its format":
         (repo / ".git/config").write_text("[core]\n\trepositoryformatversion = 99\n")
     else:
