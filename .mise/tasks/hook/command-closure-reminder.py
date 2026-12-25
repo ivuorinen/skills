@@ -117,6 +117,7 @@ class _Session:
         self.runs: list[dict] = []
         self.status: dict[_Key, str] = {}
         self.made: set[_Key] = set()
+        self.subject: dict[_Key, str] = {}
         self.epoch: dict[str, int | str] = {}
         self.top: dict[str, int] = {}
         self.restarts = 0
@@ -172,6 +173,19 @@ class _Session:
         """The run whose step `key` is, if any."""
         return next((r for r in self.runs if key in r["tasks"]), None)
 
+    def _seed(self, run: dict, key: _Key) -> None:
+        """Make `key` a step of `run`, in place of the one with its subject on another list.
+
+        A run whose server comes back with another list seeds its open steps again there.
+        Nothing can close the old ones any more, so they were reported for good. Ceiling:
+        one that this session did not make has no subject here, and is still reported.
+        """
+        for i, old in enumerate(run["tasks"]):
+            if self.subject.get(old) == self.subject[key] and old[1] != key[1]:
+                run["tasks"][i] = key
+                return
+        run["tasks"].append(key)
+
     def _keeps(self, holder: dict | None, run: dict, opened: bool) -> bool:
         """True when a step that is opened stays with `holder` and does not go to `run`.
 
@@ -222,7 +236,7 @@ class _Session:
         command = str(args.get("command", ""))
         self.runs.append({"server": server, "command": command, "tasks": [], "resuming": False})
 
-    def task_create(self, server: str, _args: dict, result: Any) -> None:
+    def task_create(self, server: str, args: dict, result: Any) -> None:
         """A created task joins the latest run on its server, unless that run closed.
 
         Tasks made after a run closed every step it seeded are the agent's own,
@@ -235,9 +249,10 @@ class _Session:
         if not isinstance(task, dict) or "id" not in task:
             return
         key = self._fresh_key(server, task["id"])
+        self.subject[key] = str(args.get("subject", ""))
         run = self._taking(server)
         if run is not None:
-            run["tasks"].append(key)
+            self._seed(run, key)
         self.status[key] = "pending"
 
     def task_get(self, server: str, args: dict, _result: Any) -> None:

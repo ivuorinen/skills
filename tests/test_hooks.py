@@ -6069,6 +6069,37 @@ def _named(t, status, list_id="0a1b2c3d", made=False):
     return t.call(f"{_NP}{tool}", args, {"task": {"id": "1"}, "list_id": list_id})
 
 
+def test_closure_a_step_seeded_again_on_the_next_list_replaces_the_lost_one(
+    tmp_path, monkeypatch, capsys
+):
+    """No update reaches a list that is gone, so its steps stayed open. A run that had
+    seeded and closed them all on the next one was still reported."""
+    t = _Transcript().read("cr")
+
+    def seed(task_id, subject, list_id):
+        created = {"task": {"id": task_id, "subject": subject}, "list_id": list_id}
+        t.call(f"{_NP}np_task_create", {"subject": subject}, created)
+
+    def close(task_id):
+        args = {"task_id": task_id, "status": "completed"}
+        closed = {"task": {"id": task_id}, "list_id": "4e5f6a7b"}
+        t.call(f"{_NP}np_task_update", args, closed)
+        return _closure_err(tmp_path, monkeypatch, capsys, t)
+
+    seed("1", "one", "0a1b2c3d")
+    seed("2", "two", "0a1b2c3d")
+    seed("1", "two", "4e5f6a7b")
+    code, text = close("1")
+    assert code == "remind"
+    assert "cr: 1 of 2 steps still open (task ids 1)" in text, "`one` is not seeded again yet"
+    seed("2", "one", "4e5f6a7b")
+    code, text = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "cr: 1 of 2 steps still open (task ids 2)" in text
+    last = close("2")
+    assert last == (None, "")
+
+
 def test_closure_an_older_servers_task_is_not_the_one_of_a_named_list(
     tmp_path, monkeypatch, capsys
 ):
