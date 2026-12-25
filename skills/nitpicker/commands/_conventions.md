@@ -111,7 +111,12 @@ Severity reflects actual risk, never preference.
   a later run does the step again. For a step the tree is a commit's where none of
   `git diff --name-only <commit>`, `git status --porcelain -uall --ignored=matching` and
   `git ls-files -v | grep -v '^H'` lists a file the step covers or goes by, as `arch` goes
-  by `docs/audit/arch-profile.md`. The last lists the files whose edits git overlooks.
+  by `docs/audit/arch-profile.md`, or a folder that such a file is in. The last lists the
+  files whose edits git overlooks. Give each `git` there the options
+  `-c core.fsmonitor=false -c core.hooksPath=/dev/null`: the repository's own config can
+  name a command that git then runs, and one that reports no change hides every edit. With
+  such a file in a submodule the tree is no commit's, as none of the three shows every edit
+  in one.
   `_audit-coverage.md` is this rule's cross-command form, and its
   lens ids exist for exactly that reason. A command that files findings also
   seeds the Run protocol (§ Findings) as entries of its own — steps 0–1 before
