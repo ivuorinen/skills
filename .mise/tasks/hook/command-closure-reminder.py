@@ -391,7 +391,9 @@ class _Session:
         }
         self.status |= {k: s for k, s in kept.items() if self.status.get(k) != _CLOSED} | fresh
         if run is not None:
-            run["tasks"] = [k for k in run["tasks"] if k in kept] + list(fresh)
+            # An entry the harness was sent again can be another run's step.
+            own = [k for k in fresh if (self._holder(k) or run) is run]
+            run["tasks"] = [k for k in run["tasks"] if k in kept] + own
 
     def answered(self, server: str, tool: str, refused: bool) -> None:
         """How the list took a run's first change says where the run's steps can be.
@@ -423,13 +425,25 @@ class _Session:
     def harness_todos(self, server: str, args: dict, _result: Any) -> None:
         """TodoWrite, as an np_todo_write that keeps no row.
 
-        An entry has no id, so its text is one: the next call sends the whole list again,
-        with the entries of every run in it.
+        An entry has no id, so its text is one. It is in quotes, since a number would be
+        read as an id the harness's own TaskCreate issued. The next call sends the whole
+        list again, with the entries of every run in it, so one that is a run's step stays
+        with it, unless `_adopt` has the latest run take it over. Ceiling: a step of the
+        same text as one of an earlier run is known by being opened, so one that is sent
+        as completed the first time stays with that run.
         """
         todos = args.get("todos")
-        if isinstance(todos, list):
-            rows = [{"id": _field(t, "content"), "status": _field(t, "status")} for t in todos]
-            self.todo_write(server, args, {"tasks": rows})
+        if not isinstance(todos, list):
+            return
+        rows = [
+            {"id": f'"{_field(t, "content")}"', "status": str(_field(t, "status"))} for t in todos
+        ]
+        for row in rows:
+            key = self._key(server, row["id"])
+            if row["status"] in _OPEN and self._holder(key) is not None:
+                self._adopt(server, key, row["status"] == "in_progress")
+                self.status[key] = row["status"]  # else the run that took it reads as closed
+        self.todo_write(server, args, {"tasks": rows})
 
     def reminders(self) -> list[str]:
         """One line per run with open steps, or loaded with none seeded."""

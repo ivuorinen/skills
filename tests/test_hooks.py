@@ -5627,7 +5627,7 @@ def test_closure_follows_a_refused_runs_steps_in_todowrite(tmp_path, monkeypatch
     _harness_todos(t, {"one": "completed", "two": "in_progress"})
     code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
     assert code == "remind"
-    assert "cr: 1 of 2 steps still open (task ids two)" in err
+    assert 'cr: 1 of 2 steps still open (task ids "two")' in err
     _harness_todos(t, {"one": "completed", "two": "completed"})
     assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
 
@@ -5641,9 +5641,89 @@ def test_closure_a_second_refused_run_does_not_lose_the_steps_of_the_first(
     _harness_todos(_refused(t.read("tests")), {"one": "in_progress", "two": "completed"})
     code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
     assert code == "remind"
-    assert "audit: 1 of 1 steps still open (task ids one)" in err
+    assert 'audit: 1 of 1 steps still open (task ids "one")' in err
+    assert "tests:" not in err
     _harness_todos(t, {"one": "completed", "two": "completed"})
     assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_todowrite_entry_stays_with_its_run_while_another_goes_on(
+    tmp_path, monkeypatch, capsys
+):
+    """The call has the whole list in it, so it says nothing of whose step an entry is."""
+    t = _harness_todos(_refused(_Transcript().read("audit")), {"one": "in_progress"})
+    _refused(t.read("tests"))
+    _harness_todos(t, {"one": "in_progress", "two": "in_progress"})
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert 'audit: 1 of 1 steps still open (task ids "one")' in err
+    assert 'tests: 1 of 1 steps still open (task ids "two")' in err
+    # An entry left out was not closed, and one that is sent again has the state it is sent with.
+    _harness_todos(t, {"two": "completed"})
+    err = _closure_err(tmp_path, monkeypatch, capsys, t)[1]
+    assert 'audit: 1 of 1 steps still open (task ids "one")' in err
+    assert "tests:" not in err
+    _harness_todos(t, {"one": "completed", "two": "completed"})
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+@pytest.mark.parametrize(
+    ("again", "said"),
+    [
+        (
+            {"one": "in_progress", "two": "pending"},
+            '2 of 2 steps still open (task ids "one", "two")',
+        ),
+        (
+            {"one": "completed", "two": "completed", "three": "pending"},
+            '1 of 1 steps still open (task ids "three")',
+        ),
+        (
+            {"one": "in_progress", "three": "pending"},
+            '2 of 2 steps still open (task ids "one", "three")',
+        ),
+    ],
+    ids=["opened", "left-closed", "with-a-new-one"],
+)
+def test_closure_a_later_run_takes_the_closed_todowrite_steps_it_opens(
+    tmp_path, monkeypatch, capsys, again, said
+):
+    """Two runs of one command have steps of the same text."""
+    t = _harness_todos(_refused(_Transcript().read("cr")), {"one": "completed", "two": "completed"})
+    _harness_todos(_refused(t.read("cr")), again)
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert err.count("steps still open") == 1
+    assert f"cr: {said}" in err
+
+
+def test_closure_a_closed_run_takes_no_later_todowrite_entry(tmp_path, monkeypatch, capsys):
+    """What is written once every step is closed is the agent's own."""
+    t = _harness_todos(_refused(_Transcript().read("cr")), {"one": "in_progress"})
+    _harness_todos(t, {"one": "completed"})
+    _harness_todos(t, {"one": "completed", "mine": "in_progress"})
+    _harness_todos(t, {"mine": "pending"})
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_todowrite_entry_that_is_a_number_is_no_task_id(tmp_path, monkeypatch, capsys):
+    """Sent again, it read as an id from a new list, and the step before it as lost."""
+    t = _harness_todos(_refused(_Transcript().read("cr")), {"1": "in_progress", "2": "pending"})
+    _harness_todos(t, {"1": "completed", "2": "in_progress"})
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert 'cr: 1 of 2 steps still open (task ids "2")' in err
+    _harness_todos(t, {"1": "completed", "2": "completed"})
+    assert _closure_err(tmp_path, monkeypatch, capsys, t) == (None, "")
+
+
+def test_closure_a_number_in_todowrite_is_not_the_task_with_that_id(tmp_path, monkeypatch, capsys):
+    """A model has one of the two trackers, and a session can go from one model to another."""
+    t = _harness(_refused(_Transcript().read("audit")), "1")
+    _harness_todos(_refused(t.read("tests")), {"1": "completed"})
+    code, err = _closure_err(tmp_path, monkeypatch, capsys, t)
+    assert code == "remind"
+    assert "audit: 1 of 1 steps still open (task ids 1)" in err
 
 
 @pytest.mark.parametrize(
@@ -5653,7 +5733,7 @@ def test_closure_a_second_refused_run_does_not_lose_the_steps_of_the_first(
         lambda t: _refused(_harness(t, "1")),
         lambda t: _harness(_refused(t), "1", error=True),
         lambda t: _refused(t).call("TaskCreate", {"subject": "s"}, "some other answer"),
-        lambda t: _refused(t).call("TodoWrite", {"todos": "x"}, "ok"),
+        lambda t: _refused(t).call("TodoWrite", {"todos": 1}, "ok"),
         lambda t: _harness(_refused(t, "np_task_get"), "1"),
         lambda t: _harness(_refused(t, prefix=_NP_PLUGIN), "1"),
     ],
