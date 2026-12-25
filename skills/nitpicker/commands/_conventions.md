@@ -199,7 +199,11 @@ Severity reflects actual risk, never preference.
   change in the tree is the run's own. Before any entry runs, copy with `cp`
   every file that `git status --porcelain -uall` names, the user's as well as the
   run's: a formatter can reach past the files it is given, as `rustfmt` does into
-  the modules they declare. Run it, then diff:
+  the modules they declare. An ignored file is in neither that list nor the index,
+  and no diff shows a change to it. So unless the entry is known to write only the
+  files it is given, copy the ignored files of its types too
+  (`git ls-files -oi --exclude-standard -- '*.rs'`), or take the next row where they
+  are too many to copy. Run it, then diff, and compare each copy with its file:
   - a change to a file the run did not write is undone: from its copy, or from
     the index where it has none, which is exact since it was unmodified then;
   - a change that alters meaning, such as a renumbered list that breaks its
