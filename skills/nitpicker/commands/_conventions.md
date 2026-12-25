@@ -158,10 +158,12 @@ Severity reflects actual risk, never preference.
   the update that sends the anchors after it. Work the tree already holds is never redone,
   and finding it there is not evidence that it works: the session that wrote it may have
   stopped before checking it, or after a formatter ran and before it looked at the result.
-  Read all that changed in the step's files since the last commit before it for a change of
-  meaning, as the formatting rule below says, and run the verification the command asks of
-  that step. Only once it passes close the task `completed` with `resumed: "found done"`
-  added to its `metadata`. Work partly there continues from what is there. Send the
+  Read all that changed in the step's files since the newest commit that holds none of its
+  work for a change of meaning, as the formatting rule below says. That commit is not
+  `HEAD` where the unfinished work was committed after the run stopped, as `execute-plan`
+  has the user do: find it with `git log -p` on those files. Then run the verification the
+  command asks of that step. Only once it passes close the task `completed` with
+  `resumed: "found done"` added to its `metadata`. Work partly there continues from what is there. Send the
   `anchors` of a task that stays open again after that check: no other update clears
   `stale`. A `stale` task's anchored files changed since its anchors were set; an
   `unverified` one has no anchors and another server made or updated it, or has one this
