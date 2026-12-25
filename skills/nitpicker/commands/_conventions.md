@@ -196,12 +196,14 @@ Severity reflects actual risk, never preference.
   in a commit or the project's check say, or where the user agrees to the
   install. An entry that takes no file arguments
   (a mise task, npm script or make target) runs only when every uncommitted
-  change in the tree is the run's own. Snapshot the written files with `cp`,
-  run, then diff:
-  - a change to a file the run did not write is undone — it was unmodified, so
-    restoring it from the index is exact;
+  change in the tree is the run's own. Before any entry runs, copy with `cp`
+  every file that `git status --porcelain -uall` names, the user's as well as the
+  run's: a formatter can reach past the files it is given, as `rustfmt` does into
+  the modules they declare. Run it, then diff:
+  - a change to a file the run did not write is undone: from its copy, or from
+    the index where it has none, which is exact since it was unmodified then;
   - a change that alters meaning, such as a renumbered list that breaks its
-    cross-references, is restored from the snapshot, and the source is
+    cross-references, is undone from the copy, and the source is
     rewritten so the formatter leaves it alone.
 
   Never format generated files: the findings store, `INDEX.md`, the run
