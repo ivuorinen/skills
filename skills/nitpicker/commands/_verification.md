@@ -111,10 +111,13 @@ each `evidence` call; running out of it ends the candidate `unverified`, never
 - **A filed finding follows its verdict.** When that second append is refused, and
   before you raise the tier of a candidate whose verdict has a `finding_id`, set
   `verification: unverified` in the finding's file and refresh the index. Then
-  judge again. A new `verified` verdict sets it back; a `refuted` one resolves the
-  finding as `invalid`. Look at the finding first: when it no longer reads
-  `unverified`, somebody has judged it since. Leave it as it is, and name it in
-  the summary with both verdicts.
+  judge again, with that `finding_id` in the verdict, and look at the finding
+  before you act on the result. When it no longer reads `unverified`, somebody has
+  judged it since: leave it as it is, and name it in the summary with both
+  verdicts. Otherwise, on `verified`, file it again as above, with `findings.py
+  new --force` and the same auditor, area and title: that takes the new anchors,
+  which a label changed back by hand does not. On `refuted`, resolve it as `fixed`
+  when the defect was there and is gone, as `invalid` when it never was.
 - `unverified` and blocked by state outside the repository (a deployed
   configuration, a production setting) → the store, `verification:
   unverified`, with the exact check the owner runs in `## Fix`.
@@ -125,9 +128,10 @@ each `evidence` call; running out of it ends the candidate `unverified`, never
 
 The run summary carries the ledger summary: counts by status, the `cid` of
 every V3 refutation, and the open hypotheses. Those counts do not look at the
-source, so query `status: refuted` first: a refutation that is `changed` or
-`missing` now is judged again, or reported as open. A refusal is never a failed
-append: do the step the refusal names and append again. Only an append that
-fails for another reason (a lock, an I/O error, a ledger with a line that has to
-be repaired) makes the summary say "ledger incomplete"; filing continues,
-because each finding carries its own anchors.
+source, so query `status: refuted` first, to the last page: a refutation that
+stands and is not `unchanged` is judged again on an anchor that the tool can
+read, or reported as open. A refusal is never a failed append: do the step the
+refusal names and append again. Only an append that fails for another reason (a
+lock, an I/O error, a ledger with a line that has to be repaired) makes the
+summary say "ledger incomplete"; filing continues, because each finding carries
+its own anchors.
