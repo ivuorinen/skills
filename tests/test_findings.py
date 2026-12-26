@@ -737,7 +737,10 @@ def test_recheck_reads_an_older_finding_where_it_was_read_then(tmp_path):
 
 
 def test_sarif_names_a_file_from_the_top_of_the_repository(tmp_path, capsys):
-    """Its reader has the repository and does not know the project the store is in."""
+    """Its reader has the repository and does not know the project the store is in.
+
+    An `area` is no coordinate: whoever filed it chose what it begins at, so it stays.
+    """
     repo, _, store = _nested_store(tmp_path)
     _filed_before_verification(_new(store, title="older", location="app.py:1"))
     _new(store, title="newer", location="app.py:1")
@@ -754,7 +757,7 @@ def test_sarif_names_a_file_from_the_top_of_the_repository(tmp_path, capsys):
     assert uris(store) == {
         "older": "app.py",
         "newer": "packages/api/app.py",
-        "no location": "packages/api/app.py",
+        "no location": "app.py",
     }
     assert uris(repo / findings.DEFAULT_ROOT) == {"at the top": "./app.py"}
 

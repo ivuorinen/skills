@@ -145,16 +145,17 @@ def _sarif_result(row: dict, project: str) -> dict:
     placed = _region(row.get("location") or "")
     if placed:
         uri, start, end = placed
+        # A consumer resolves the URI from the top of the repository, and a location begins
+        # at its project. One filed before `verification` was recorded began at the top.
+        # Nothing says where the path in an `area` begins, so that one is left as given.
+        if row.get("verification"):
+            uri = posixpath.join(project, uri)
         region: dict | None = {"startLine": start}
         if end is not None:
             region["endLine"] = end
     else:
         uri, line = _location(row["area"])
         region = {"startLine": line} if line else None
-    # A consumer resolves the URI from the top of the repository, and a finding's path
-    # begins at its project. One filed before `verification` was recorded began at the top.
-    if row.get("verification"):
-        uri = posixpath.join(project, uri)
     physical: dict = {"artifactLocation": {"uri": uri}}
     if region:
         physical["region"] = region
