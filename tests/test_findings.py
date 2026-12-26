@@ -1920,9 +1920,8 @@ def test_append_ledger_creates_the_ledger_private(tmp_path):
     assert stat.S_IMODE(findings.ledger_path(tmp_path).stat().st_mode) == 0o600
 
 
-def test_append_ledger_commits_the_directory_entry_when_it_creates_the_ledger(
-    tmp_path, monkeypatch
-):
+@pytest.mark.parametrize("held", [None, "", '{"id": "x"}\n'], ids=["new", "emptied", "second"])
+def test_append_ledger_commits_the_directory_entry(tmp_path, monkeypatch, held):
     """The create is a new NAME, and fsyncing the file does not commit a name.
 
     `resolve_finding` deletes the open finding as soon as this returns, calling
@@ -1930,6 +1929,10 @@ def test_append_ledger_commits_the_directory_entry_when_it_creates_the_ledger(
     between the file fsync and the directory being committed would leave no
     ledger while the unlink stood — the finding gone from both halves, and
     unrecoverable, since the open file was deleted in the same critical section.
+
+    It is every append's to commit. One that was taken back, or whose process died,
+    leaves a file whose name nobody committed, and the next append only sees that
+    the file is there.
 
     Asserted by recording what is fsynced rather than by inducing a crash: the
     property is which descriptors reach the disk barrier, and that is directly
@@ -1959,17 +1962,12 @@ def test_append_ledger_commits_the_directory_entry_when_it_creates_the_ledger(
         st = path.stat()
         return (st.st_dev, st.st_ino)
 
+    if held is not None:
+        findings.ledger_path(tmp_path).write_text(held, encoding="utf-8")
     monkeypatch.setattr(os, "fsync", spy)
 
     findings.append_ledger(tmp_path, {"id": "y"})
-    assert ident(tmp_path) in synced, "the ledger's own creation was not committed"
-
-    # And not on every append after that — the entry already exists, so a second
-    # directory fsync would be cost with nothing bought.
-    synced.clear()
-    findings.append_ledger(tmp_path, {"id": "z"})
-    assert ident(tmp_path) not in synced
-    assert ident(findings.ledger_path(tmp_path)) in synced
+    assert synced == [ident(findings.ledger_path(tmp_path)), ident(tmp_path)]
 
 
 def test_write_ledger_survives_a_directory_that_cannot_be_opened(tmp_path, monkeypatch):
