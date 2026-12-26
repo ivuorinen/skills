@@ -135,9 +135,12 @@ _Anchor = Callable[[list[str]], list[str]]
 
 
 def _read_back(refs: list[str]) -> list[str]:
-    for ref in refs:
+    """`refs` masked like all stored text. One that this changes names no file any more, and
+    so is `missing`: a new one is masked before its file is looked for as well."""
+    masked = [findings.redact(ref) for ref in refs]
+    for ref in masked:
         findings.parse_ref(ref)
-    return refs
+    return masked
 
 
 def _text(entry: dict[str, Any], key: str) -> str:
@@ -388,8 +391,10 @@ def _read(root: Path, path: Path) -> list[dict[str, Any]]:
             entry = _stored(line_holds)
             _check(entry, tiers)
         except (LedgerError, ValueError) as e:  # the latter: a malformed anchor
+            # The refusal quotes what the line holds, and nothing has masked that yet.
+            said = findings.redact(str(e))
             raise LedgerError(
-                f"{path.name} line {n} is not a ledger entry ({e}); repair it first"
+                f"{path.name} line {n} is not a ledger entry ({said}); repair it first"
             ) from e
         tiers |= _tiers([entry])
         entries.append(entry)

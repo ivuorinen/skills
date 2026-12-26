@@ -418,6 +418,35 @@ def test_text_an_older_copy_stored_unmasked_is_masked_when_it_is_read(tmp_path):
     assert secret not in json.dumps(ledger.query(runs, "r1"))
 
 
+def test_an_anchor_stored_unmasked_is_masked_and_licenses_no_reuse(tmp_path):
+    """A new one is masked before its file is looked for, so neither finds that file."""
+    repo, runs = _repo(tmp_path)
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    (repo / "src" / f"{secret}.py").write_text(SOURCE, encoding="utf-8")
+    sha = ledger.findings.location_fingerprint(repo, f"src/{secret}.py:4")
+    anchor = f"src/{secret}.py:4@{sha}"
+    _planted(runs, _STORED | {"location": anchor}, _JUDGED | {"evidence": [anchor]})
+
+    held, verdict = ledger.query(runs, "r1")["entries"]
+    masked = f"src/AKIA***MPLE.py:4@{sha}"
+    assert (held["location"], verdict["evidence"]) == (masked, [masked])
+    assert (held["anchor_state"], verdict["anchor_state"]) == ("missing", "missing")
+
+
+@pytest.mark.parametrize(
+    "over",
+    [{"tier": "KEY"}, {"KEY": 1}, {"evidence": ["KEY.py"]}, {"steps": {"1": "KEY"}}],
+    ids=["choice", "field", "anchor", "step"],
+)
+def test_a_line_that_is_no_entry_is_named_without_the_credential_in_it(tmp_path, over):
+    _, runs = _repo(tmp_path)
+    secret = "AKIA" + "IOSFODNN7EXAMPLE"
+    _planted(runs, _STORED, json.dumps(_JUDGED | over).replace("KEY", secret))
+    with pytest.raises(ledger.LedgerError, match="line 2 is not a ledger entry") as raised:
+        ledger.query(runs, "r1")
+    assert secret not in str(raised.value) and "AKIA***MPLE" in str(raised.value)
+
+
 def _id(path: Path) -> tuple[int, int]:
     """What `os.fstat` says of a descriptor of `path`, too."""
     st = path.stat()
