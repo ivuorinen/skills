@@ -18,9 +18,10 @@ not a tool fault; an accepted entry proves only its shape.
 **Run id.** One per run: `<command>-<yyyymmdd>-<hhmm>-<xxxx>` in UTC, lowercase.
 `<xxxx>` is what `python3 -c 'import secrets; print(secrets.token_hex(2))'`
 prints, never made up: two runs that start in one minute would otherwise share a
-ledger. An `audit` passes its id to every lens, so all of them share one; a run
-handed an id uses it as given. Under the `inline` modifier nothing is written;
-each verdict's status, steps and anchors go in the response instead.
+ledger. One agent writes to a run and files its findings: the one that runs the
+command. What a subagent returns is a candidate at most, and that agent verifies
+it. Under the `inline` modifier nothing is written; each verdict's status, steps
+and anchors go in the response instead.
 
 ## Step 0 — project intent, once per run
 
@@ -54,7 +55,8 @@ these again.
    `n/a`, `infeasible: <reason>`), and `evidence`: the anchors the status rests
    on. Re-read each from source once the append is in, not before: the ledger
    fingerprints what is there at that moment. Where that is not what you judged,
-   judge again.
+   judge again. A run taken up after a stop begins with this read for its last
+   verdict.
 6. **Deduplicate findings by underlying defect rather than textual
    similarity.** One finding per defect site, the place where the fix lands.
    Every other entry point becomes a `refs` anchor on that finding. When
@@ -113,15 +115,13 @@ each `evidence` call; running out of it ends the candidate `unverified`, never
 - **A filed finding follows its verdict.** When that second append is refused or
   fails, and before you raise the tier of a candidate with a `finding_id` in any
   of its verdicts, not only the last, set `verification: unverified` in the
-  finding's file and refresh the index. Do it once more after the rise when it
-  reads `verified` again: until then, somebody who shares the run could still link
-  it at the old tier. Then judge again, with that `finding_id` in the verdict, and
-  look at the finding before you act on the result. When it no longer reads
-  `unverified`, somebody has judged it since: leave it as it is, and name it in
-  the summary with both verdicts. Otherwise, on `verified`, file it again as
-  above, with `findings.py new --force` and the same auditor, area and title: that
-  takes the new anchors, which a label changed back by hand does not. On
-  `refuted`, resolve it as `fixed` when the defect was there and is gone, as
+  finding's file and refresh the index. Then judge again, with that `finding_id` in
+  the verdict, and look at the finding before you act on the result. When it no
+  longer reads `unverified`, another session has judged it since: leave it as it
+  is, and name it in the summary with both verdicts. Otherwise, on `verified`, file
+  it again as above, with `findings.py new --force` and the same auditor, area and
+  title: that takes the new anchors, which a label changed back by hand does not.
+  On `refuted`, resolve it as `fixed` when the defect was there and is gone, as
   `invalid` when it never was.
 - `unverified` and blocked by state outside the repository (a deployed
   configuration, a production setting) → the store, `verification:
