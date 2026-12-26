@@ -562,6 +562,26 @@ def _multiline(value: str) -> bool:
     return len(f"{value}x".splitlines()) > 1
 
 
+def _fm_line(key: str, value: str) -> str:
+    """`key: value` such that `parse_frontmatter`, which strips the value and one pair of
+    quotes around it, gives back `value`.
+
+    A key added by hand gets a pair of its own where it needs one. One that filing decides is
+    refused in quotes instead: the stored `area` would differ from the one that produced the
+    content-hashed id, and an identical re-file would be rejected as a phantom collision.
+    """
+    quoted = len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"')
+    if key not in _FILED_FM:
+        as_is = value and value == value.strip() and not quoted
+        return f"{key}: {value}" if as_is else f"{key}: '{value}'"
+    if quoted:
+        raise FindingError(
+            f"frontmatter field {key!r} must not be wrapped in quotes "
+            "(the parser strips them, so the value would not round-trip)"
+        )
+    return f"{key}: {value}"
+
+
 def render_finding(fm: dict[str, str], title: str, body: str) -> str:
     """Serialise a finding to the on-disk form, refusing anything that will not
     round-trip.
@@ -583,17 +603,8 @@ def render_finding(fm: dict[str, str], title: str, body: str) -> str:
         if _multiline(value):
             # Any line break would inject extra frontmatter lines (last-write-wins on parse).
             raise FindingError(f"frontmatter field {key!r} must be single-line")
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            # parse_frontmatter strips one matching quote pair, so a pre-quoted
-            # value would not round-trip: the stored `area` would differ from the
-            # one that produced the content-hashed id, and an identical re-file
-            # would be rejected as a phantom hash collision.
-            raise FindingError(
-                f"frontmatter field {key!r} must not be wrapped in quotes "
-                "(the parser strips them, so the value would not round-trip)"
-            )
-        if value:
-            lines.append(f"{key}: {value}")
+        if value or key not in _FILED_FM:
+            lines.append(_fm_line(key, value))
     lines.append("---")
     lines.append("")
     lines.append(f"# {title}")

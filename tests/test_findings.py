@@ -1081,6 +1081,24 @@ def test_new_force_keeps_the_date_and_the_keys_that_filing_does_not_decide(tmp_p
     assert findings.validate_file(path) == []
 
 
+@pytest.mark.parametrize(
+    ("written", "value"),
+    [("'\"Security Team\"'", '"Security Team"'), ("' padded '", " padded "), ("''", "")],
+)
+def test_a_key_added_by_hand_keeps_its_value_whatever_the_parser_strips(tmp_path, written, value):
+    root, path = _open_with_foreign_key(tmp_path)
+    text = path.read_text(encoding="utf-8").replace("cve: CVE-2026-1", f"cve: {written}")
+    path.write_text(text, encoding="utf-8")
+    assert findings.validate_file(path) == []
+    for _ in range(2):  # and the second time over what the first one wrote
+        _new(root, force=True)
+        text = path.read_text(encoding="utf-8")
+        assert findings.parse_finding(text)[0]["cve"] == value
+        assert f"\ncve: {written}\n" in text  # no trailing space for an editor to strip
+    findings.resolve_finding(root, path.stem, "fixed", "done")
+    assert findings.parse_finding(findings.show_finding(root, path.stem))[0]["cve"] == value
+
+
 def test_new_force_takes_a_date_that_it_is_given(tmp_path):
     root, path = _open_with_foreign_key(tmp_path)
     _new(root, found="2026-03-04", force=True)
