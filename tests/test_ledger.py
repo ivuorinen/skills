@@ -198,6 +198,16 @@ def test_the_directory_is_marked_generated_and_its_lock_ignored(tmp_path):
     assert ".lock" in (runs / ".gitignore").read_text(encoding="utf-8").splitlines()
 
 
+def test_a_gitignore_that_is_not_utf8_does_not_fail_an_append_that_is_stored(tmp_path):
+    """An error says that nothing was stored, and its sender would send the entry again."""
+    _, runs = _repo(tmp_path)
+    runs.mkdir(parents=True)
+    (runs / ".gitignore").write_bytes(b"caf\xe9\n")
+    stored = _candidate(runs)
+    assert [e["cid"] for e in _found(runs)] == [stored["cid"]]
+    assert (runs / ".gitignore").read_bytes() == b"caf\xe9\n"
+
+
 def test_two_processes_appending_at_once_leave_every_line_whole(tmp_path):
     _, runs = _repo(tmp_path)
     script = (
@@ -832,6 +842,30 @@ def test_a_verdict_sent_again_takes_no_fingerprint_of_what_nobody_has_read(tmp_p
     for _ in range(2):  # this one can be sent again as well
         _verdict(runs, cid, **judged, reason="read again: clean() only trims")
     assert states() == ["changed", "changed", "unchanged", "unchanged"]
+
+
+def test_a_verdict_is_linked_to_its_finding_only_while_it_stands(tmp_path):
+    """The finding is filed between the two appends, and it took the source as it was then.
+
+    Its id says nothing new of the candidate, so it is no way around what is asked of a
+    verdict sent again.
+    """
+    repo, runs = _repo(tmp_path)
+    cid = _candidate(runs)["cid"]
+    judged = {"status": "verified", "evidence": ["src/app.py:4"]}
+    first = _verdict(runs, cid, **judged)
+    linked = _verdict(runs, cid, **judged, finding_id="security-1")
+    assert linked["evidence"] == first["evidence"]
+
+    source = repo / "src" / "app.py"
+    source.write_text(SOURCE.replace("run(q)", "run(clean(q))"), encoding="utf-8")
+    with pytest.raises(ledger.LedgerError, match="its source has changed since"):
+        _verdict(runs, cid, **judged, finding_id="security-2")
+    source.write_text(SOURCE, encoding="utf-8")
+    _verdict(runs, cid, status="unverified")
+    with pytest.raises(ledger.LedgerError, match="a later one has replaced it"):
+        _verdict(runs, cid, **judged, finding_id="security-1")
+    assert ledger.summary(runs, "r1")["by_status"]["unverified"] == 1
 
 
 # ── query and summary ────────────────────────────────────────────────────────

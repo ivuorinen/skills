@@ -13,7 +13,8 @@ paths:
 
 `_conventions.md` carries only what binds every command. The shared protocols load on a
 trigger instead — `_findings-store` before the first store operation,
-`_committing` before a commit, `_documentation` before a fix or a `docs` finding,
+`_verification` before the first candidate is recorded, `_committing` before a
+commit, `_documentation` before a fix or a `docs` finding,
 `_audit-coverage` for `audit`. Each trigger is stated in `_conventions.md` and in
 SKILL.md's execution order, and both are binding: a protocol not loaded is a
 protocol not followed. Rules that hold in *every* run — the finding contract,

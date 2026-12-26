@@ -826,6 +826,37 @@ def test_evidence_reports_scanned_unmatched_and_unreadable_counts(tmp_path):
     assert omitted["terms"] == ["target"]
 
 
+@pytest.mark.parametrize("name", ["f", "id", "find", "_x", "$", "$q", "f\u200d"])
+def test_evidence_finds_a_symbol_whose_name_gives_no_search_term(tmp_path, name):
+    """A command asks for the callers of a symbol by its name, whatever the name is.
+
+    As part of a line such a name is nearly everywhere, so it has to be the whole word.
+    """
+    part = f"let y = x{name}x + {name}x + {name.upper()}9;\n"
+    root = _repo(tmp_path, {"a.js": f"{name}(1);\n", "b.js": part})
+    pack = cp.build(root=root, goal=f" {name} ", mode="evidence")
+    assert [(c["path"], list(c["reason"])) for c in pack["candidates"]] == [("a.js", [name])]
+    assert pack["omitted"]["terms"] == [name]
+
+
+def test_evidence_tells_a_short_name_from_the_names_around_it(tmp_path):
+    """A combining mark and a joiner go on with a name, an operator does not.
+
+    Before 3.13 Python has U+200C and U+200D in no identifier, and JavaScript has them in one:
+    only there does this fail when `_is_name` leaves them to Python.
+    """
+    others = "F(1);\n$f(2);\nf$(3);\nf2(4);\nf\u0301(5);\nf\u203f(6);\nf\u200c(7);\nf\u200d(8);\n"
+    root = _repo(tmp_path, {"a.js": others, "b.jl": "h = f2 + f\u2218g\n"})
+    pack = cp.build(root=root, goal="f", mode="evidence")
+    assert [c["path"] for c in pack["candidates"]] == ["b.jl"]
+
+
+def test_a_symbol_that_gives_a_term_is_searched_by_it(tmp_path):
+    root = _repo(tmp_path, {"a.py": "fetchUser = 1\nfetchUsers = 2\n"})
+    pack = cp.build(root=root, goal="fetchUser", mode="evidence")
+    assert [list(c["reason"]) for c in pack["candidates"]] == [["fetchuser"]]
+
+
 def test_evidence_rejects_a_goal_with_no_searchable_term(tmp_path):
     root = _repo(tmp_path, {"a.py": PY})
     with pytest.raises(cp.PackError, match="no searchable term"):
@@ -1093,7 +1124,7 @@ def test_cli_self_test_exit_code_tracks_the_controls(tmp_path, capsys):
 
 
 def test_cli_usage_error_exits_two_and_explains_on_stderr(tmp_path, capsys):
-    assert cp.main(["--root", str(tmp_path), "--mode", "evidence", "--goal", "the"]) == 2
+    assert cp.main(["--root", str(tmp_path), "--mode", "evidence", "--goal", "the and"]) == 2
     assert "no searchable term" in capsys.readouterr().err
 
 

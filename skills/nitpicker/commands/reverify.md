@@ -84,9 +84,10 @@ Evidence, never by the stale line number — and assign exactly one:
 1. **List every open finding** (`status: open`; all auditors — narrow by
    `auditor` or area only if the extra instructions scope it). Copy the list
    into the task tracker, one entry per finding.
-2. **Screen out the unmoved ones first.** A finding whose frontmatter carries
-   `location` and `location_sha` records where its evidence was read and a
-   fingerprint of the source there. Re-check every one of them in a single call:
+2. **Screen out the unmoved ones first.** A finding's anchors are its
+   `location` and every `refs` entry: each records where evidence was read, and
+   a fingerprint of the source there when one could be taken. Re-check every
+   finding's anchors in a single call:
 
    ```bash
    python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" recheck
@@ -94,15 +95,20 @@ Evidence, never by the stale line number — and assign exactly one:
 
    Non-Claude agents resolve the path relative to this skill's directory.
 
-   Each row comes back `unchanged`, `changed`, `missing` (the cited file or
-   range is gone) or `unfingerprinted` (the finding cites no place, or one whose
-   source was never read).
+   Each row comes back `unchanged` (every anchor matches), `changed` (any one
+   anchor differs), `missing` (a cited file or range is gone) or
+   `unfingerprinted` (the finding recorded no anchor, or one whose source was
+   never read, such as a directory). One changed anchor is enough to send the
+   finding to step 3, even when its own location is untouched: the claim rested on
+   the guard or caller that moved.
    **`unchanged` means the cited bytes are byte-identical — nothing more.** It
    is a screen, not an adjudication: a fix landing *outside* the cited range can
    remove the defect while those bytes stay identical, which is what global
    authorization middleware does to an unchanged route handler. Leave such a
    finding open and record it as **screened, not re-adjudicated** — never as
-   re-proven still live. Every other state falls through to step 3. This keeps a
+   re-proven still live. A finding filed `verification: verified` keeps that
+   status while every anchor is unchanged: the screen neither downgrades nor
+   re-proves it. Every other state falls through to step 3. This keeps a
    cheap case cheap without promoting an unexamined finding to a verified one.
    Report the screened count separately from the adjudicated one in the run
    summary, and say plainly that the screened set was not re-proven; a user who

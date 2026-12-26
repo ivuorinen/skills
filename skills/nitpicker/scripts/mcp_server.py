@@ -445,7 +445,7 @@ def _read_command(args: dict) -> str:
 @tool(
     "np_read_reference",
     "Return a shared nitpicker reference file: _conventions, _findings-store, "
-    "_committing, _documentation, _audit-coverage or _teach-formats, or a "
+    "_verification, _committing, _documentation, _audit-coverage or _teach-formats, or a "
     "scanner reference from references/tools/ by reference "
     "name (semgrep, codeql, grype, trivy, gitleaks, checkov, gosec, snyk, "
     "npm-audit). The reference name is the file stem, not the detected binary: "
