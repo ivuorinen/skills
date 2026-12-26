@@ -15,13 +15,12 @@ a `verified` verdict with no fingerprinted anchor, a V3 refutation without its
 anchor and step 4, and a tier downgrade. A refusal is a step that was skipped,
 not a tool fault; an accepted entry proves only its shape.
 
-**Run id.** One per run: `<command>-<yyyymmdd>-<hhmm>` in UTC, lowercase. An
-`audit` passes its id to every lens, so all of them share one ledger; a run
-handed an id uses it as given. A run that takes its own id checks first: if
-`docs/audit/runs/<run-id>.jsonl` already exists, add `-2`, then `-3`, until it
-does not. Under the
-`inline` modifier nothing is written; each verdict's status, steps and anchors
-go in the response instead.
+**Run id.** One per run: `<command>-<yyyymmdd>-<hhmm>-<xxxx>` in UTC, lowercase.
+`<xxxx>` is what `python3 -c 'import secrets; print(secrets.token_hex(2))'`
+prints, never made up: two runs that start in one minute would otherwise share a
+ledger. An `audit` passes its id to every lens, so all of them share one; a run
+handed an id uses it as given. Under the `inline` modifier nothing is written;
+each verdict's status, steps and anchors go in the response instead.
 
 ## Step 0 — project intent, once per run
 
@@ -94,15 +93,20 @@ each `evidence` call; running out of it ends the candidate `unverified`, never
   the bulk fix options.
 - **Reuse.** Query the ledger with `overlapping` before a Level C or D read. An
   entry whose `anchor_state` is `unchanged` means the region is already read:
-  reuse its coordinates, and its verdict for the same class. Any other state
-  means read again. The answer is one part of the entries that match: while its
-  `next_offset` is not null, query again with that `offset`.
+  reuse its coordinates. Any other state means read again. The answer is one part
+  of the entries that match: while its `next_offset` is not null, query again
+  with that `offset`.
+- **A verdict is its candidate's own.** Never carry one over to another `cid`,
+  even of the same class on the same lines: the guard that clears one caller says
+  nothing of the next. For the same `cid` the last `verdict` entry stands, while
+  it is `unchanged` and at the tier the candidate has now. Any other is history.
 
 ## Filing
 
-- `verified` → the store, `verification: verified`, the verdict's evidence as
-  `location` and `refs`. File it first, then append the verdict with the
-  returned id as `finding_id`.
+- `verified` → append the verdict first. A refusal names work that is still to
+  do, and nothing is filed as verified before the ledger takes it. Then the store,
+  `verification: verified`, the verdict's evidence as `location` and `refs`, and
+  the verdict once more with the returned id as `finding_id`.
 - `unverified` and blocked by state outside the repository (a deployed
   configuration, a production setting) → the store, `verification:
   unverified`, with the exact check the owner runs in `## Fix`.
