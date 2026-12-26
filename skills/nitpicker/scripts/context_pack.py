@@ -13,7 +13,8 @@ property of nitpicker itself: it answers with *coordinates and reasons*
 
 Four modes, matching the context-acquisition ladder in `_conventions.md`:
 
-    inventory  Level A — what exists, in what language, how big. No source.
+    inventory  Level A — what exists, in what language, how big, and the
+               formatters the project configures (`FORMATTERS`). No source.
     symbols    Level B — declaration outlines. Signature lines only.
     diff       Level B — changed hunks and the symbol enclosing each.
     evidence   Level C — the smallest ranges matching the goal's terms.
@@ -46,9 +47,10 @@ import re
 # out in a comment is itself picked up, which is why this note does not.
 import subprocess  # nosec B404
 import sys
+import tomllib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 # Tokens are estimated at four characters each. Every consumer of this constant
 # labels the result an estimate; nothing gates on it.
@@ -282,6 +284,9 @@ class Pack:
         default_factory=dict[str, int | str | list[str]]
     )
     notes: list[str] = field(default_factory=list[str])
+    # `inventory` only. None in every other mode, which means "not looked for":
+    # an empty list there would read as a project with no formatter.
+    formatters: list[dict[str, str]] | None = None
 
 
 def estimate_tokens(text: str) -> int:
@@ -664,6 +669,299 @@ def _enclosing(outline: list[tuple[str, int, int]], line: int) -> str:
     return best
 
 
+# --------------------------------------------------------------------------- formatters
+
+# The names a project gives the entry point that formats everything, per runner.
+_MISE_NAMES = ("format", "fmt", "fix")
+_NPM_NAMES = ("format", "fmt", "lint:fix")
+_MAKE_NAMES = ("fmt", "format")
+# The names GNU make looks for, in its order: it reads the first one that is there.
+_MAKEFILES = ("GNUmakefile", "makefile", "Makefile")
+# mise's file-task naming: `format.sh` runs as `format`, and so does
+# `format/_default`. Only an executable file is a task.
+_MISE_FILES = ("{}", "{}.sh", "{}.py", "{}.js", "{}.ps1", "{}/_default")
+# A rule line: one or more targets, then `:` or `::`. Not the `:=`, `::=` or `:::=` of an
+# assignment, and not `fmt: FLAGS = -w`, which sets a variable and makes no target.
+# Spaces may lead it, but no tab: that line is a recipe's, or an error. A directive's
+# name may not: `export fmt:` exports a variable.
+_MAKE_RULE = re.compile(
+    r"(?: [ \t]*)?(?!(?:(?:un)?export|undefine|vpath|(?:-|s)?include|-?load)[ \t])"
+    r"([A-Za-z0-9_.-]+(?:[ \t]+[A-Za-z0-9_.-]+)*)[ \t]*::?(?![:=])"
+    r"(?![ \t]*(?:(?:override|export|unexport|private)[ \t]+)*"
+    r"[^\s:#=;$]+[ \t]*(?:[+?!]|:{1,3})?=)"
+)
+# A line goes on in the next one after an odd number of backslashes, not after an even one.
+_MAKE_CONTINUED = re.compile(r"(?<!\\)((?:\\\\)*)\\\n")
+# The lines that open and close a block. After a tab, make takes one for a recipe's where
+# a rule is open, and that can depend on the branches it took before. `_outside_defines`
+# and `_outside_conditionals` say what each does then.
+_MAKE_DEFINE = re.compile(r"[ \t]*(?:(?:override|export|private)[ \t]+)*define(?=[ \t]|$)")
+_MAKE_ENDEF = re.compile(r"(?: [ \t]*)?endef(?:[ \t]+#|[ \t]*$)")
+# A line in a `define` that nests or ends it only in a branch make takes, or only in one
+# that it does not.
+_MAKE_UNCLEAR = re.compile(r"[ \t]*(?:define|endef)(?=[ \t#]|$)")
+_MAKE_IF = re.compile(r"[ \t]*if(?:n?eq|n?def)(?=[ \t(]|$)")
+_MAKE_ENDIF = re.compile(r"[ \t]*endif[ \t]*(?:#|$)")
+# A line that is an error where no block is open.
+_MAKE_STRAY = re.compile(r"(?: [ \t]*)?(?:else|endif|endef)(?=[ \t#]|$)")
+# A line that can begin a rule: any but a blank one, a comment and one after a tab.
+_MAKE_BEGINS = re.compile(r"(?!\t)\s*[^\s#]")
+
+# What `inventory` reports under `formatters`: aggregators, which run the project's own
+# code; then single tools, which format the files they are given; then `.editorconfig` as
+# the style source, reported only when nothing above it is. markdownlint-cli2 adds the
+# `globs` of its configuration to those files unless told not to, and reads their names
+# as globs, which `_conventions.md` has a run prevent.
+# Each row is (kind, source, how the source is read, entry), and `{}` in an
+# entry is the task, script or target name found. This tuple is the list:
+# `_conventions.md` § Execution says how a run uses the rows, never which exist.
+FORMATTERS: tuple[tuple[str, str, str, str], ...] = (
+    ("aggregator", ".pre-commit-config.yaml", "exists", "pre-commit run --files"),
+    ("aggregator", "mise.toml", "mise-toml", "mise run {}"),
+    ("aggregator", ".mise.toml", "mise-toml", "mise run {}"),
+    ("aggregator", "mise-tasks", "mise-dir", "mise run {}"),
+    ("aggregator", ".mise-tasks", "mise-dir", "mise run {}"),
+    ("aggregator", ".mise/tasks", "mise-dir", "mise run {}"),
+    ("aggregator", ".config/mise/tasks", "mise-dir", "mise run {}"),
+    ("aggregator", "package.json", "npm-script", "npm run {}"),
+    *(("aggregator", name, "make-target", "make {}") for name in _MAKEFILES),
+    ("formatter", "pyproject.toml", "tool-ruff", "ruff format"),
+    ("formatter", "ruff.toml", "exists", "ruff format"),
+    ("formatter", ".ruff.toml", "exists", "ruff format"),
+    ("formatter", "package.json", "prettier-key", "prettier --write"),
+    *(
+        ("formatter", name, "exists", "prettier --write")
+        for name in (
+            ".prettierrc",
+            ".prettierrc.json",
+            ".prettierrc.yml",
+            ".prettierrc.yaml",
+            ".prettierrc.json5",
+            ".prettierrc.js",
+            ".prettierrc.ts",
+            ".prettierrc.mjs",
+            ".prettierrc.mts",
+            ".prettierrc.cjs",
+            ".prettierrc.cts",
+            ".prettierrc.toml",
+            "prettier.config.js",
+            "prettier.config.ts",
+            "prettier.config.mjs",
+            "prettier.config.mts",
+            "prettier.config.cjs",
+            "prettier.config.cts",
+        )
+    ),
+    *(
+        ("formatter", name, "exists", "markdownlint-cli2 --no-globs --fix")
+        for name in (
+            ".markdownlint-cli2.jsonc",
+            ".markdownlint-cli2.yaml",
+            ".markdownlint-cli2.cjs",
+            ".markdownlint-cli2.mjs",
+        )
+    ),
+    *(
+        ("formatter", name, "exists", "markdownlint --fix")
+        for name in (
+            ".markdownlint.jsonc",
+            ".markdownlint.json",
+            ".markdownlint.yaml",
+            ".markdownlint.yml",
+        )
+    ),
+    ("formatter", "rustfmt.toml", "exists", "rustfmt"),
+    ("formatter", ".rustfmt.toml", "exists", "rustfmt"),
+    ("formatter", "go.mod", "exists", "gofmt -w"),
+    ("style", ".editorconfig", "exists", ""),
+)
+
+
+def _table(parsed: object, *path: str) -> dict[str, object]:
+    """The table at `path` in parsed JSON or TOML; empty when absent.
+
+    A value of the wrong shape (`"scripts": []`) reads as an empty one: the file
+    parsed, and it declares nothing this module can run.
+    """
+    for key in path:
+        parsed = cast("dict[str, object]", parsed).get(key) if isinstance(parsed, dict) else None
+    return cast("dict[str, object]", parsed) if isinstance(parsed, dict) else {}
+
+
+def _mise_toml(text: str) -> list[str]:
+    tasks = _table(tomllib.loads(text), "tasks")
+    return [n for n in _MISE_NAMES if n in tasks]
+
+
+def _npm_scripts(text: str) -> list[str]:
+    """npm has no script where the value is no string, and an empty one does nothing."""
+    scripts = _table(json.loads(text), "scripts")
+    return [n for n in _NPM_NAMES if isinstance(run := scripts.get(n), str) and run.strip()]
+
+
+def _outside_defines(text: str) -> list[str]:
+    """The lines of a Makefile outside every `define`.
+
+    Where it cannot be told which those are, the file counts as one that does not parse:
+    it sets the prefix of a recipe's lines, it has a `define` after a tab, which can be a
+    recipe's line, or it has a line that ends or nests a `define` only in a branch that
+    make takes, or only in one that it does not. So does one that leaves a `define` open:
+    make refuses it.
+    """
+    if ".RECIPEPREFIX" in text:
+        raise ValueError("the Makefile sets .RECIPEPREFIX")
+    lines: list[str] = []
+    defining = False
+    for line in _MAKE_CONTINUED.sub(r"\1 ", text).split("\n"):
+        if defining:
+            defining = not _MAKE_ENDEF.match(line)
+            if defining and _MAKE_UNCLEAR.match(line):
+                raise ValueError("the end of a define cannot be told")
+        elif _MAKE_DEFINE.match(line):
+            defining = True
+            if line.startswith("\t"):
+                raise ValueError("a define can be a recipe's line")
+        else:
+            lines.append(line)
+    if defining:
+        raise ValueError("a define has no end")
+    return lines
+
+
+def _outside_conditionals(lines: list[str]) -> list[str]:
+    """Those of `lines` outside every conditional.
+
+    make is not run, so which branch it takes is not known, and a line that it can skip is
+    left out. For that, `open_ifs` is never less than what make has open: an `if` after a
+    tab always counts, although it can be a recipe's line, and an `endif` after a tab
+    closes only such an `if` with no line in between that can begin a rule. Those two are
+    both a recipe's lines or neither is.
+
+    Where one is left open, or a line ends or continues a block that is not there, make
+    refuses the file or its lines cannot be told apart, and it counts as one that does not
+    parse.
+    """
+    outside: list[str] = []
+    open_ifs = after_tab = 0
+    for line in lines:
+        tab = line.startswith("\t")
+        if _MAKE_BEGINS.match(line):
+            after_tab = 0
+        if _MAKE_IF.match(line):
+            open_ifs += 1
+            after_tab += tab
+        elif not open_ifs:
+            if _MAKE_STRAY.match(line):
+                raise ValueError("a line ends or continues a block that is not there")
+            outside.append(line)
+        elif _MAKE_ENDIF.match(line) and (after_tab or not tab):
+            open_ifs -= 1
+            after_tab -= bool(after_tab)
+    if open_ifs:
+        raise ValueError("a conditional has no end")
+    return outside
+
+
+def _make_targets(text: str) -> list[str]:
+    """The formatting targets that make has whatever branches it takes."""
+    rules = map(_MAKE_RULE.match, _outside_conditionals(_outside_defines(text)))
+    declared = {name for rule in rules if rule for name in rule[1].split()}
+    return [n for n in _MAKE_NAMES if n in declared]
+
+
+def _tool_ruff(text: str) -> list[str]:
+    return [""] if "ruff" in _table(tomllib.loads(text), "tool") else []
+
+
+def _prettier_key(text: str) -> list[str]:
+    return [""] if "prettier" in _table(json.loads(text)) else []
+
+
+_FORMATTER_READERS = {
+    "mise-toml": _mise_toml,
+    "npm-script": _npm_scripts,
+    "make-target": _make_targets,
+    "tool-ruff": _tool_ruff,
+    "prettier-key": _prettier_key,
+}
+
+
+def _contained_file(path: Path, root: Path) -> bool:
+    """A regular file inside `root` once links are resolved: see `_read`'s docstring."""
+    try:
+        return _real(path).is_relative_to(root) and path.is_file()
+    except OSError:
+        return False
+
+
+def _mise_file_tasks(root: Path, directory: Path) -> list[str]:
+    found: list[str] = []
+    for name in _MISE_NAMES:
+        for pattern in _MISE_FILES:
+            path = directory / pattern.format(name)
+            if _contained_file(path, root) and os.access(path, os.X_OK):
+                found.append(name)
+                break
+    return found
+
+
+def _makefile(root: Path) -> str:
+    """The file `make` reads in `root`, or "" where there is none.
+
+    make goes by the names in the directory's listing. A directory or a broken link
+    there keeps it from the next name, although it cannot read that one.
+    """
+    try:
+        listed = {path.name for path in root.iterdir()}
+    except OSError:
+        return ""
+    return next((name for name in _MAKEFILES if name in listed), "")
+
+
+def _declared(root: Path, source: str, read: str) -> list[str] | None:
+    """The names `source` declares, `[""]` for a bare match, None when unparseable."""
+    path = root / source
+    if read == "mise-dir":
+        return _mise_file_tasks(root, path)
+    if not _contained_file(path, root) or (read == "make-target" and source != _makefile(root)):
+        return []
+    if read == "exists":
+        return [""]
+    text, _ = _read(path, root)
+    if text is None:
+        return None
+    try:
+        return _FORMATTER_READERS[read](text)
+    except (ValueError, RecursionError):
+        # `json.JSONDecodeError`, `tomllib.TOMLDecodeError` and the refusal of a Makefile
+        # are ValueErrors. Text nested deeper than the parser can follow is not.
+        return None
+
+
+def _formatters(root: Path, notes: list[str]) -> list[dict[str, str]]:
+    """The project's formatter entry points, read from configuration only.
+
+    Nothing is run: a project's format script is that project's code, and
+    `inventory` runs against third-party trees too. A source that has to be
+    read for its entry and does not parse is named in `notes` rather than dropped,
+    because a config this module could not read is not a project without a
+    formatter. One that `FORMATTERS` reads as `exists` is not opened: it has its row
+    whatever is in it, and an error in it is the tool's to report.
+    """
+    rows: list[dict[str, str]] = []
+    unparsed: list[str] = []
+    for kind, source, read, entry in FORMATTERS:
+        names = _declared(root, source, read)
+        if names is None:
+            unparsed.append(source)
+            continue
+        rows.extend({"source": source, "kind": kind, "entry": entry.format(n)} for n in names)
+    if unparsed:
+        notes.append(f"formatters: could not parse {json.dumps(sorted(set(unparsed)))}")
+    tools = [row for row in rows if row["kind"] != "style"]
+    return tools or rows
+
+
 # --------------------------------------------------------------------------- modes
 
 
@@ -706,6 +1004,9 @@ def _inventory(root: Path, files: list[Path], pack: Pack) -> None:
         "reason": "stat failed (row omitted), or not readable as bytes (row kept, lines null)",
     }
     pack.notes.append(f"languages: {json.dumps(by_language, sort_keys=True)}")
+    # Project-wide: neither `paths` nor `changed_only` narrows it, since the
+    # root's formatter formats a file in a scoped call too.
+    pack.formatters = _formatters(root, pack.notes)
 
 
 def _symbols(root: Path, files: list[Path], pack: Pack) -> None:

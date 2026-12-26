@@ -780,11 +780,15 @@ def test_non_dict_params_does_not_kill_loop():
     assert "result" in responses[3]  # the valid request after the bad one still answered
 
 
-def test_unparseable_frame_gets_a_parse_error_reply():
+@pytest.mark.parametrize(
+    "frame", ["{not json", "[" * 1_000 + "]" * 1_000], ids=["not-json", "nested-too-deep"]
+)
+@pytest.mark.usefixtures("json_on_a_small_stack")
+def test_unparseable_frame_gets_a_parse_error_reply(frame):
     # JSON-RPC 2.0: -32700 with id null. Dropping the frame silently leaves a
     # client with an outstanding request blocked until its own timeout.
     mod = _load()
-    inp = io.StringIO('{not json\n{"jsonrpc": "2.0", "id": 8, "method": "ping"}\n')
+    inp = io.StringIO(frame + '\n{"jsonrpc": "2.0", "id": 8, "method": "ping"}\n')
     out = io.StringIO()
     mod.serve(inp, out)
     responses = [json.loads(line) for line in out.getvalue().splitlines() if line]
@@ -2475,10 +2479,14 @@ def test_an_update_never_lands_on_a_task_that_took_over_its_id(tmp_path):
     assert refused["isError"] is True
 
 
-def test_a_malformed_task_file_is_an_error_and_is_left_alone(tmp_path):
+@pytest.mark.parametrize(
+    "held", ["{not json", "[" * 1_000 + "]" * 1_000], ids=["not-json", "nested-too-deep"]
+)
+@pytest.mark.usefixtures("json_on_a_small_stack")
+def test_a_malformed_task_file_is_an_error_and_is_left_alone(tmp_path, held):
     tasks_file = _git_repo(tmp_path)
     tasks_file.parent.mkdir(parents=True)
-    tasks_file.write_text("{not json", encoding="utf-8")
+    tasks_file.write_text(held, encoding="utf-8")
     mod = _load()
     for name, args in (("np_task_list", {}), ("np_task_create", {"subject": "x"})):
         result = _call(mod, name, args)
@@ -2487,7 +2495,7 @@ def test_a_malformed_task_file_is_an_error_and_is_left_alone(tmp_path):
         # Named relative to the git dir: the absolute path carries the account name.
         assert "<git dir>/nitpicker/tasks.json" in text
         assert str(tmp_path) not in text
-    assert tasks_file.read_text(encoding="utf-8") == "{not json"
+    assert tasks_file.read_text(encoding="utf-8") == held
 
 
 @pytest.mark.parametrize("broken", ["tasks", ".lock"])

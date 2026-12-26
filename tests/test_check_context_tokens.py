@@ -353,6 +353,15 @@ def test_a_baseline_of_the_wrong_json_shape_is_a_usage_error(tmp_path, capsys, p
     assert "must be a report object" in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("json_on_a_small_stack")
+def test_a_baseline_nested_too_deep_is_a_usage_error(tmp_path, capsys):
+    root = _project(tmp_path)
+    bad = tmp_path / "b.json"
+    bad.write_text("[" * 1_000 + "]" * 1_000, encoding="utf-8")
+    assert _mod.main([str(root), "--baseline", str(bad)]) == 2
+    assert "is not valid JSON" in capsys.readouterr().err
+
+
 def test_an_empty_baseline_value_is_a_usage_error_not_a_plain_report(tmp_path, capsys):
     """`--baseline "$PREV"` with `PREV` unset asked for a delta and got a report.
 

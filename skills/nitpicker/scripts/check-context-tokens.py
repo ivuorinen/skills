@@ -357,7 +357,7 @@ def main(argv: list[str] | None = None) -> int:
     except UsageError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         print(f"Error: --baseline is not valid JSON: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:
