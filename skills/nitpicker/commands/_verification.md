@@ -111,7 +111,9 @@ each `evidence` call; running out of it ends the candidate `unverified`, never
 - **A filed finding follows its verdict.** When that second append is refused, or
   the candidate's tier rises later, set `verification: unverified` in the
   finding's file and refresh the index, then judge again. A new `verified` verdict
-  sets it back; a `refuted` one resolves the finding as `invalid`.
+  sets it back; a `refuted` one resolves the finding as `invalid`. Look at the
+  finding first: when it no longer reads `unverified`, somebody has judged it
+  since, and it stays as it is.
 - `unverified` and blocked by state outside the repository (a deployed
   configuration, a production setting) → the store, `verification:
   unverified`, with the exact check the owner runs in `## Fix`.
