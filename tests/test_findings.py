@@ -702,6 +702,63 @@ def test_a_finding_rests_on_the_project_that_holds_its_store(tmp_path):
     assert "location_sha: " in path.read_text(encoding="utf-8")
 
 
+def _nested_store(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """(repo, project, store) of a project inside a repository, with one `app.py` in each."""
+    (tmp_path / ".git").mkdir()
+    project = tmp_path / "packages" / "api"
+    project.mkdir(parents=True)
+    for folder in (tmp_path, project):
+        (folder / "app.py").write_text("same\n", encoding="utf-8")
+    return tmp_path, project, project / findings.DEFAULT_ROOT
+
+
+def _filed_before_verification(path: Path) -> None:
+    """Make the finding at `path` one from before the key was recorded."""
+    text = path.read_text(encoding="utf-8")
+    assert text.count("verification: unverified\n") == 1
+    path.write_text(text.replace("verification: unverified\n", ""), encoding="utf-8")
+
+
+def test_recheck_reads_an_older_finding_where_it_was_read_then(tmp_path):
+    """Its path began at the top of the repository. With the same text in the project, it
+    was `unchanged` whatever became of the file that it is about."""
+    repo, project, store = _nested_store(tmp_path)
+    _filed_before_verification(_new(store, title="older", location="app.py:1"))
+    _new(store, title="newer", location="app.py:1")
+
+    def states() -> dict[str, str]:
+        return {r["title"]: r["state"] for r in findings.recheck_locations(store)}
+
+    assert states() == {"older": "unchanged", "newer": "unchanged"}
+    (repo / "app.py").write_text("fixed\n", encoding="utf-8")
+    assert states() == {"older": "changed", "newer": "unchanged"}
+    (project / "app.py").write_text("fixed as well\n", encoding="utf-8")
+    assert states() == {"older": "changed", "newer": "changed"}
+
+
+def test_sarif_names_a_file_from_the_top_of_the_repository(tmp_path, capsys):
+    """Its reader has the repository and does not know the project the store is in."""
+    repo, _, store = _nested_store(tmp_path)
+    _filed_before_verification(_new(store, title="older", location="app.py:1"))
+    _new(store, title="newer", location="app.py:1")
+    _new(store, title="no location", area="app.py:1")
+    _new(repo / findings.DEFAULT_ROOT, title="at the top", location="./app.py:1")
+
+    def uris(root: Path) -> dict[str, str]:
+        assert findings.main(["export", "--root", str(root), "--format", "sarif"]) == 0
+        return {
+            r["message"]["text"]: r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            for r in json.loads(capsys.readouterr().out)["runs"][0]["results"]
+        }
+
+    assert uris(store) == {
+        "older": "app.py",
+        "newer": "packages/api/app.py",
+        "no location": "packages/api/app.py",
+    }
+    assert uris(repo / findings.DEFAULT_ROOT) == {"at the top": "./app.py"}
+
+
 def test_verified_rests_on_a_fingerprinted_location_or_ref(tmp_path):
     repo, store = _repo_with_store(tmp_path, SOURCE)
     by_location = _fm(_filed(store, verification="verified", location="src/auth.py:2-3"))

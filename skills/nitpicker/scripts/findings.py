@@ -1308,6 +1308,23 @@ def project_of(root: Path) -> Path:
     return find_repo_root(root) or root
 
 
+def _anchor_base(root: Path, fm: dict[str, str]) -> Path:
+    """What the location of one finding in the store at `root` was read from.
+
+    A finding with no `verification` was filed before that was recorded, and then a path
+    began at the top of the repository. Its fingerprint says something of that file only.
+    """
+    return project_of(root) if "verification" in fm else find_repo_root(root) or root
+
+
+def _project_in_repository(root: Path) -> str:
+    """The path from the top of the repository to the project of the store at `root`, or ""."""
+    project = project_of(root)
+    repo = find_repo_root(project)
+    path = project.relative_to(repo).as_posix() if repo else "."
+    return "" if path == "." else path
+
+
 def _pattern_covers(pattern: str, rel: str) -> bool:
     """Crude prefix cover: does a gitignore/gitattributes `pattern` match `rel`
     (POSIX path) as itself or an ancestor directory? Enough for the store's one
@@ -1674,11 +1691,10 @@ def recheck_locations(root: Path) -> list[dict]:
     for the run summary, so a store full of `unfingerprinted` rows is visible as
     a gap in provenance rather than as a screen that mysteriously never fires.
     """
-    repo = project_of(root)
     out: list[dict] = []
     for path, fm, title in iter_open(root):
         row = {"id": fm.get("id", path.stem), "title": title, "location": fm.get("location", "")}
-        out.append({**row, "state": _anchor_state(repo, fm)})
+        out.append({**row, "state": _anchor_state(_anchor_base(root, fm), fm)})
     return sorted(out, key=lambda r: r["id"])
 
 
@@ -3076,7 +3092,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         # at any point in a run, including from a CI step that must not mutate
         # the working tree it is reporting on.
         try:
-            print(findings_export.export(rows, args.format))
+            print(findings_export.export(rows, args.format, _project_in_repository(args.root)))
         except findings_export.ExportError as e:
             # Exit 2: an unsupported --format is a usage error, and `export`'s
             # own message names the accepted set — which is why dropping

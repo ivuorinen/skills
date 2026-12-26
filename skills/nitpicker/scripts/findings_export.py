@@ -26,6 +26,7 @@ imports this.
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 
 # B406 blacklists `xml.sax` because its *parsers* are vulnerable to entity
@@ -135,7 +136,7 @@ def _region(location: str) -> tuple[str, int, int | None] | None:
     return match.group("path"), start, end if end is not None and end >= start else None
 
 
-def _sarif_result(row: dict) -> dict:
+def _sarif_result(row: dict, project: str) -> dict:
     # `location` first: it is the coordinate the evidence was read at. `area`
     # is the fallback and is free text, so the URI it yields often names a
     # subsystem rather than a path — and a code-scanning consumer given an
@@ -150,6 +151,10 @@ def _sarif_result(row: dict) -> dict:
     else:
         uri, line = _location(row["area"])
         region = {"startLine": line} if line else None
+    # A consumer resolves the URI from the top of the repository, and a finding's path
+    # begins at its project. One filed before `verification` was recorded began at the top.
+    if row.get("verification"):
+        uri = posixpath.join(project, uri)
     physical: dict = {"artifactLocation": {"uri": uri}}
     if region:
         physical["region"] = region
@@ -167,8 +172,8 @@ def _sarif_result(row: dict) -> dict:
     }
 
 
-def to_sarif(rows: list[dict]) -> str:
-    """SARIF 2.1.0 for the open findings.
+def to_sarif(rows: list[dict], project: str = "") -> str:
+    """SARIF 2.1.0 for the open findings of the project at `project` in its repository.
 
     Resolved findings are excluded deliberately. SARIF describes the current
     state of the code; emitting a fixed finding would raise an alert on a defect
@@ -188,7 +193,7 @@ def to_sarif(rows: list[dict]) -> str:
                             "rules": [_sarif_rule(r) for r in live],
                         }
                     },
-                    "results": [_sarif_result(r) for r in live],
+                    "results": [_sarif_result(r, project) for r in live],
                 }
             ],
         },
@@ -283,9 +288,15 @@ def to_junit(rows: list[dict]) -> str:
     )
 
 
-def export(rows: list[dict], fmt: str) -> str:
-    """Render `rows` in `fmt`, or raise ExportError naming the supported set."""
-    renderers = {"sarif": to_sarif, "json": to_json, "junit": to_junit}
+def export(rows: list[dict], fmt: str, project: str = "") -> str:
+    """Render `rows` in `fmt`, or raise ExportError naming the supported set.
+
+    `project` is where the findings' project lies in its repository, "" for at its top. Only
+    SARIF names files to a reader that starts there; the others give a path as it is stored.
+    """
+    if fmt == "sarif":
+        return to_sarif(rows, project)
+    renderers = {"json": to_json, "junit": to_junit}
     if fmt not in renderers:
         raise ExportError(f"--format must be one of {', '.join(FORMATS)}. Received: {fmt!r}")
     return renderers[fmt](rows)
