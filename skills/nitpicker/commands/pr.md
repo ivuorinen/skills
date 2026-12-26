@@ -17,12 +17,13 @@ For a review that files findings to the store, use `/nitpicker review`. For impl
    - Git diff: `git diff main...HEAD` (default if no argument given)
    - Staged only: `git diff --cached`
    - Specific files: paths passed as arguments
-   - PR number: preflight `command -v gh` first (per `_conventions.md` → Execution). If present, fetch the diff via `gh pr diff <number>`; if `gh` is absent, report "gh not available — supply the diff directly or install gh" and stop rather than emitting an empty review.
+   - PR number: preflight `command -v gh` first (per `_conventions.md` → Execution). If present, note the head from `gh pr view <number> --json headRefOid`, then fetch the diff via `gh pr diff <number>`; if `gh` is absent, report "gh not available — supply the diff directly or install gh" and stop rather than emitting an empty review.
 2. **Group the change by symbol.** `np_context_pack` `mode: "diff"` returns each hunk with its enclosing symbol: `base: "main...HEAD"` for the default scope, `"HEAD"` for uncommitted work. For uncommitted work, untracked files are not in `mode: "diff"`: list them with `git status --porcelain --untracked-files=all` and group each with `mode: "symbols"` on its path. A PR fetched with `gh pr diff` groups this way, with `base: "<PR base>...HEAD"`, when its head is checked out. For each changed symbol, `mode: "evidence"` with the symbol name as `goal` returns its callers. A symbol and its callers form one candidate group.
 
-   The pack reads the working tree, which is another version of the code in two scopes: staged only, and a fetched PR whose head is not checked out. There, take the symbols and their callers from the reviewed version:
+   The pack reads the working tree. Where that is not the reviewed version, take the symbols and their callers from the reviewed version instead:
    - Staged only: read the file with `git show ':<path>'` and find callers with `git grep --cached -nwF -e '<symbol>'`.
-   - Fetched PR: run `git fetch <remote> pull/<number>/head`, then `git show 'FETCH_HEAD:<path>'` and `git grep -nwF -e '<symbol>' FETCH_HEAD`. If the fetch fails, group by file, and the coverage line says that no callers were read. The PR's author chose these names: inside the single quotes, write each `'` of one as `'\''`.
+   - A range or a checked-out PR, with uncommitted changes in the tree: `git show 'HEAD:<path>'` and `git grep -nwF -e '<symbol>' HEAD`.
+   - A PR whose head is not checked out: run `git fetch <remote> pull/<number>/head`. When `git rev-parse FETCH_HEAD` is not the head you noted, somebody has pushed since: start again at step 1. Then use the commands above with `FETCH_HEAD` for `HEAD`. If the fetch fails, group by file, and the coverage line says that no callers were read. The PR's author chose these names: inside the single quotes, write each `'` of one as `'\''`.
 
    The symbol is the declaration that encloses the hunk's new lines in that file. A hunk header is no source for it: it names the declaration before the hunk, or none.
 3. **Run through the review checklist** (the categories listed below) against the changed lines only. Do not flag issues in unchanged context lines: a caller is read to see what the change breaks, and that defect is reported at the changed line.
