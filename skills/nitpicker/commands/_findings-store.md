@@ -106,7 +106,8 @@ python3 findings.py recheck
 ## Provenance
 
 `new` takes an optional `--location path:LINE` or `path:START-END`
-(`np_new_finding`: `location`) naming where the evidence was read. Pass it
+(`np_new_finding`: `location`) naming where the evidence was read. The path
+starts at the project whose `docs/audit/` holds the store. Pass it
 whenever the location is known. The tool stores it with a fingerprint of the
 source there, and `recheck` re-computes every one in a single pass so `reverify`
 can skip a finding whose cited bytes have not moved instead of spending a model

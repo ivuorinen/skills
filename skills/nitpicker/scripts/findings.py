@@ -791,7 +791,7 @@ def overlapping_open_findings(
         for path, fm, title in rows
         if fm.get("auditor") != auditor and fm.get("area") == area
     ]
-    repo = repo_of(root)
+    repo = project_of(root)
     site = location_site(location, repo)
     same_site = [
         (fm.get("id", path.stem), fm.get("auditor", "?"), title)
@@ -1294,8 +1294,17 @@ def find_repo_root(start: Path) -> Path | None:
     return None
 
 
-def repo_of(root: Path) -> Path:
-    """What a location in the store at `root` is relative to: its repository, else `root`."""
+def project_of(root: Path) -> Path:
+    """What a location in the store at `root` is relative to: the project that holds it.
+
+    A store in its usual place is `docs/audit/<name>` of its project, which need not be
+    the top of the repository. The path says so by itself, so the CLI and the MCP server
+    read one coordinate as the same file, and no file outside the project as evidence. A
+    store in another place has only its repository to go by, else `root`.
+    """
+    store = root.resolve()
+    if store.parts[-3:-1] == DEFAULT_ROOT.parent.parts:
+        return store.parents[2]
     return find_repo_root(root) or root
 
 
@@ -1665,7 +1674,7 @@ def recheck_locations(root: Path) -> list[dict]:
     for the run summary, so a store full of `unfingerprinted` rows is visible as
     a gap in provenance rather than as a screen that mysteriously never fires.
     """
-    repo = repo_of(root)
+    repo = project_of(root)
     out: list[dict] = []
     for path, fm, title in iter_open(root):
         row = {"id": fm.get("id", path.stem), "title": title, "location": fm.get("location", "")}
@@ -1735,7 +1744,7 @@ def _open_frontmatter(
         "status": "open",
         "found": found or _today(),
     }
-    repo = repo_of(root)
+    repo = project_of(root)
     if location:
         fm["location"] = redact(location).strip()
         if digest := location_fingerprint(repo, fm["location"]):

@@ -437,6 +437,31 @@ def test_anchors_resolve_against_the_repository_holding_the_runs_dir(tmp_path):
     assert stored["location"].startswith("src/app.py:4@")
 
 
+def test_anchors_are_read_in_the_project_that_holds_the_runs(tmp_path, monkeypatch, capsys):
+    """A project inside a larger repository, with a file of the same name in both. One
+    coordinate has one `cid`, so it has to name one file from whichever side it comes."""
+    repo, _ = _repo(tmp_path)
+    project = repo / "packages" / "api"
+    (project / "src").mkdir(parents=True)
+    (project / "src" / "app.py").write_text("one\ntwo\nthree\nfour\n", encoding="utf-8")
+    sha = ledger.findings.location_fingerprint(project, "src/app.py:4")
+    assert sha != ledger.findings.location_fingerprint(repo, "src/app.py:4")
+
+    stored = _candidate(project / "docs" / "audit" / "runs")
+    assert stored["location"] == f"src/app.py:4@{sha}"
+    monkeypatch.chdir(project)
+    entry = json.dumps(
+        {k: v for k, v in stored.items() if k != "cid"} | {"location": "src/app.py:4"}
+    )
+    code, out, _ = _cli(capsys, "append", "r1", "--entry", entry)
+    assert (code, json.loads(out)) == (0, stored)
+    (again,) = _found(ledger.DEFAULT_ROOT, overlapping="src/app.py:4")[1:]
+    assert again["anchor_state"] == "unchanged"
+
+    outside = _candidate(ledger.DEFAULT_ROOT, location="../../src/app.py:4")
+    assert outside["location"] == "../../src/app.py:4"
+
+
 # ── building an entry ────────────────────────────────────────────────────────
 @pytest.mark.parametrize(
     ("entry", "message"),
@@ -721,10 +746,10 @@ def test_query_reports_whether_each_recorded_read_still_holds(tmp_path):
     ledger.append(runs, "r1", {"kind": "intent", "location": "src/app.py:1", "scope": "auth"})
     cid = _candidate(runs)["cid"]
     _verdict(runs, cid, status="unverified", evidence=["src/gone.py:1"])
-    states = [e["anchor_state"] for e in _found(runs, repo=repo)]
+    states = [e["anchor_state"] for e in _found(runs)]
     assert states == ["unchanged", "unchanged", "unfingerprinted"]
     (repo / "src" / "app.py").write_text(SOURCE.replace("run(q)", "run(clean(q))"), "utf-8")
-    states = [e["anchor_state"] for e in _found(runs, repo=repo)]
+    states = [e["anchor_state"] for e in _found(runs)]
     assert states == ["unchanged", "changed", "unfingerprinted"]
 
 

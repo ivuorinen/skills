@@ -16,8 +16,9 @@ Entry kinds:
                [, steps, evidence,     it was judged at
                finding_id, reason]
 
-Every location and evidence anchor is `path:START-END` and is fingerprinted
-when its source can be read. The checks below run under the store lock, which
+Every location and evidence anchor is `path:START-END`, with the path taken from the
+project whose `docs/audit/` holds the runs, and is fingerprinted when its source can be
+read there. The checks below run under the store lock, which
 covers the read, the check and the append:
 
     - a candidate's tier only rises (V1 < V2 < V3);
@@ -392,14 +393,10 @@ def _make_room(path: Path, entry: dict[str, Any]) -> None:
             f.write(newline)
 
 
-def append(root: Path, run_id: str, entry: object, repo: Path | None = None) -> dict[str, Any]:
-    """Check `entry` against the run so far, append it, and return it as stored.
-
-    `repo` is what anchors are resolved against; it defaults to the repository
-    holding `root`.
-    """
+def append(root: Path, run_id: str, entry: object) -> dict[str, Any]:
+    """Check `entry` against the run so far, append it, and return it as stored."""
     path = ledger_file(root, run_id)
-    base = repo or findings.repo_of(root)
+    base = findings.project_of(root)
     built = _built(entry, lambda refs: findings.anchor_refs(base, refs))
     if built["kind"] == "candidate":
         site = findings.parse_ref(built["location"])[0]
@@ -444,7 +441,6 @@ def query(
     overlapping: str = "",
     offset: int = 0,
     limit: int = PAGE,
-    repo: Path | None = None,
 ) -> dict[str, Any]:
     """The run's entries, filtered, each with its `anchor_state`: `limit` from `offset` on.
 
@@ -460,7 +456,7 @@ def query(
             "offset must be 0 or more and limit 1 or more. "
             f"Received: offset {offset}, limit {limit}"
         )
-    repo = repo or findings.repo_of(root)
+    repo = findings.project_of(root)
     site = findings.location_site(overlapping, repo) if overlapping else None
     if overlapping and site is None:
         raise LedgerError(

@@ -1435,7 +1435,7 @@ def _ledger_fenced(payload: str) -> str:
 def _ledger_append(args: dict) -> str:
     root = _project_root(args)
     entry = {k: v for k, v in args.items() if k not in ("project_dir", "run_id")}
-    stored = ledger.append(root / ledger.DEFAULT_ROOT, args["run_id"], entry, repo=root)
+    stored = ledger.append(root / ledger.DEFAULT_ROOT, args["run_id"], entry)
     # The caller's own entry, redacted and with its anchors' fingerprints, so it
     # sees the cid and which anchors could not be read.
     return _code_warning(root) + _compact(stored)
@@ -1480,7 +1480,7 @@ def _ledger_query(args: dict) -> str:
                 "or leave summary unset"
             )
         return _ledger_fenced(_compact(ledger.summary(runs, args["run_id"])))
-    return _ledger_fenced(_compact(ledger.query(runs, args["run_id"], **filters, repo=root)))
+    return _ledger_fenced(_compact(ledger.query(runs, args["run_id"], **filters)))
 
 
 # ── task tracking (one list per git dir; `task_store.py` holds the state) ────

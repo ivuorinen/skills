@@ -679,6 +679,29 @@ def test_verified_without_a_fingerprinted_anchor_is_refused(tmp_path, kw):
     assert not list(store.glob("*/open/*.md"))
 
 
+def test_a_finding_rests_on_the_project_that_holds_its_store(tmp_path):
+    """A project inside a larger repository. The store read its anchors from the top of the
+    repository, so a file outside the project, or one of the same name, made it `verified`."""
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "app.py").write_text("outside\n", encoding="utf-8")
+    (tmp_path / "other.py").write_text("outside\n", encoding="utf-8")
+    project = tmp_path / "packages" / "api"
+    project.mkdir(parents=True)
+    (project / "app.py").write_text("inside\n", encoding="utf-8")
+    store = project / findings.DEFAULT_ROOT
+    for anchor in ("other.py:1", "../../other.py:1"):
+        with pytest.raises(findings.FindingError, match="fingerprinted anchor"):
+            _new(store, location=anchor, refs=[anchor], verification="verified")
+    path = _new(store, location="app.py:1", verification="verified")
+    fm = findings.parse_frontmatter(path.read_text(encoding="utf-8"))[0]
+    assert fm["location_sha"] == findings.location_fingerprint(project, "app.py:1")
+    assert [row["state"] for row in findings.recheck_locations(store)] == ["unchanged"]
+
+    # In another place there is only the repository to go by.
+    path = _new(tmp_path / "store", location="other.py:1", verification="verified")
+    assert "location_sha: " in path.read_text(encoding="utf-8")
+
+
 def test_verified_rests_on_a_fingerprinted_location_or_ref(tmp_path):
     repo, store = _repo_with_store(tmp_path, SOURCE)
     by_location = _fm(_filed(store, verification="verified", location="src/auth.py:2-3"))
