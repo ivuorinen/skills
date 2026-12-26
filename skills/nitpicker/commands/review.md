@@ -34,7 +34,7 @@ Work through these categories in order. Skip a category only if the code under r
 ## Process
 
 1. Read ALL the code under review before writing anything. Form a mental model of the data flow.
-2. **Group a diff by symbol.** `np_context_pack` `mode: "diff"` returns each hunk with its enclosing symbol: `base: "HEAD"` for uncommitted work, a range such as `"main...HEAD"` for a branch. For uncommitted work, untracked files are not in `mode: "diff"`: list them with `git status --porcelain --untracked-files=all` and group each with `mode: "symbols"` on its path. For each changed symbol, `mode: "evidence"` with the symbol name as `goal` returns its callers. A symbol and its callers form one candidate group, and each candidate in it is verified per `_verification`.
+2. **Group a diff by symbol.** `np_context_pack` `mode: "diff"` returns each hunk with its enclosing symbol: `base: "HEAD"` for uncommitted work, a range such as `"main...HEAD"` for a branch. For uncommitted work, untracked files are not in `mode: "diff"`: list them with `git status --porcelain --untracked-files=all` and group each with `mode: "symbols"` on its path. For each changed symbol, `mode: "evidence"` with the symbol name as `goal` returns its callers. It reads the working tree: for a range, with uncommitted changes in the tree, find them with `git grep -nwF -e '<symbol>' HEAD` and read them with `git show 'HEAD:<path>'`. A symbol and its callers form one candidate group, and each candidate in it is verified per `_verification`.
 3. Trace the unhappy paths. What happens when things go wrong?
 4. Look for implicit assumptions. What does this code believe about its inputs that isn't enforced?
 5. Check the boundaries between components. Where does trust transfer happen?
