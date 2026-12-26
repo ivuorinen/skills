@@ -227,8 +227,9 @@ Severity reflects actual risk, never preference.
   formatter leaves them alone. Never put the whole copy back: someone else may
   have changed the file since. Where that exact text is no longer there, someone
   has: leave the line, and name it in the summary. After an aggregator, `git status`
-  names each other file that it changed, staged or not. Take those changes back in
-  the same way, and unstage the file. Leave a new file, and name it in the summary.
+  names each other file that it changed. Where it only changed the text and staged
+  nothing, take that back in the same way. Leave a file that it staged, deleted or
+  added as it is, and name it in the summary.
 
   A file that no row handles is written to `.editorconfig`. If an aggregator
   that did not run could have formatted it, name its entry in the summary.
