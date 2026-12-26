@@ -724,6 +724,24 @@ def test_a_verdict_counts_for_the_tier_it_was_given_at(tmp_path, status):
     assert ledger.summary(runs, "r1")["v3_refutations"] == [cid]
 
 
+def test_a_verdict_sent_again_does_not_undo_the_one_that_replaced_it(tmp_path):
+    """Its sender missed the answer and does not know that somebody judged it since."""
+    _, runs = _repo(tmp_path)
+    cid = _candidate(runs)["cid"]
+    refuted = {"status": "refuted", "steps": {"4": "pass"}, "evidence": ["src/app.py:2"]}
+    _verdict(runs, cid, **refuted)
+    _candidate(runs)
+    _verdict(runs, _candidate(runs, location="src/app.py:3")["cid"], status="unverified")
+    _verdict(runs, cid, **refuted)
+    assert ledger.summary(runs, "r1")["by_status"]["refuted"] == 1
+    _verdict(runs, cid, status="verified", evidence=["src/app.py:4"])
+    with pytest.raises(ledger.LedgerError, match="a later one has replaced it"):
+        _verdict(runs, cid, **refuted)
+    assert ledger.summary(runs, "r1")["by_status"]["verified"] == 1
+    _verdict(runs, cid, **refuted, reason="the later one read the guard as optional")
+    assert ledger.summary(runs, "r1")["by_status"]["refuted"] == 1
+
+
 # ── query and summary ────────────────────────────────────────────────────────
 def test_query_filters_by_kind_status_and_overlapping_range(tmp_path):
     _, runs = _repo(tmp_path)

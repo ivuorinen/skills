@@ -23,6 +23,7 @@ covers the read, the check and the append:
 
     - a candidate's tier only rises (V1 < V2 < V3);
     - a verdict judges its candidate at the tier it has now;
+    - a verdict that a later one has replaced is not taken again as it was;
     - `verified` needs a fingerprinted evidence anchor;
     - `refuted` at V3 needs a fingerprinted contradicting anchor, and step 4
       recorded as `pass` or `infeasible: <reason>`;
@@ -30,7 +31,8 @@ covers the read, the check and the append:
 
 They check an entry's shape, not its reasoning: a verdict that cites the right
 anchors for the wrong reason passes. Every read holds the stored lines to the same
-checks, so a ledger with a line that `append` would refuse is an error and no answer.
+checks, but for the repeated verdict, so a ledger with a line that fails one is an error
+and no answer.
 
 A verdict counts for the tier it was given at. A candidate that has risen since is an
 open hypothesis again, until it is judged at the new tier.
@@ -302,6 +304,22 @@ def _check_verdict(entry: dict[str, Any], tier: str | None) -> None:
         )
 
 
+def _check_resent(entry: dict[str, Any], held: list[dict[str, Any]]) -> None:
+    """Refuse a verdict that is in the run already, where a later one has replaced it.
+
+    Whoever missed the answer to an append sends it again, and it would undo what somebody
+    has judged since.
+    """
+    if entry["kind"] != "verdict":
+        return
+    given = [e for e in held if e["kind"] == "verdict" and e["cid"] == entry["cid"]]
+    if entry in given and entry != given[-1]:
+        raise LedgerError(
+            f"this verdict on candidate {entry['cid']} is in the run, and a later one has "
+            "replaced it: query them, and if yours still stands, say in `reason` why"
+        )
+
+
 # ── storage ──────────────────────────────────────────────────────────────────
 def _opener(name: str, flags: int) -> int:
     return os.open(name, flags | findings._O_NOFOLLOW | findings._O_NONBLOCK)
@@ -402,7 +420,9 @@ def append(root: Path, run_id: str, entry: object) -> dict[str, Any]:
         site = findings.parse_ref(built["location"])[0]
         built["cid"] = candidate_id(built["lens"], site, built["class"], base)
     with findings.store_lock(root):
-        _check(built, _tiers(_read(root, path)))
+        held = _read(root, path)
+        _check(built, _tiers(held))
+        _check_resent(built, held)
         _make_room(path, built)
         findings.append_jsonl(root, path, built)
     findings.ensure_store_gitattributes(root, _GITATTRIBUTES_BODY)
