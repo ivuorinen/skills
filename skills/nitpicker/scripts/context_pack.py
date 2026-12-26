@@ -1166,6 +1166,18 @@ def _terms(goal: str) -> set[str]:
     return {w.lower() for w in _WORD.findall(goal)} - stop
 
 
+def _named(goal: str) -> dict[str, re.Pattern[str]]:
+    """A goal that is one identifier and gives no term, as the whole word it is, else {}.
+
+    `f`, `id` and `find` are names too, and a command asks for the callers of a symbol by
+    its name. As part of a line such a name would match nearly everywhere.
+    """
+    name = goal.strip()
+    if _terms(goal) or not name.replace("$", "_").isidentifier():
+        return {}
+    return {name: re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")}
+
+
 def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int) -> None:
     """Level C: the smallest ranges matching the goal's terms, packed to the budget.
 
@@ -1174,8 +1186,8 @@ def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int)
     judged. Packing stops at the budget and records how many candidates were
     left behind — a truncated pack that says nothing reads like a thorough one.
     """
-    terms = _terms(goal)
-    if not terms:
+    terms, named = _terms(goal), _named(goal)
+    if not terms and not named:
         raise PackError("goal contains no searchable term; state what is being looked for")
     found: list[Candidate] = []
     unreadable = 0
@@ -1186,7 +1198,7 @@ def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int)
             oversize += too_big
             unreadable += not too_big
             continue
-        found.extend(_file_candidates(root, path, source, terms))
+        found.extend(_file_candidates(root, path, source, terms, named))
     found.sort(key=lambda c: (-c.score, c.path, c.start))
     packed, spent = _pack_to_budget(found, budget)
     pack.candidates = [asdict(c) for c in packed]
@@ -1200,7 +1212,7 @@ def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int)
         "files_oversize": oversize,
         "max_read_bytes": MAX_READ_BYTES,
         "candidates_over_budget": len(found) - len(packed),
-        "terms": sorted(terms),
+        "terms": sorted(terms | set(named)),
         "reason": (
             "no goal term matched, the candidate did not fit the token budget, "
             "or the file exceeded max_read_bytes and was not searched"
@@ -1208,10 +1220,13 @@ def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int)
     }
 
 
-def _file_candidates(root: Path, path: Path, source: str, terms: set[str]) -> list[Candidate]:
+def _file_candidates(
+    root: Path, path: Path, source: str, terms: set[str], named: dict[str, re.Pattern[str]]
+) -> list[Candidate]:
     """Matching ranges in one file, one per matched line, snapped to enclosing symbols.
 
-    A line matches on a goal TERM, on a CONSTRUCT the goal named, or on both.
+    A line matches on a goal TERM, on a CONSTRUCT the goal named, or on both; for a goal
+    that is one name without a term (`_named`), on that name.
     Construct matching runs against the raw line rather than the lowercased copy
     the term scan uses: `as User` is distinguished from `as user` by case, and
     lowercasing first would have made the cast pattern match a variable called
@@ -1220,7 +1235,7 @@ def _file_candidates(root: Path, path: Path, source: str, terms: set[str]) -> li
     lines = _lines(source)
     offsets = _offsets(lines)
     outline = symbols_of(path, source)
-    constructs = _active_constructs(terms, _language(path))
+    constructs = [*_active_constructs(terms, _language(path)), *named.items()]
     # Once per file, not per matched line: `relative_to` was over half of a
     # 40k-match file's time once the merge stopped dominating (perf-52fa0982).
     relative = path.relative_to(root).as_posix()
