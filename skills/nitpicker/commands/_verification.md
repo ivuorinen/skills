@@ -64,8 +64,8 @@ The tier comes from the worst plausible severity at discovery. It rises and
 never falls; the ledger refuses a downgrade. A verdict counts for the tier it
 was given at: after a rise, do the steps the new tier adds and append the
 verdict again, or the candidate is reported as an open hypothesis. A verdict
-refused for its tier means another lens raised the candidate meanwhile: do the
-same, and never only change the `tier` in the entry.
+refused for its tier means that the candidate was raised meanwhile: do the same,
+and never only change the `tier` in the entry.
 
 | Tier | Assigned when | Steps | Evidence ceiling | `budget_tokens` start |
 | --- | --- | --- | --- | --- |
@@ -105,8 +105,13 @@ each `evidence` call; running out of it ends the candidate `unverified`, never
 
 - `verified` → append the verdict first. A refusal names work that is still to
   do, and nothing is filed as verified before the ledger takes it. Then the store,
-  `verification: verified`, the verdict's evidence as `location` and `refs`, and
-  the verdict once more with the returned id as `finding_id`.
+  `verification: verified`, the verdict's evidence as `location` and `refs`. Then
+  the same verdict once more, with the returned id as `finding_id`: it is refused
+  when the tier, the verdict or the cited source changed in between.
+- **A filed finding follows its verdict.** When that second append is refused, or
+  the candidate's tier rises later, set `verification: unverified` in the
+  finding's file and refresh the index, then judge again. A new `verified` verdict
+  sets it back; a `refuted` one resolves the finding as `invalid`.
 - `unverified` and blocked by state outside the repository (a deployed
   configuration, a production setting) → the store, `verification:
   unverified`, with the exact check the owner runs in `## Fix`.
