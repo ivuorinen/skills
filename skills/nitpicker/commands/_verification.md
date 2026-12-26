@@ -108,12 +108,13 @@ each `evidence` call; running out of it ends the candidate `unverified`, never
   `verification: verified`, the verdict's evidence as `location` and `refs`. Then
   the same verdict once more, with the returned id as `finding_id`: it is refused
   when the tier, the verdict or the cited source changed in between.
-- **A filed finding follows its verdict.** When that second append is refused, or
-  the candidate's tier rises later, set `verification: unverified` in the
-  finding's file and refresh the index, then judge again. A new `verified` verdict
-  sets it back; a `refuted` one resolves the finding as `invalid`. Look at the
-  finding first: when it no longer reads `unverified`, somebody has judged it
-  since, and it stays as it is.
+- **A filed finding follows its verdict.** When that second append is refused, and
+  before you raise the tier of a candidate whose verdict has a `finding_id`, set
+  `verification: unverified` in the finding's file and refresh the index. Then
+  judge again. A new `verified` verdict sets it back; a `refuted` one resolves the
+  finding as `invalid`. Look at the finding first: when it no longer reads
+  `unverified`, somebody has judged it since. Leave it as it is, and name it in
+  the summary with both verdicts.
 - `unverified` and blocked by state outside the repository (a deployed
   configuration, a production setting) → the store, `verification:
   unverified`, with the exact check the owner runs in `## Fix`.
@@ -123,7 +124,9 @@ each `evidence` call; running out of it ends the candidate `unverified`, never
 ## Summary
 
 The run summary carries the ledger summary: counts by status, the `cid` of
-every V3 refutation, and the open hypotheses. A refusal is never a failed
+every V3 refutation, and the open hypotheses. Those counts do not look at the
+source, so query `status: refuted` first: a refutation that is `changed` or
+`missing` now is judged again, or reported as open. A refusal is never a failed
 append: do the step the refusal names and append again. Only an append that
 fails for another reason (a lock, an I/O error, a ledger with a line that has to
 be repaired) makes the summary say "ledger incomplete"; filing continues,
