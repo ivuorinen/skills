@@ -20,8 +20,10 @@ not a tool fault; an accepted entry proves only its shape.
 prints, never made up: two runs that start in one minute would otherwise share a
 ledger. One agent writes to a run and files its findings: the one that runs the
 command. What a subagent returns is a candidate at most, and that agent verifies
-it. Under the `inline` modifier nothing is written; each verdict's status, steps
-and anchors go in the response instead.
+it. Nobody else works in the checkout meanwhile: the checks below see cited source
+that changed, not source that changed and changed back. Where somebody does, the
+summary says so. Under the `inline` modifier nothing is written; each verdict's
+status, steps and anchors go in the response instead.
 
 ## Step 0 — project intent, once per run
 
@@ -113,16 +115,17 @@ each `evidence` call; running out of it ends the candidate `unverified`, never
   the same verdict once more, with the returned id as `finding_id`: it is refused
   when the tier, the verdict or the cited source changed in between.
 - **A filed finding follows its verdict.** When that second append is refused or
-  fails, and before you raise the tier of a candidate with a `finding_id` in any
-  of its verdicts, not only the last, set `verification: unverified` in the
-  finding's file and refresh the index. Then judge again, with that `finding_id` in
-  the verdict, and look at the finding before you act on the result. When it no
-  longer reads `unverified`, another session has judged it since: leave it as it
-  is, and name it in the summary with both verdicts. Otherwise, on `verified`, file
-  it again as above, with `findings.py new --force` and the same auditor, area and
-  title: that takes the new anchors, which a label changed back by hand does not.
-  On `refuted`, resolve it as `fixed` when the defect was there and is gone, as
-  `invalid` when it never was.
+  fails, and before you judge a candidate again or raise its tier while a finding
+  that any of its verdicts names, not only the last, is open, set
+  `verification: unverified` in the finding's file and refresh the index. Then
+  judge again, with that `finding_id` in the verdict, and look at the finding
+  before you act on the result. When it no longer reads `unverified`, another
+  session has judged it since: leave it as it is, and name it in the summary with
+  both verdicts. Otherwise, on `verified`, file it again as above, with
+  `findings.py new --force` and the same auditor, area and title: that takes the
+  new anchors, which a label changed back by hand does not. On `refuted`, resolve
+  it as `fixed` when the defect was there and is gone, as `invalid` when it never
+  was.
 - `unverified` and blocked by state outside the repository (a deployed
   configuration, a production setting) → the store, `verification:
   unverified`, with the exact check the owner runs in `## Fix`.
