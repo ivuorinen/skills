@@ -97,7 +97,7 @@ Two fields carry platform differences as *values*, never as missing keys, so no 
 **Evaluate all three sections in Step 3, not just `threads`.** Notices in `review_bodies`/`summary_comments` are the ones historically missed. They carry no `path`, `diff_hunk`, or `thread_id`, so the thread lifecycle does not apply to them directly — use this one instead:
 
 - **Scope.** A non-thread notice justifies edits only to the `file:path` (and line) it **names in its own body text** — outside-diff-range comments always cite one. If a notice names no file, or names something outside the PR's changed set, it is out of band: record it in the summary and do not act on it. Purely informational notices (a rate-limit note, a "no actionable comments" summary) drive the loop's control flow (see the CodeRabbit loop), not a code edit.
-- **Evaluate.** With no `diff_hunk`, open the cited `file:line` and confirm the flagged code still exists and the point is technically valid, exactly as Step 3 does for a thread. Assign the same verdict — Implement / Pushed Back / Skipped.
+- **Evaluate.** With no `diff_hunk`, open the cited `file:line` and confirm the flagged code still exists and the point is technically valid, exactly as Step 3 does for a thread. Assign the same verdict — Implement / Pushed Back / Skipped / Unverified.
 - **Reply.** There is no thread to reply to or resolve. Post the reply as a PR-level comment (see the Step 6 table), quoting which notice it answers. Thread resolution applies to inline threads only — never attempt to "resolve" a review body or summary.
 
 Only fall back to raw API calls when the bundled fetcher cannot run at all (no Python 3.11+, or a platform it refuses). The endpoints it wraps, should you need them:
@@ -137,8 +137,9 @@ Every comment is a candidate, whether a person, a bot or a model wrote it. Load 
    - **Implement** — the defect is `verified` from source and the flagged code still exists
    - **Pushed Back** — suggestion is technically incorrect, conflicts with established decisions, or would change intended behaviour; state the concrete reason. A change to intended behaviour the owner may still want is raised as an `Owner decision:` instead
    - **Skipped** — flagged code no longer exists in its original form
+   - **Unverified** — the flagged code still exists, and the source neither shows the defect nor disproves it, as when it depends on a deployed configuration; name the exact check that would decide it
 
-Do not implement without evaluating first. Do not assign Pushed Back without technical reasoning. Do not assign Skipped without confirming the code is actually gone.
+Do not implement without evaluating first. Do not assign Pushed Back without technical reasoning. Do not assign Skipped without confirming the code is actually gone. Do not assign Unverified where reading more of the source would decide it.
 
 ### Step 4 — Implement one comment at a time
 
@@ -157,6 +158,7 @@ After each verdict, draft the reply text locally:
 - **Implemented**: one sentence describing what changed and where, including any similar instances fixed in the codebase scan.
 - **Pushed Back**: the concrete technical reason the suggestion was not applied, and what the existing approach does instead.
 - **Skipped**: confirm the flagged code no longer exists and note where/when it was removed if known.
+- **Unverified**: what the source does not settle, and the check that would.
 
 Hold all drafts until Step 6.
 
@@ -168,6 +170,7 @@ After all comments are processed, emit a summary including the drafted reply for
 Implemented:   N
 Pushed Back:   N
 Skipped:       N
+Unverified:    N
 
 Drafted replies:
   <comment_id or thread_id> — <one-line preview of reply>
@@ -189,9 +192,9 @@ This menu overrides autonomous/goal mode — never commit, push, or post without
 
 - **Leave it** or **Commit only**: apply the commit if chosen; do not push; do not post replies. Inform the user: "Replies not posted — push the branch first so the reviewer can see the changes."
 - **Commit and push**: stage only the files changed by the review fixes; write the commit message using the convention confirmed in Step 1; never use `--no-verify`; push to the current branch's remote tracking branch (never directly to `main` or `master`). If the push fails, stop, report the error, and do not post any replies — ask the user to resolve the failure and re-run this step. After the push succeeds, ask: **"Post replies to the PR now? (y/n)"**
-- **Autopilot**: the same commit + push as option 3, then **post every drafted reply and resolve each handled thread without the interim `(y/n)` prompt** — the choice of option 4 IS that authorization. Resolution depends on the platform, and on GitHub also on the transport: GitLab and Bitbucket both resolve over REST (see the Step 6 table), while **GitHub** thread resolution is GraphQL-only — so a GitHub run whose `transport` is `gh-rest` or `token-rest` posts its replies and reports those threads as unresolved-by-transport rather than claiming a resolve it cannot perform. Never skip a resolve the platform does support. Same guards hold: stage only review-fix files, never `--no-verify`, never push to `main`/`master`, and if the push fails, stop and post nothing. After the push and replies, if a reviewer will re-review (see the CodeRabbit loop below), that one choice authorizes **every** iteration of it — drive the PR to clean/approved, then report. This is full automation, not a licence to skip verification: each fix still gets its own check cycle (Step 4), and a blocked or failing state stops the loop and reports rather than force-proceeding.
+- **Autopilot**: the same commit + push as option 3, then **post every drafted reply and resolve each handled thread, except an Unverified one, without the interim `(y/n)` prompt** — the choice of option 4 IS that authorization. Resolution depends on the platform, and on GitHub also on the transport: GitLab and Bitbucket both resolve over REST (see the Step 6 table), while **GitHub** thread resolution is GraphQL-only — so a GitHub run whose `transport` is `gh-rest` or `token-rest` posts its replies and reports those threads as unresolved-by-transport rather than claiming a resolve it cannot perform. Never skip a resolve the platform does support. Same guards hold: stage only review-fix files, never `--no-verify`, never push to `main`/`master`, and if the push fails, stop and post nothing. After the push and replies, if a reviewer will re-review (see the CodeRabbit loop below), that one choice authorizes **every** iteration of it — drive the PR to clean/approved, then report. This is full automation, not a licence to skip verification: each fix still gets its own check cycle (Step 4), and a blocked or failing state stops the loop and reports rather than force-proceeding.
 
-**If there are no Implemented verdicts** (only Pushed Back and Skipped — no code changed): ask `Post replies now? (y/n)` and post immediately on confirmation — no push is needed.
+**If there are no Implemented verdicts** (no code changed): ask `Post replies now? (y/n)` and post immediately on confirmation — no push is needed.
 
 **Posting replies and resolving threads.** This is the one part of the flow that is genuinely per-platform — the fetchers normalise reading, not writing. Use the credential the fetch used (`transport` in the Step 2 output names it) and keep to one method for the whole run:
 
@@ -201,7 +204,7 @@ This menu overrides autonomous/goal mode — never commit, push, or post without
 | GitLab | `POST /api/v4/projects/{enc}/merge_requests/{iid}/discussions/{thread_id}/notes` with `body` | `POST /api/v4/projects/{enc}/merge_requests/{iid}/notes` | `PUT /api/v4/projects/{enc}/merge_requests/{iid}/discussions/{thread_id}` with `resolved=true` |
 | Bitbucket | `POST /2.0/repositories/{ws}/{repo}/pullrequests/{n}/comments` with `{"content": {"raw": "<reply>"}, "parent": {"id": <thread_id>}}` | the same endpoint without `parent` | `POST .../comments/{comment_id}/resolve` |
 
-`thread_id` in every row is the value the Step 2 fetcher returned for that thread — never a comment id you assembled yourself. Thread resolution applies to inline threads only: a review body or summary comment has no thread and is answered with a PR-level reply.
+`thread_id` in every row is the value the Step 2 fetcher returned for that thread — never a comment id you assembled yourself. Thread resolution applies to inline threads only: a review body or summary comment has no thread and is answered with a PR-level reply. An **Unverified** thread is answered and never resolved: it stays open until its check is done.
 
 ## CodeRabbit review loop
 
@@ -234,7 +237,7 @@ Loop rules:
 - **Post `@coderabbitai review` only when no automatic review will come** — a rate-limited account (after its window) or one whose auto-reviews are paused, ignored, or disabled. When auto-review is active, polling is enough and a manual trigger wastes a review.
 - **Confirm the review saw your fix before declaring clean.** A `Review finished` acknowledgement, or a `No actionable comments` on a review whose commit range predates your latest push, has **not** seen the fix — keep waiting. `Review finished` is an ack that the command was received, never a result.
 - **Bound each wait, and bound the whole loop.** Size each wait to the stated rate-limit window or a short poll interval; never spin faster than the reviewer can respond. The loop ends normally on clean-or-approved — but also set an overall wall-clock deadline (and treat repeated no-progress cycles the same way): if CodeRabbit stays unavailable or never returns a clean/approved pass by then, stop and report the still-open findings to the user as **unresolved** — never as clean, never abandoned silently. A window that keeps being re-issued because another PR took the slot is a no-progress cycle: it can repeat indefinitely, so the deadline is what ends it.
-- **A re-raised finding you already Pushed Back is set aside, not the whole pass.** If CodeRabbit repeats a comment you evaluated and declined with a technical reason, mark only that finding handled and restate the pushback once for the user — but keep processing every other finding in the same batch normally. A pass counts as clean only when nothing remains but re-raised pushbacks. The loop drives to *resolved*, not to *CodeRabbit always wins*.
+- **A re-raised finding you already Pushed Back or left Unverified is set aside, not the whole pass.** If CodeRabbit repeats a comment you evaluated and declined with a technical reason, or answered with the check that would decide it, mark only that finding handled and restate the answer once for the user — but keep processing every other finding in the same batch normally. A pass counts as clean only when nothing remains but such repeats; the report names each Unverified one with its check. The loop drives to *resolved*, not to *CodeRabbit always wins*.
 
 ## Fix strategy
 
