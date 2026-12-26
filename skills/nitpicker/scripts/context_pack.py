@@ -1166,16 +1166,31 @@ def _terms(goal: str) -> set[str]:
     return {w.lower() for w in _WORD.findall(goal)} - stop
 
 
-def _named(goal: str) -> dict[str, re.Pattern[str]]:
-    """A goal that is one identifier and gives no term, as the whole word it is, else {}.
+def _is_name(text: str) -> bool:
+    """True when `text` is one identifier; `$` is part of a name in JavaScript."""
+    return text.replace("$", "_").isidentifier()
+
+
+def _named(goal: str) -> str:
+    """The identifier that a goal is, when it gives no term, else "".
 
     `f`, `id` and `find` are names too, and a command asks for the callers of a symbol by
     its name. As part of a line such a name would match nearly everywhere.
     """
     name = goal.strip()
-    if _terms(goal) or not name.replace("$", "_").isidentifier():
-        return {}
-    return {name: re.compile(rf"(?<![\w$]){re.escape(name)}(?![\w$])")}
+    return name if _is_name(name) and not _terms(goal) else ""
+
+
+def _has_name(line: str, name: str) -> bool:
+    """True when `line` holds `name` as a whole identifier.
+
+    `\\w` leaves out the combining marks that go on with one.
+    """
+    padded = f" {line} "
+    return any(
+        not _is_name("_" + padded[m.start() - 1]) and not _is_name("_" + padded[m.end()])
+        for m in re.finditer(re.escape(name), padded)
+    )
 
 
 def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int) -> None:
@@ -1212,7 +1227,7 @@ def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int)
         "files_oversize": oversize,
         "max_read_bytes": MAX_READ_BYTES,
         "candidates_over_budget": len(found) - len(packed),
-        "terms": sorted(terms | set(named)),
+        "terms": sorted(terms) or [named],
         "reason": (
             "no goal term matched, the candidate did not fit the token budget, "
             "or the file exceeded max_read_bytes and was not searched"
@@ -1221,7 +1236,7 @@ def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int)
 
 
 def _file_candidates(
-    root: Path, path: Path, source: str, terms: set[str], named: dict[str, re.Pattern[str]]
+    root: Path, path: Path, source: str, terms: set[str], named: str
 ) -> list[Candidate]:
     """Matching ranges in one file, one per matched line, snapped to enclosing symbols.
 
@@ -1235,7 +1250,7 @@ def _file_candidates(
     lines = _lines(source)
     offsets = _offsets(lines)
     outline = symbols_of(path, source)
-    constructs = [*_active_constructs(terms, _language(path)), *named.items()]
+    constructs = _active_constructs(terms, _language(path))
     # Once per file, not per matched line: `relative_to` was over half of a
     # 40k-match file's time once the merge stopped dominating (perf-52fa0982).
     relative = path.relative_to(root).as_posix()
@@ -1245,6 +1260,8 @@ def _file_candidates(
         matched = tuple(sorted(t for t in terms if t in lowered)) + tuple(
             sorted(name for name, pattern in constructs if pattern.search(line))
         )
+        if named and _has_name(line, named):
+            matched = (named,)
         if not matched:
             continue
         symbol = _enclosing(outline, index)
