@@ -1166,9 +1166,14 @@ def _terms(goal: str) -> set[str]:
     return {w.lower() for w in _WORD.findall(goal)} - stop
 
 
+# What JavaScript has in a name besides what every Python has: `$` anywhere, and two joiners
+# after its first character, where a digit can stand too.
+_NAME_PARTS = str.maketrans({"$": "_", "\u200c": "0", "\u200d": "0"})
+
+
 def _is_name(text: str) -> bool:
-    """True when `text` is one identifier; `$` is part of a name in JavaScript."""
-    return text.replace("$", "_").isidentifier()
+    """True when `text` is one identifier, in Python or in JavaScript."""
+    return text.translate(_NAME_PARTS).isidentifier()
 
 
 def _named(goal: str) -> str:
