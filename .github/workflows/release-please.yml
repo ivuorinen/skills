@@ -104,7 +104,7 @@ jobs:
       - name: Install mise and the pinned tools
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          version: 2026.12.6
+          version: 2026.12.15
           # This job holds `contents: write`; a restored tool cache is input it would trust.
           cache: false
 

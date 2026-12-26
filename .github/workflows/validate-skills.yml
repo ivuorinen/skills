@@ -51,7 +51,7 @@ jobs:
         # and Renovate's mise manager can move the pins.
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          version: 2026.12.6
+          version: 2026.12.15
 
       - name: Run the repository gate
         # ONE invocation, deliberately: .mise/tasks/check is the single
