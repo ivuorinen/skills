@@ -844,6 +844,30 @@ def test_a_verdict_sent_again_takes_no_fingerprint_of_what_nobody_has_read(tmp_p
     assert states() == ["changed", "changed", "unchanged", "unchanged"]
 
 
+def test_a_verdict_is_linked_to_its_finding_only_while_it_stands(tmp_path):
+    """The finding is filed between the two appends, and it took the source as it was then.
+
+    Its id says nothing new of the candidate, so it is no way around what is asked of a
+    verdict sent again.
+    """
+    repo, runs = _repo(tmp_path)
+    cid = _candidate(runs)["cid"]
+    judged = {"status": "verified", "evidence": ["src/app.py:4"]}
+    first = _verdict(runs, cid, **judged)
+    linked = _verdict(runs, cid, **judged, finding_id="security-1")
+    assert linked["evidence"] == first["evidence"]
+
+    source = repo / "src" / "app.py"
+    source.write_text(SOURCE.replace("run(q)", "run(clean(q))"), encoding="utf-8")
+    with pytest.raises(ledger.LedgerError, match="its source has changed since"):
+        _verdict(runs, cid, **judged, finding_id="security-2")
+    source.write_text(SOURCE, encoding="utf-8")
+    _verdict(runs, cid, status="unverified")
+    with pytest.raises(ledger.LedgerError, match="a later one has replaced it"):
+        _verdict(runs, cid, **judged, finding_id="security-1")
+    assert ledger.summary(runs, "r1")["by_status"]["unverified"] == 1
+
+
 # ── query and summary ────────────────────────────────────────────────────────
 def test_query_filters_by_kind_status_and_overlapping_range(tmp_path):
     _, runs = _repo(tmp_path)
