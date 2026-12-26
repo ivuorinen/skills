@@ -809,6 +809,31 @@ def test_a_verdict_sent_again_does_not_undo_the_one_that_replaced_it(tmp_path):
     assert ledger.summary(runs, "r1")["by_status"]["refuted"] == 1
 
 
+def test_a_verdict_sent_again_takes_no_fingerprint_of_what_nobody_has_read(tmp_path):
+    """`unchanged` spares a reader the source. Of a line that changed after the verdict, only
+    a sender who has read it again can have the ledger say that."""
+    repo, runs = _repo(tmp_path)
+    source = repo / "src" / "app.py"
+    cid = _candidate(runs)["cid"]
+    judged = {"status": "verified", "evidence": ["src/app.py:4"]}
+
+    def states() -> list[str]:
+        return [e["anchor_state"] for e in _found(runs, kind="verdict")]
+
+    _verdict(runs, cid, **judged)
+    source.write_text(SOURCE + "\n\ndef other():\n    pass\n", encoding="utf-8")
+    _verdict(runs, cid, **judged)
+    assert states() == ["unchanged", "unchanged"]
+
+    source.write_text(SOURCE.replace("run(q)", "run(clean(q))"), encoding="utf-8")
+    with pytest.raises(ledger.LedgerError, match="its source has changed since"):
+        _verdict(runs, cid, **judged)
+    assert states() == ["changed", "changed"]
+    for _ in range(2):  # this one can be sent again as well
+        _verdict(runs, cid, **judged, reason="read again: clean() only trims")
+    assert states() == ["changed", "changed", "unchanged", "unchanged"]
+
+
 # ── query and summary ────────────────────────────────────────────────────────
 def test_query_filters_by_kind_status_and_overlapping_range(tmp_path):
     _, runs = _repo(tmp_path)

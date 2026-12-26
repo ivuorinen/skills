@@ -1399,8 +1399,8 @@ def _ledger_fenced(payload: str) -> str:
     "result carries its derived `cid`) or a `verdict` (cid, status, tier, and optionally "
     "steps, evidence, finding_id, reason). Anchors are path:START-END and are "
     "fingerprinted. Refused: a candidate's tier below the one it already holds; a "
-    "verdict at another tier than its candidate's current one, or one that a later "
-    "verdict has replaced, sent again as it was; 'verified' without a "
+    "verdict at another tier than its candidate's current one, or one sent again as it "
+    "was after a later verdict replaced it or its source changed; 'verified' without a "
     "fingerprinted evidence anchor; a V3 'refuted' without one, or without step 4 "
     "recorded as 'pass' or 'infeasible: <reason>'.",
     {

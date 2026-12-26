@@ -23,7 +23,8 @@ covers the read, the check and the append:
 
     - a candidate's tier only rises (V1 < V2 < V3);
     - a verdict judges its candidate at the tier it has now;
-    - a verdict that a later one has replaced is not taken again as it was;
+    - a verdict is not taken again as it was once a later one has replaced it or
+      its source has changed;
     - `verified` needs a fingerprinted evidence anchor;
     - `refuted` at V3 needs a fingerprinted contradicting anchor, and step 4
       recorded as `pass` or `infeasible: <reason>`;
@@ -313,20 +314,27 @@ def _sent(verdict: dict[str, Any]) -> dict[str, Any]:
 
 
 def _check_resent(entry: dict[str, Any], held: list[dict[str, Any]]) -> None:
-    """Refuse a verdict that is in the run already, where a later one has replaced it.
+    """Refuse a verdict that is in the run already, where it would now say more than it did.
 
-    Whoever missed the answer to an append sends it again, and it would undo what somebody
-    has judged since.
+    Whoever missed the answer to an append sends it again. It would undo what somebody has
+    judged since, and take the fingerprint of source that nobody has read since it changed.
     """
     if entry["kind"] != "verdict":
         return
-    given = [_sent(e) for e in held if e["kind"] == "verdict" and e["cid"] == entry["cid"]]
-    sent = _sent(entry)
-    if sent in given and sent != given[-1]:
-        raise LedgerError(
-            f"this verdict on candidate {entry['cid']} is in the run, and a later one has "
-            "replaced it: query them, and if yours still stands, say in `reason` why"
-        )
+    given = [e for e in held if e["kind"] == "verdict" and e["cid"] == entry["cid"]]
+    sent = [_sent(e) for e in given]
+    if _sent(entry) not in sent:
+        return
+    if _sent(entry) != sent[-1]:
+        since = "a later one has replaced it"
+    elif entry["evidence"] != given[-1]["evidence"]:
+        since = "its source has changed since"
+    else:
+        return
+    raise LedgerError(
+        f"this verdict on candidate {entry['cid']} is in the run, and {since}: query them, "
+        "read what they cite, and if yours still stands, say in `reason` why"
+    )
 
 
 # ── storage ──────────────────────────────────────────────────────────────────
