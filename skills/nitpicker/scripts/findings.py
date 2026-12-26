@@ -93,6 +93,8 @@ _AUDITOR = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
 # Frontmatter keys with a dedicated column; anything else is preserved under
 # the ledger record's "extra" object (e.g. cve:).
 _KNOWN_FM = ("id", "auditor", "severity", "category", "area", "status", "found", "resolved")
+# What filing decides, each time anew. Any other key of an open finding was added by hand.
+_FILED_FM = (*_KNOWN_FM, "location", "location_sha", "verification", "refs")
 
 # Redaction at the write choke point. _conventions.md binds every command to
 # redact credentials and personal data from finding evidence, but a convention
@@ -1786,6 +1788,22 @@ def _open_frontmatter(
     return fm
 
 
+def _over_open(path: Path, fm: dict[str, str], found: str | None) -> dict[str, str]:
+    """`fm` as it is written over the finding that is open at `path`; `fm` when none is.
+
+    It is the same defect, so it keeps the date it was found on, unless `found` gives
+    another, and every key that filing does not decide.
+    """
+    try:
+        held, _, _ = parse_finding(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return fm
+    kept = {key: value for key, value in held.items() if key not in _FILED_FM}
+    if not found and _is_date(held.get("found", "")):
+        kept["found"] = held["found"]
+    return fm | kept
+
+
 def new_finding(
     root: Path,
     auditor: str,
@@ -1884,7 +1902,7 @@ def new_finding(
         path.parent.mkdir(parents=True, exist_ok=True)
         # Durable before the ledger rewrite below drops the record, so a crash
         # cannot lose a re-opened finding from both halves (reliability-ce1b17bb).
-        _atomic_write(path, render_finding(fm, title, body))
+        _atomic_write(path, render_finding(_over_open(path, fm, found), title, body))
         if force and fid in ledger:
             # Re-opening a resolved finding: drop its ledger record only AFTER the
             # open file exists, so a crash leaves it open+ledger (which validate
@@ -2895,8 +2913,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     p_new.add_argument(
         "--force",
         action="store_true",
-        help="overwrite an existing open finding, or re-open a resolved one "
-        "(removes its resolved.jsonl record)",
+        help="overwrite an existing open finding, which keeps its date and any key added by "
+        "hand, or re-open a resolved one (removes its resolved.jsonl record)",
     )
     p_new.add_argument("title", help="one-line finding title; part of the content-hashed id")
 
