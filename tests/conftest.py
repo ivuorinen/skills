@@ -1,5 +1,6 @@
 import errno
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -15,6 +16,12 @@ if str(SCRIPTS_DIR) not in sys.path:
 TESTS_DIR = Path(__file__).parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
+
+
+# Several tests need a number that Python gives up on, and the environment can change how
+# many digits that takes or allow any. Set here for this process and for what it starts.
+sys.set_int_max_str_digits(4300)
+os.environ.pop("PYTHONINTMAXSTRDIGITS", None)
 
 
 @pytest.fixture

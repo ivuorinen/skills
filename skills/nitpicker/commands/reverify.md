@@ -95,7 +95,8 @@ Evidence, never by the stale line number — and assign exactly one:
    Non-Claude agents resolve the path relative to this skill's directory.
 
    Each row comes back `unchanged`, `changed`, `missing` (the cited file or
-   range is gone) or `unfingerprinted` (the finding recorded no location).
+   range is gone) or `unfingerprinted` (the finding cites no place, or one whose
+   source was never read).
    **`unchanged` means the cited bytes are byte-identical — nothing more.** It
    is a screen, not an adjudication: a fix landing *outside* the cited range can
    remove the defect while those bytes stay identical, which is what global

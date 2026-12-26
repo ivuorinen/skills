@@ -308,6 +308,48 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
+def _baseline(path: str) -> dict:
+    """The report at `path`, as a previous `--json` run wrote it; a UsageError for all else."""
+    held = Path(path).read_bytes()
+    # A JSONDecodeError is only one ValueError: bytes that are no UTF-8 are another, and so
+    # is a number of more than 4300 digits. The RecursionError is text nested too deep.
+    try:
+        baseline = json.loads(held.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise UsageError(f"--baseline is not valid JSON: {exc}") from exc
+    # `[]` and `null` are JSON, and a truncated redirect or the wrong file produced those.
+    if not isinstance(baseline, dict):
+        raise UsageError(
+            "--baseline must be a report object from a previous --json run. "
+            f"Received a JSON {type(baseline).__name__}."
+        )
+    _check_sets(baseline.get("sets", {}))
+    return baseline
+
+
+def _check_sets(sets: object) -> None:
+    """Refuse the `sets` of a baseline that `render_delta` could not walk.
+
+    It takes `sets[name]["totals"]["est_tokens"]` and formats the number there. Parsing says
+    nothing of either, so each level is checked here, where what fails is named at exit 2,
+    rather than in the renderer, where it was a traceback at exit 1.
+    """
+    if not isinstance(sets, dict) or not all(
+        isinstance(block, dict) and isinstance(block.get("totals", {}), dict)
+        for block in sets.values()
+    ):
+        raise UsageError(
+            "--baseline 'sets' must map each set name to a block with a "
+            "'totals' object, as a previous --json run writes it."
+        )
+    counts = [block.get("totals", {}).get("est_tokens", 0) for block in sets.values()]
+    if not all(type(count) is int and count >= 0 for count in counts):
+        raise UsageError(
+            "--baseline 'est_tokens' must be a whole number, 0 or more, in the 'totals' of "
+            "every set, as a previous --json run writes it."
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. Report to stdout, diagnostics to stderr."""
     args = _parser().parse_args(argv)
@@ -323,42 +365,13 @@ def main(argv: list[str] | None = None) -> int:
         # through to the plain report. A caller watching the delta for a
         # regression would read that as "no change".
         if args.baseline is not None:
-            baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-            # Parsing is not enough: `[]`, `null`, `123` and a bare string are all
-            # valid JSON, and every one of them reaches `render_delta` as
-            # something without `.get`. A truncated redirect or the wrong file
-            # produced exactly those, and the reporting command answered with an
-            # AttributeError.
-            if not isinstance(baseline, dict):
-                raise UsageError(
-                    "--baseline must be a report object from a previous --json run. "
-                    f"Received a JSON {type(baseline).__name__}."
-                )
-            # The top-level check is not enough either. `render_delta` walks
-            # `sets[name]["totals"]["est_tokens"]`, so every level it dereferences
-            # has to be a mapping: `{"sets": []}` clears the check above and then
-            # calls `.get` on a list. Each level is validated here, where the
-            # failure is a named usage error at exit 2, rather than reaching the
-            # renderer as an AttributeError at exit 1.
-            sets = baseline.get("sets", {})
-            if not isinstance(sets, dict) or not all(
-                isinstance(block, dict) and isinstance(block.get("totals", {}), dict)
-                for block in sets.values()
-            ):
-                raise UsageError(
-                    "--baseline 'sets' must map each set name to a block with a "
-                    "'totals' object, as a previous --json run writes it."
-                )
-            render_delta(data, baseline)
+            render_delta(data, _baseline(args.baseline))
         elif args.json:
             print(json.dumps(data, separators=(",", ":")))
         else:
             render(data)
     except UsageError as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 2
-    except (json.JSONDecodeError, RecursionError) as exc:
-        print(f"Error: --baseline is not valid JSON: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:
         print(f"Error: {exc}", file=sys.stderr)

@@ -26,6 +26,7 @@ imports this.
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 
 # B406 blacklists `xml.sax` because its *parsers* are vulnerable to entity
@@ -75,6 +76,15 @@ class ExportError(Exception):
 _MAX_SARIF_LINE = 2**31 - 1
 
 
+def _line(digits: str) -> int | None:
+    """The line number `digits` give, or None for one that SARIF cannot hold.
+
+    Its length is looked at first: `int()` refuses more than 4300 digits.
+    """
+    line = int(digits) if 0 < len(digits) <= len(str(_MAX_SARIF_LINE)) else 0
+    return line if 0 < line <= _MAX_SARIF_LINE else None
+
+
 def _location(area: str) -> tuple[str, int | None]:
     """(uri, line) from an `area`, with line None unless the area names a usable one.
 
@@ -86,8 +96,7 @@ def _location(area: str) -> tuple[str, int | None]:
     match = _LOCATION_SPEC.match(area.strip())
     if not match:
         return area.strip(), None
-    line = int(match.group("start"))
-    return match.group("path"), line if 0 < line <= _MAX_SARIF_LINE else None
+    return match.group("path"), _line(match.group("start"))
 
 
 def _sarif_rule(row: dict) -> dict:
@@ -121,16 +130,13 @@ def _region(location: str) -> tuple[str, int, int | None] | None:
     match = _LOCATION_SPEC.match(location.strip())
     if not match:
         return None
-    start = int(match.group("start"))
-    end = int(match.group("end")) if match.group("end") else None
-    if not 0 < start <= _MAX_SARIF_LINE:
+    start, end = _line(match.group("start")), _line(match.group("end") or "")
+    if start is None:
         return None
-    if end is not None and not start <= end <= _MAX_SARIF_LINE:
-        end = None
-    return match.group("path"), start, end
+    return match.group("path"), start, end if end is not None and end >= start else None
 
 
-def _sarif_result(row: dict) -> dict:
+def _sarif_result(row: dict, project: str) -> dict:
     # `location` first: it is the coordinate the evidence was read at. `area`
     # is the fallback and is free text, so the URI it yields often names a
     # subsystem rather than a path — and a code-scanning consumer given an
@@ -139,6 +145,11 @@ def _sarif_result(row: dict) -> dict:
     placed = _region(row.get("location") or "")
     if placed:
         uri, start, end = placed
+        # A consumer resolves the URI from the top of the repository, and a location begins
+        # at its project. One filed before `verification` was recorded began at the top.
+        # Nothing says where the path in an `area` begins, so that one is left as given.
+        if row.get("verification"):
+            uri = posixpath.join(project, uri)
         region: dict | None = {"startLine": start}
         if end is not None:
             region["endLine"] = end
@@ -148,17 +159,22 @@ def _sarif_result(row: dict) -> dict:
     physical: dict = {"artifactLocation": {"uri": uri}}
     if region:
         physical["region"] = region
+    properties = {"status": row["status"], "auditor": row["auditor"]}
+    # Only when recorded: a finding filed before the key existed has none, and
+    # an empty string would read as a value. SARIF's `kind` stays unchanged.
+    if row.get("verification"):
+        properties["verification"] = row["verification"]
     return {
         "ruleId": row["id"],
         "level": SARIF_LEVEL.get(row["severity"], "warning"),
         "message": {"text": row["title"]},
         "locations": [{"physicalLocation": physical}],
-        "properties": {"status": row["status"], "auditor": row["auditor"]},
+        "properties": properties,
     }
 
 
-def to_sarif(rows: list[dict]) -> str:
-    """SARIF 2.1.0 for the open findings.
+def to_sarif(rows: list[dict], project: str = "") -> str:
+    """SARIF 2.1.0 for the open findings of the project at `project` in its repository.
 
     Resolved findings are excluded deliberately. SARIF describes the current
     state of the code; emitting a fixed finding would raise an alert on a defect
@@ -178,7 +194,7 @@ def to_sarif(rows: list[dict]) -> str:
                             "rules": [_sarif_rule(r) for r in live],
                         }
                     },
-                    "results": [_sarif_result(r) for r in live],
+                    "results": [_sarif_result(r, project) for r in live],
                 }
             ],
         },
@@ -273,9 +289,15 @@ def to_junit(rows: list[dict]) -> str:
     )
 
 
-def export(rows: list[dict], fmt: str) -> str:
-    """Render `rows` in `fmt`, or raise ExportError naming the supported set."""
-    renderers = {"sarif": to_sarif, "json": to_json, "junit": to_junit}
+def export(rows: list[dict], fmt: str, project: str = "") -> str:
+    """Render `rows` in `fmt`, or raise ExportError naming the supported set.
+
+    `project` is where the findings' project lies in its repository, "" for at its top. Only
+    SARIF names files to a reader that starts there; the others give a path as it is stored.
+    """
+    if fmt == "sarif":
+        return to_sarif(rows, project)
+    renderers = {"json": to_json, "junit": to_junit}
     if fmt not in renderers:
         raise ExportError(f"--format must be one of {', '.join(FORMATS)}. Received: {fmt!r}")
     return renderers[fmt](rows)

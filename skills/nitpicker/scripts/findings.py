@@ -52,9 +52,10 @@ import stat
 import subprocess  # nosec B404
 import sys
 import time
+from collections.abc import Sequence
 from itertools import pairwise
 from pathlib import Path
-from typing import IO
+from typing import IO, Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import md_fences
@@ -75,6 +76,10 @@ CATEGORIES = (
 )
 STATUSES = ("open", "fixed", "invalid")
 OPEN_SECTIONS = ("Problem", "Evidence", "Impact", "Fix")
+# How far a finding's claim was checked against source. `verified` needs an
+# anchor the tool fingerprinted: a `location_sha`, or a ref stored with `@sha`.
+# A finding filed before this key existed carries neither, and stays valid.
+VERIFICATION = ("verified", "unverified")
 
 # `\Z`, not `$`: `$` also matches before a final newline, so `re.match` took
 # `security\n` as an auditor key and `x-deadbeef\n` as an id — both become path
@@ -328,6 +333,22 @@ V1_AUDITOR_MAP = {
 
 class FindingError(Exception):
     """A finding operation failed (unknown id, malformed file, ...)."""
+
+
+# What reading a text as JSON can raise. A JSONDecodeError is one ValueError of it, and a
+# number of more than 4300 digits is another; a RecursionError is text nested too deep.
+NOT_JSON = (ValueError, RecursionError)
+
+
+def parsed_line(line: str) -> Any:
+    """What one line of a JSONL file holds; an error in `NOT_JSON` when that is no JSON.
+
+    Nor is half of a surrogate pair, though JSON can spell one: no UTF-8 text holds it, so
+    what was read could be neither printed nor stored again.
+    """
+    value = json.loads(line)
+    json.dumps(value, ensure_ascii=False).encode("utf-8")
+    return value
 
 
 def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -743,13 +764,16 @@ def _refuse_project_root(root: Path) -> None:
 
 
 def overlapping_open_findings(
-    root: Path, auditor: str, area: str, filed: Path | None = None
+    root: Path, auditor: str, area: str, filed: Path | None = None, location: str = ""
 ) -> list[str]:
-    """Warning lines for open findings another auditor already filed on `area`.
+    """Warning lines for open findings that overlap the one just filed.
 
-    Commands filed on the same symbols in one session, and another dropped
+    Two overlaps are reported. Another auditor's finding on the same `area`:
+    commands filed on the same symbols in one session, and another dropped
     duplicates of its own by reading the store itself, because nothing surfaced
-    the overlap at filing time.
+    the overlap at filing time. And any open finding, this auditor's included,
+    whose `location` is an overlapping range of the same file — the same defect
+    site, which is where a duplicate filed from a second entry point lands.
 
     Advisory, never blocking, and never deduplicating on the agent's behalf: one
     area legitimately carries findings from several lenses — a path traversal and
@@ -757,21 +781,62 @@ def overlapping_open_findings(
     decides; this only makes the overlap visible at the moment it is created.
     """
     try:
-        others = [
-            (fm.get("id", path.stem), fm.get("auditor", "?"), title)
-            for path, fm, title in iter_open(root)
-            if path != filed and fm.get("auditor") != auditor and fm.get("area") == area
-        ]
+        rows = [(path, fm, title) for path, fm, title in iter_open(root) if path != filed]
     except OSError:
         # The store was readable enough to file into a moment ago; a race with a
         # concurrent run must not turn a successful filing into a failure.
         return []
-    if not others:
-        return []
-    lines = [f"[note] {area} already has {len(others)} open finding(s) from another auditor:"]
-    lines += [f"         {fid} ({who}) {title}" for fid, who, title in sorted(others)]
-    lines.append("       Check whether this is the same defect before leaving both open.")
+    others = [
+        (fm.get("id", path.stem), fm.get("auditor", "?"), title)
+        for path, fm, title in rows
+        if fm.get("auditor") != auditor and fm.get("area") == area
+    ]
+    repo = project_of(root)
+    site = location_site(location, repo)
+    same_site = [
+        (fm.get("id", path.stem), fm.get("auditor", "?"), title)
+        for path, fm, title in rows
+        if site and sites_overlap(site, location_site(fm.get("location", ""), repo))
+    ]
+    lines: list[str] = []
+    if others:
+        lines.append(
+            f"[note] {area} already has {len(others)} open finding(s) from another auditor:"
+        )
+        lines += [f"         {fid} ({who}) {title}" for fid, who, title in sorted(others)]
+        lines.append("       Check whether this is the same defect before leaving both open.")
+    if same_site:
+        lines.append(
+            f"[note] {location} overlaps {len(same_site)} open finding(s) at the same site:"
+        )
+        lines += [f"         {fid} ({who}) {title}" for fid, who, title in sorted(same_site)]
+        lines.append(
+            "       One finding per defect site: if this is the same defect, keep one and "
+            "record the other entry point as a ref."
+        )
     return lines
+
+
+def location_site(location: str, repo: Path) -> tuple[str, int, int] | None:
+    """`(path, start, end)` of a `path:START-END` location, or None.
+
+    `path` is the file `location_fingerprint` reads, relative to `repo`, so every
+    spelling of one file (`./a.py`, an absolute path, a link to it) is one site. A path
+    that leads out of `repo`, or that no file can have, is left as it is given.
+    """
+    match = _LOCATION_SPEC.match(location.strip())
+    if match is None:
+        return None
+    path, start = match["path"], int(match["start"])
+    source = _source_file(repo, path)
+    if source is not None:
+        path = source.relative_to(repo.resolve()).as_posix()
+    return path, start, int(match["end"] or start)
+
+
+def sites_overlap(a: tuple[str, int, int], b: tuple[str, int, int] | None) -> bool:
+    """Same file and intersecting line ranges; never true against None."""
+    return b is not None and a[0] == b[0] and a[1] <= b[2] and b[1] <= a[2]
 
 
 _SYMLINK_REFUSED = "refusing to follow a symlink in the findings store"
@@ -898,7 +963,7 @@ def read_ledger(root: Path, errors: list[str] | None = None) -> list[dict]:
         return []
     try:
         text = p.read_text(encoding="utf-8")
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         _note(errors, f"{p}: cannot read: {e}")
         return []
     recs: list[dict] = []
@@ -907,8 +972,8 @@ def read_ledger(root: Path, errors: list[str] | None = None) -> list[dict]:
         if not s:
             continue
         try:
-            rec = json.loads(s)
-        except (json.JSONDecodeError, RecursionError) as e:  # the latter: nested too deep
+            rec = parsed_line(s)
+        except NOT_JSON as e:
             _note(errors, f"{p}:{i}: invalid JSON: {e}")
             continue
         if not isinstance(rec, dict):
@@ -952,15 +1017,15 @@ def _ledger_summary(root: Path) -> dict[str, tuple[str, str]]:
                 if not s:
                     continue
                 try:
-                    rec = json.loads(s)
-                except (json.JSONDecodeError, RecursionError):
+                    rec = parsed_line(s)
+                except NOT_JSON:
                     continue  # `validate` reports these; the index just skips them
                 if not isinstance(rec, dict):
                     continue
                 rid = rec.get("id")
                 if rid:
                     summary[rid] = (rec.get("auditor", "?"), rec.get("status", "fixed"))
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         _note(None, f"{p}: cannot read: {e}")
     return summary
 
@@ -970,8 +1035,61 @@ def _ledger_line(record: dict) -> str:
     return json.dumps(record, ensure_ascii=False, sort_keys=True)
 
 
+def record_bytes(record: dict) -> bytes:
+    """What `append_jsonl` adds to a file for `record`."""
+    return (_ledger_line(record) + "\n").encode("utf-8")
+
+
 def append_ledger(root: Path, record: dict) -> None:
-    """Append one record, as a single write(2) plus fsync.
+    """Append one record to the store's resolved ledger; see `append_jsonl`."""
+    append_jsonl(root, ledger_path(root), record)
+
+
+def _write_whole(fd: int, data: bytes, p: Path) -> None:
+    """Write and commit `data` at the end of `fd`, or leave the file as it was and raise.
+
+    The caller still holds the record, so no evidence is lost with the bytes taken back,
+    and what is left of a record would make every later append refuse the file.
+    """
+    end = os.lseek(fd, 0, os.SEEK_END)
+    try:
+        written = os.write(fd, data)
+        if written != len(data):
+            raise FindingError(
+                f"{p}: short write ({written}/{len(data)} bytes); nothing was stored"
+            )
+        os.fsync(fd)
+    except (OSError, FindingError) as e:
+        try:
+            os.ftruncate(fd, end)
+        except OSError as kept:
+            raise FindingError(
+                f"{e}, but what was written could not be removed ({kept}): "
+                f"repair the last line of {p} before retrying"
+            ) from e
+        raise
+
+
+def _commit_names(folder: Path, top: Path) -> None:
+    """Fsync `folder` and what is above it up to `top`, so that the names in them are on disk.
+
+    Suppressed like write_ledger's: not every filesystem supports a directory fsync, and
+    the write has already succeeded, so raising would unwind out of a completed one.
+    """
+    for held in (folder, *(d for d in folder.parents if d.is_relative_to(top))):
+        with contextlib.suppress(OSError):
+            dir_fd = os.open(held, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+
+
+def append_jsonl(root: Path, p: Path, record: dict) -> None:
+    """Append one record to the JSONL file `p` under `root`, as one write(2) plus fsync.
+
+    Shared by the resolved ledger and the run ledger (`ledger.py`), so both get
+    every guarantee below from one definition. The caller holds `store_lock`.
 
     Buffered text I/O would split a record larger than io.DEFAULT_BUFFER_SIZE
     into several syscalls, letting a concurrent appender interleave mid-record —
@@ -981,26 +1099,21 @@ def append_ledger(root: Path, record: dict) -> None:
     delete the open file knowing the ledger record survived.
 
     That commit point only holds if the append lands whole, at a line start, and
-    — on the call that CREATES the ledger — with the directory entry committed
-    too. All three are handled: appending onto a newline-less last line would
-    merge two records into one unparseable line, a short write would commit half
-    a record, and fsyncing the file does not commit a name that did not exist
-    before. Any of the three would leave `resolve` deleting an open file whose
-    ledger record does not exist. Raise on the first two — like write_ledger,
-    the damaged bytes are the only surviving evidence — and fsync the parent for
-    the third, which write_ledger already does for its rename.
+    with the ledger's directory entry committed too. All three are handled:
+    appending onto a newline-less last line would merge two records into one
+    unparseable line, a short write would commit half a record, and fsyncing the
+    file does not commit a name that did not exist before. Any of the three would
+    leave `resolve` deleting an open file whose ledger record does not exist. Raise
+    on the first — like write_ledger, the damaged bytes are the only surviving
+    evidence — take the second back and raise (`_write_whole`), and fsync the
+    directories down to it for the third (`_commit_names`).
     """
-    p = ledger_path(root)
     # security-3fbe26a3: a committed `resolved.jsonl` symlink turned this append
     # into a write to `~/.bashrc` and the fchmod below into a chmod of it. Refuse
     # the link; O_NOFOLLOW on the open is the race-free backstop for the name.
     _refuse_symlink(root, p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    # Read before the open, since O_CREAT makes the file exist either way. Racy
-    # in isolation and not here: every caller holds `store_lock`, and guessing
-    # wrong costs one unnecessary fsync rather than a lost record.
-    created = not p.exists()
-    data = (_ledger_line(record) + "\n").encode("utf-8")
+    data = record_bytes(record)
     # 0o600, not 0o644: the ledger carries evidence quoted out of the audited
     # repository, and redaction runs in this process rather than in the file
     # system. A stale `redact()` once wrote an unredacted credential here and a
@@ -1023,29 +1136,18 @@ def append_ledger(root: Path, record: dict) -> None:
                     f"{p}: last line is truncated (no trailing newline) — "
                     "repair the ledger before resolving"
                 )
-        written = os.write(fd, data)
-        if written != len(data):
-            raise FindingError(
-                f"{p}: short write ({written}/{len(data)} bytes) — "
-                "ledger truncated, repair before retrying"
-            )
-        os.fsync(fd)
+        _write_whole(fd, data, p)
     finally:
         os.close(fd)
-    if created:
-        # A new name is a directory entry, and fsyncing the file does not commit
-        # it — same reason write_ledger fsyncs the parent after its rename. On
-        # the first resolve in a store, a crash here would leave no ledger at
-        # all while the open finding's unlink stood, so the finding survives in
-        # neither half. Suppressed like write_ledger's: not every filesystem
-        # supports a directory fsync, and the append has already succeeded, so
-        # raising would unwind out of a completed write.
-        with contextlib.suppress(OSError):
-            dir_fd = os.open(p.parent, os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+    # A new name is a directory entry, and fsyncing the file does not commit
+    # it — same reason write_ledger fsyncs the parent after its rename. On
+    # the first resolve in a store, a crash here would leave no ledger at
+    # all while the open finding's unlink stood, so the finding survives in
+    # neither half. Every append does it, not only the one that creates the file:
+    # that one can be taken back, or its process can die before it gets here, and
+    # nothing on disk says that the name is still to be committed. The same goes for
+    # the directories above it, which the first append to a store creates.
+    _commit_names(p.parent.resolve(), project_of(root).resolve())
 
 
 def write_ledger(root: Path, records: list[dict]) -> None:
@@ -1151,7 +1253,7 @@ def read_baseline(root: Path, errors: list[str] | None = None) -> set[str]:
         return set()
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, RecursionError) as e:
+    except (OSError, *NOT_JSON) as e:
         _note(errors, f"{p}: unreadable baseline, treating as empty: {e}")
         return set()
     ids = data.get("ids") if isinstance(data, dict) else None
@@ -1199,6 +1301,37 @@ def find_repo_root(start: Path) -> Path | None:
         if (cand / ".git").exists():
             return cand
     return None
+
+
+def project_of(root: Path) -> Path:
+    """What a location in the store at `root` is relative to: the project that holds it.
+
+    A store in its usual place is `docs/audit/<name>` of its project, which need not be
+    the top of the repository. The path says so by itself, so the CLI and the MCP server
+    read one coordinate as the same file, and no file outside the project as evidence. A
+    store in another place has only its repository to go by, else `root`.
+    """
+    store = root.resolve()
+    if store.parts[-3:-1] == DEFAULT_ROOT.parent.parts:
+        return store.parents[2]
+    return find_repo_root(root) or root
+
+
+def _anchor_base(root: Path, fm: dict[str, str]) -> Path:
+    """What the location of one finding in the store at `root` was read from.
+
+    A finding with no `verification` was filed before that was recorded, and then a path
+    began at the top of the repository. Its fingerprint says something of that file only.
+    """
+    return project_of(root) if "verification" in fm else find_repo_root(root) or root
+
+
+def _project_in_repository(root: Path) -> str:
+    """The path from the top of the repository to the project of the store at `root`, or ""."""
+    project = project_of(root)
+    repo = find_repo_root(project)
+    path = project.relative_to(repo).as_posix() if repo else "."
+    return "" if path == "." else path
 
 
 def _pattern_covers(pattern: str, rel: str) -> bool:
@@ -1301,8 +1434,9 @@ def store_gitattributes_present(root: Path) -> bool:
         return False
 
 
-def ensure_store_gitattributes(root: Path) -> None:
-    """Write the in-store hygiene files, unless the store is gitignored. The
+def ensure_store_gitattributes(root: Path, body: str = _STORE_GITATTRIBUTES_BODY) -> None:
+    """Write the in-store hygiene files, unless the store is gitignored. `body` is
+    the .gitattributes text, so the run ledger's directory names its own owner. The
     .gitattributes marks findings linguist-generated; the .gitignore keeps the
     transient .lock/*.tmp files out of consumer working trees — the store is
     git-tracked and the skill ships no repo-root .gitignore, so without this every
@@ -1328,7 +1462,7 @@ def ensure_store_gitattributes(root: Path) -> None:
         # (audit-141e9b71). Leaving it costs the linguist-generated mark, which
         # check_review_hygiene already warns about — a warning beats a clobber.
         if not gitattributes.exists():
-            _atomic_write(gitattributes, _STORE_GITATTRIBUTES_BODY)
+            _atomic_write(gitattributes, body)
     except (OSError, FindingError):
         # Store hygiene is best effort and never the caller's operation. A
         # read-only checkout, a missing parent, or a race with another writer
@@ -1386,7 +1520,22 @@ def iter_open(
     return out
 
 
-_LOCATION_SPEC = re.compile(r"^(?P<path>.+?):(?P<start>\d+)(?:-(?P<end>\d+))?$")
+# Ten digits hold every line number, and `int()` refuses more than 4300.
+_LOCATION_SPEC = re.compile(r"^(?P<path>.+?):(?P<start>\d{1,10})(?:-(?P<end>\d{1,10}))?$")
+
+
+def _source_file(repo_root: Path, path: str) -> Path | None:
+    """The file `path` leads to from `repo_root`, links followed, or None.
+
+    None for a path out of the repository and for one no file can have, which holds a
+    NUL or a lone surrogate. The file need not exist.
+    """
+    try:
+        # Not `Path.resolve`, which raises RuntimeError on a symlink loop before 3.13.
+        target = Path(os.path.realpath(repo_root / path))
+    except ValueError:
+        return None
+    return target if target.is_relative_to(repo_root.resolve()) else None
 
 
 def location_fingerprint(repo_root: Path, spec: str) -> str | None:
@@ -1413,9 +1562,8 @@ def location_fingerprint(repo_root: Path, spec: str) -> str | None:
     match = _LOCATION_SPEC.match(spec.strip())
     if not match:
         return None
-    # Not `Path.resolve`, which raises RuntimeError on a symlink loop before 3.13.
-    target = Path(os.path.realpath(repo_root / match.group("path")))
-    if not target.is_relative_to(repo_root.resolve()) or not target.is_file():
+    target = _source_file(repo_root, match.group("path"))
+    if target is None or not target.is_file():
         return None
     try:
         text = target.read_text(encoding="utf-8")
@@ -1430,10 +1578,100 @@ def location_fingerprint(repo_root: Path, spec: str) -> str | None:
         lines.pop()
     start = int(match.group("start"))
     end = int(match.group("end") or start)
-    if start < 1 or end < start or start > len(lines):
+    # A range that ends past the file is refused, not cut: the digest would be one of other
+    # lines than the finding cites.
+    if start < 1 or end < start or end > len(lines):
         return None
     excerpt = "\n".join(lines[start - 1 : end])
     return hashlib.sha256(excerpt.encode("utf-8")).hexdigest()[:16]
+
+
+# A stored ref: the coordinate, then `@` and its fingerprint when one was taken.
+# Lazy, so a path containing `@` stays part of the coordinate.
+_STORED_REF = re.compile(r"(?P<spec>.+?)(?:@(?P<sha>[0-9a-f]{16}))?")
+
+
+def anchor_refs(repo: Path, refs: Sequence[str]) -> list[str]:
+    """Each ref as stored: `path:START-END@sha`, or the bare coordinate.
+
+    Each ref is redacted before it is fingerprinted, the same order `location`
+    takes. One that cannot be fingerprinted — outside the repository, a binary,
+    a range past the end — is stored without `@sha`: it still names a place, but
+    it is not evidence `verified` can rest on. A finding's `refs` key holds these
+    as a one-line JSON array, since a path may hold a space or a comma; the run
+    ledger stores the same strings as its anchors.
+    """
+    stored: list[str] = []
+    for ref in refs:
+        spec = redact(ref).strip()
+        if not _LOCATION_SPEC.match(spec):
+            raise FindingError(f"ref must be path:LINE or path:START-END. Received: {spec!r}")
+        digest = location_fingerprint(repo, spec)
+        stored.append(f"{spec}@{digest}" if digest else spec)
+    return stored
+
+
+def parse_ref(ref: object) -> tuple[str, str]:
+    """`(coordinate, sha)` of one stored ref, sha "" when none was taken.
+
+    Raises ValueError when `ref` is not `path:START-END` with an optional `@sha`.
+    """
+    match = _STORED_REF.fullmatch(ref) if isinstance(ref, str) else None
+    if match is None or not _LOCATION_SPEC.match(match["spec"]):
+        raise ValueError(f"{ref!r} is not path:START-END with an optional @sha")
+    return match["spec"], match["sha"] or ""
+
+
+def parse_refs(value: str) -> list[tuple[str, str]]:
+    """`parse_ref` over a finding's `refs` value.
+
+    Raises ValueError when the value is not a JSON array of stored refs.
+    """
+    try:
+        parsed: object = json.loads(value)
+    except RecursionError as e:
+        raise ValueError(f"nested too deep: {e}") from e
+    if not isinstance(parsed, list):
+        raise ValueError("refs must be a JSON array of strings")
+    return [parse_ref(ref) for ref in cast("list[object]", parsed)]
+
+
+def _location_anchor(fm: dict[str, str]) -> list[tuple[str, str]]:
+    """A finding's location as one `(coordinate, sha)`, or none when it has no location.
+
+    The sha is "" without a fingerprint, and where the key holds something else.
+    """
+    location = fm.get("location", "")
+    try:
+        return [parse_ref(f"{location}@{fm.get('location_sha', '')}")]
+    except ValueError:
+        return [(location, "")] if location else []
+
+
+def has_fingerprinted_anchor(fm: dict[str, str]) -> bool:
+    """True when `verified` has something to rest on: a location or ref sha."""
+    if any(sha for _, sha in _location_anchor(fm)):
+        return True
+    try:
+        return any(sha for _, sha in parse_refs(fm.get("refs", "[]")))
+    except ValueError:
+        return False
+
+
+def _anchor_errors(fm: dict[str, str]) -> list[str]:
+    """What is wrong with a finding's `verification` and `refs` keys."""
+    errors: list[str] = []
+    if "refs" in fm:
+        try:
+            parse_refs(fm["refs"])
+        except ValueError as e:
+            errors.append(f"malformed refs: {e}")
+    verification = fm.get("verification")
+    if verification is not None and verification not in VERIFICATION:
+        errors.append(f"invalid verification {verification!r}")
+    elif verification == "verified" and not has_fingerprinted_anchor(fm):
+        errors.append("verification is 'verified' but no anchor is fingerprinted")
+    return errors
 
 
 def recheck_locations(root: Path) -> list[dict]:
@@ -1446,30 +1684,52 @@ def recheck_locations(root: Path) -> list[dict]:
 
     Four states, and only `unchanged` licenses a skip:
 
-        unchanged        the fingerprint still matches; the source is identical
-        changed          the fingerprint differs; adjudicate it
-        missing          the file or the line range is gone; adjudicate it
-        unfingerprinted  the finding recorded no usable location; adjudicate it
+        unchanged        every fingerprint still matches; the source is identical
+        changed          a fingerprint differs; adjudicate it
+        missing          a file or line range an anchor names is gone; adjudicate it
+        unfingerprinted  an anchor, or all of them, was never read; adjudicate it
+
+    The anchors are the location and every ref, so a finding whose claim rests on
+    a guard elsewhere goes stale when that guard is edited, even with its own
+    location untouched. `missing` outranks `changed`: a gone anchor cannot be
+    compared at all. An anchor stored with no sha keeps the others from licensing
+    a skip: nothing says what its source was.
 
     The three non-`unchanged` states are deliberately not distinguished by the
     caller's behaviour — all three mean "look at it". Reporting them apart is
     for the run summary, so a store full of `unfingerprinted` rows is visible as
     a gap in provenance rather than as a screen that mysteriously never fires.
     """
-    repo = find_repo_root(root) or root
     out: list[dict] = []
     for path, fm, title in iter_open(root):
         row = {"id": fm.get("id", path.stem), "title": title, "location": fm.get("location", "")}
-        stored = fm.get("location_sha", "")
-        if not row["location"] or not stored:
-            out.append({**row, "state": "unfingerprinted"})
-            continue
-        current = location_fingerprint(repo, row["location"])
-        if current is None:
-            out.append({**row, "state": "missing"})
-        else:
-            out.append({**row, "state": "unchanged" if current == stored else "changed"})
+        out.append({**row, "state": _anchor_state(_anchor_base(root, fm), fm)})
     return sorted(out, key=lambda r: r["id"])
+
+
+def _anchor_state(repo: Path, fm: dict[str, str]) -> str:
+    """One open finding's `recheck_locations` state across all its anchors."""
+    try:
+        anchors = _location_anchor(fm) + parse_refs(fm.get("refs", "[]"))
+    except ValueError:
+        # `validate` names the malformed value. Here it only must not license a
+        # skip: some anchor the finding recorded cannot be read back.
+        return "unfingerprinted"
+    return anchors_state(repo, anchors)
+
+
+def anchors_state(repo: Path, anchors: Sequence[tuple[str, str]]) -> str:
+    """`unchanged`, `changed`, `missing` or `unfingerprinted` for `(spec, sha)` pairs.
+
+    Only `unchanged` says the cited bytes are the ones that were read, and it says so of
+    every anchor: one with no sha, or no anchor at all, is `unfingerprinted`.
+    """
+    read = [(location_fingerprint(repo, spec), sha) for spec, sha in anchors if sha]
+    if any(now is None for now, _ in read):
+        return "missing"
+    if any(now != sha for now, sha in read):
+        return "changed"
+    return "unchanged" if read and len(read) == len(anchors) else "unfingerprinted"
 
 
 def _open_frontmatter(
@@ -1481,6 +1741,8 @@ def _open_frontmatter(
     area: str,
     found: str | None,
     location: str,
+    verification: str = "unverified",
+    refs: Sequence[str] = (),
 ) -> dict[str, str]:
     """The frontmatter block for a new open finding, provenance included when known.
 
@@ -1490,7 +1752,12 @@ def _open_frontmatter(
 
     A supplied `found` is checked here, before anything is written: `validate`
     rejects a malformed date, so writing one left a store that failed its own check.
+    `verified` is refused for the same reason when no anchor was fingerprinted.
     """
+    if verification not in VERIFICATION:
+        raise FindingError(
+            f"verification must be one of {', '.join(VERIFICATION)}. Received: {verification!r}"
+        )
     if found:
         _check_date(found)
     fm = {
@@ -1502,11 +1769,19 @@ def _open_frontmatter(
         "status": "open",
         "found": found or _today(),
     }
+    repo = project_of(root)
     if location:
         fm["location"] = redact(location).strip()
-        repo = find_repo_root(root) or root
         if digest := location_fingerprint(repo, fm["location"]):
             fm["location_sha"] = digest
+    fm["verification"] = verification
+    if refs:
+        fm["refs"] = json.dumps(anchor_refs(repo, refs))
+    if verification == "verified" and not has_fingerprinted_anchor(fm):
+        raise FindingError(
+            "verification 'verified' needs a fingerprinted anchor: a location or ref "
+            "whose source the tool could read. File it 'unverified' instead."
+        )
     return fm
 
 
@@ -1521,6 +1796,8 @@ def new_finding(
     found: str | None = None,
     force: bool = False,
     location: str = "",
+    verification: str = "unverified",
+    refs: Sequence[str] = (),
 ) -> Path:
     """File a new open finding and return the path written.
 
@@ -1540,6 +1817,12 @@ def new_finding(
     whose evidence has not moved. It is deliberately *not* part of the id: the
     id hashes auditor, area and title, and folding a line range into it would
     make the same defect hash differently after an unrelated edit above it.
+
+    `refs` are further anchors in the same `path:START-END` form — another entry
+    point to the same defect site, the guard a claim rests on — each stored with
+    its own fingerprint. `verification` says whether the claim was checked
+    against source; `verified` needs at least one fingerprinted anchor among the
+    location and the refs, so a bare assertion cannot be filed as proven.
     """
     _check_auditor(auditor)
     # Redact and strip before hashing: the id is derived from title+area, so
@@ -1554,7 +1837,9 @@ def new_finding(
     if not body.strip():
         body = "\n\n".join(f"## {s}\n" for s in OPEN_SECTIONS)
     body = redact(body)
-    fm = _open_frontmatter(root, fid, auditor, severity, category, area, found, location)
+    fm = _open_frontmatter(
+        root, fid, auditor, severity, category, area, found, location, verification, refs
+    )
     path = root / auditor / "open" / f"{fid}.md"
     with store_lock(root):
         # Before the collision check reads it: a symlink planted at the id's path
@@ -1761,6 +2046,8 @@ def validate_file(path: Path, text: str | None = None) -> list[str]:  # noqa: C9
         err(f"invalid severity {severity!r}")
     if category and category not in CATEGORIES:
         err(f"invalid category {category!r}")
+    for problem in _anchor_errors(fm):
+        err(problem)
 
     parent = path.parent.name
     if parent == "open" and status != "open":
@@ -1795,6 +2082,18 @@ def validate_file(path: Path, text: str | None = None) -> list[str]:  # noqa: C9
     if not title:
         err("missing '# <title>' heading")
     return errors
+
+
+def _extra_errors(rec: dict, where: str) -> list[str]:
+    """What is wrong with the keys a record keeps under `extra`, each prefixed `where: `.
+
+    The anchors are held to their form, as an open finding's are, and not to the source:
+    it has moved on where the finding is fixed.
+    """
+    extra = rec.get("extra") or {}
+    if not isinstance(extra, dict) or not all(isinstance(v, str) for v in extra.values()):
+        return [f"{where}: extra must map each key to a string"]
+    return [f"{where}: {error}" for error in _anchor_errors(extra)]
 
 
 def validate_ledger_record(  # noqa: C901
@@ -1834,7 +2133,7 @@ def validate_ledger_record(  # noqa: C901
     auditor = rec.get("auditor", "")
     if auditor and not _AUDITOR.match(auditor):
         err(f"invalid auditor {auditor!r}")
-    return errors
+    return errors + _extra_errors(rec, where)
 
 
 def validate_store(root: Path) -> list[str]:
@@ -1890,7 +2189,7 @@ def _validate_store_locked(root: Path) -> list[str]:  # noqa: C901
     elif lpath.exists():
         try:
             raw = lpath.read_text(encoding="utf-8")
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             return [*errors, f"{lpath}: cannot read: {e}"]
         ledger_seen: dict[str, int] = {}
         for i, line in enumerate(raw.splitlines(), 1):
@@ -1898,8 +2197,8 @@ def _validate_store_locked(root: Path) -> list[str]:  # noqa: C901
             if not s:
                 continue
             try:
-                rec = json.loads(s)
-            except (json.JSONDecodeError, RecursionError) as e:
+                rec = parsed_line(s)
+            except NOT_JSON as e:
                 errors.append(f"{lpath}:{i}: invalid JSON: {e}")
                 continue
             if not isinstance(rec, dict):
@@ -2002,9 +2301,11 @@ def build_index(root: Path) -> str:
         store = _store_rel(root)
         for _rank, fid, fm, title, path in sorted(open_findings, key=lambda x: (x[0], x[1])):
             rel = f"{store}/{path.relative_to(root).as_posix()}"
+            # `—` for a finding filed before verification was recorded.
+            verification = fm.get("verification") or "—"
             lines.append(
                 f"- **{fm.get('severity', '?')}** [{fid}] {_md_text(title)} — "
-                f"`{fm.get('area', '?')}` ({rel})"
+                f"`{fm.get('area', '?')}` ({rel}) · {_md_text(verification)}"
             )
     else:
         lines.append("(none)")
@@ -2503,6 +2804,8 @@ def gather_findings(
                     # nothing in the repository, and a code-scanning consumer
                     # drops such a result rather than showing it imprecisely.
                     "location": fm.get("location", ""),
+                    # "" for a finding filed before the key existed, never a guess.
+                    "verification": fm.get("verification", ""),
                     "title": title,
                 }
             )
@@ -2525,6 +2828,7 @@ def gather_findings(
                     # there. Both spellings are read so a ledger written either
                     # way resolves.
                     "location": rec.get("location") or (rec.get("extra") or {}).get("location", ""),
+                    "verification": (rec.get("extra") or {}).get("verification", ""),
                     "title": rec.get("title", ""),
                 }
             )
@@ -2572,6 +2876,19 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         default="",
         help="provenance as path:LINE or path:START-END; a fingerprint of that "
         "source is recorded so reverify can skip the finding while it is unchanged",
+    )
+    p_new.add_argument(
+        "--ref",
+        action="append",
+        default=[],
+        help="a further anchor as path:LINE or path:START-END, fingerprinted like "
+        "--location; repeat for each",
+    )
+    p_new.add_argument(
+        "--verification",
+        choices=VERIFICATION,
+        default="unverified",
+        help="'verified' needs a fingerprinted --location or --ref (default: unverified)",
     )
     # docs-318027e3: the one route that removes a ledger record said only "overwrite".
     p_new.add_argument(
@@ -2722,6 +3039,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 body,
                 force=args.force,
                 location=args.location,
+                verification=args.verification,
+                refs=args.ref,
             )
         except FindingError as e:
             print(f"ERROR  {e}", file=sys.stderr)
@@ -2730,7 +3049,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         # two drift. mcp_server.py regenerates after every mutation; the CLI must
         # too, or the documented way to close a finding leaves a red build.
         write_index(args.root)
-        for line in overlapping_open_findings(args.root, args.auditor, args.area, path):
+        for line in overlapping_open_findings(
+            args.root, args.auditor, args.area, path, args.location
+        ):
             print(line, file=sys.stderr)
         print(path)
         return 0
@@ -2780,7 +3101,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         # at any point in a run, including from a CI step that must not mutate
         # the working tree it is reporting on.
         try:
-            print(findings_export.export(rows, args.format))
+            print(findings_export.export(rows, args.format, _project_in_repository(args.root)))
         except findings_export.ExportError as e:
             # Exit 2: an unsupported --format is a usage error, and `export`'s
             # own message names the accepted set — which is why dropping

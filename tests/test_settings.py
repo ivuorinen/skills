@@ -378,6 +378,8 @@ _STORE_WRITE_TOOLS = [
     "mcp__plugin_ivuorinen-skills_nitpicker__np_resolve_finding",
     "mcp__nitpicker__np_write_index",
     "mcp__plugin_ivuorinen-skills_nitpicker__np_process_sarif",
+    "mcp__nitpicker__np_ledger_append",
+    "mcp__plugin_ivuorinen-skills_nitpicker__np_ledger_append",
 ]
 
 

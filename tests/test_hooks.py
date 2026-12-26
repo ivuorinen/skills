@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from _loader import load_path
 from mise_check import check_phases
 
 ROOT_DIR = Path(__file__).parent.parent
@@ -5097,6 +5098,7 @@ def _stale_guard(monkeypatch, tmp_path, result):
         ("mcp__plugin_ivuorinen-skills_nitpicker__np_resolve_finding", "findings.py resolve"),
         ("mcp__nitpicker__np_write_index", "findings.py index"),
         ("mcp__plugin_ivuorinen-skills_nitpicker__np_process_sarif", "process-sarif.py"),
+        ("mcp__nitpicker__np_ledger_append", "ledger.py append"),
     ],
 )
 def test_stale_write_guard_denies_while_shipped_scripts_are_dirty(
@@ -5117,6 +5119,18 @@ def test_stale_write_guard_denies_while_shipped_scripts_are_dirty(
     assert calls == [
         (["git", "status", "--porcelain", "--", "skills/nitpicker/scripts"], str(tmp_path))
     ]
+
+
+def test_stale_write_guard_knows_every_tool_that_writes_an_audit_record():
+    """`np_ledger_append` came to the server and not to this list, so a stale `redact()`
+    could still store a credential through it. The task tools write no record: their
+    list is outside the repository, and an entry can be changed or deleted."""
+    server = ROOT_DIR / "skills" / "nitpicker" / "scripts" / "mcp_server.py"
+    tools = load_path("mcp_server", server).TOOLS
+    writers = {t["name"] for t in tools if not t["annotations"]["readOnlyHint"]}
+    records = {name for name in writers if not name.startswith(("np_task_", "np_todo_"))}
+    assert "np_new_finding" in records
+    assert records <= set(_load("deny-stale-mcp-write-hook")._CLI)
 
 
 def test_stale_write_guard_allows_a_clean_tree(monkeypatch, tmp_path, capsys):

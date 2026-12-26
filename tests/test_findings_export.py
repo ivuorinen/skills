@@ -44,6 +44,13 @@ def test_location_takes_the_start_of_a_line_range_area():
     assert fx._location("src/app.py:12-40") == ("src/app.py", 12)
 
 
+def test_a_line_number_with_more_digits_than_int_takes_is_no_line():
+    """`int()` refuses more than 4300, and the whole export ended with it."""
+    spec = f"src/a.py:{'1' * 4301}"
+    assert fx._location(spec) == ("src/a.py", None)
+    assert fx._region(spec) is None
+
+
 def test_location_does_not_mistake_a_windows_drive_or_trailing_colon():
     assert fx._location("src/a.py:") == ("src/a.py:", None)
 
@@ -315,3 +322,43 @@ def test_cli_export_rejects_an_unknown_format_at_the_usage_exit_code(tmp_path, c
 def test_export_rejects_an_unknown_format_naming_the_set():
     with pytest.raises(fx.ExportError, match="sarif, json, junit"):
         fx.export([], "csv")
+
+
+def test_sarif_carries_verification_only_when_recorded():
+    """A legacy finding has no status, and an empty string would read as one."""
+    doc = json.loads(
+        fx.to_sarif(
+            [
+                _row(id="a", verification="verified"),
+                _row(id="b", verification="unverified"),
+                _row(id="c", verification=""),
+                _row(id="d"),
+            ]
+        )
+    )
+    props = {r["ruleId"]: r["properties"] for r in doc["runs"][0]["results"]}
+    assert props["a"]["verification"] == "verified"
+    assert props["b"]["verification"] == "unverified"
+    assert "verification" not in props["c"]
+    assert "verification" not in props["d"]
+    assert all("kind" not in r for r in doc["runs"][0]["results"])
+
+
+def test_the_store_rows_carry_verification_into_json_for_open_and_resolved(tmp_path):
+    sys.path.insert(0, str(Path(__file__).parent.parent / "skills" / "nitpicker" / "scripts"))
+    import findings
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "a.py").write_text("x\n", encoding="utf-8")
+    store = tmp_path / "docs" / "audit" / "findings"
+    new = findings.new_finding
+    new(store, "security", "high", "security", "a.py", "Open", location="a.py:1")
+    gone = new(
+        store, "security", "high", "security", "b", "Gone", refs=["a.py:1"], verification="verified"
+    )
+    findings.resolve_finding(store, gone.stem, "fixed", notes="done")
+    rows = json.loads(fx.to_json(findings.gather_findings(store)))["findings"]
+    assert {r["title"]: r["verification"] for r in rows} == {
+        "Open": "unverified",
+        "Gone": "verified",
+    }

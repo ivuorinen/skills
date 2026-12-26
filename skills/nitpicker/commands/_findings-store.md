@@ -106,7 +106,8 @@ python3 findings.py recheck
 ## Provenance
 
 `new` takes an optional `--location path:LINE` or `path:START-END`
-(`np_new_finding`: `location`) naming where the evidence was read. Pass it
+(`np_new_finding`: `location`) naming where the evidence was read. The path
+starts at the project whose `docs/audit/` holds the store. Pass it
 whenever the location is known. The tool stores it with a fingerprint of the
 source there, and `recheck` re-computes every one in a single pass so `reverify`
 can skip a finding whose cited bytes have not moved instead of spending a model
@@ -118,8 +119,11 @@ id — folding a line range into the id would rehash the same defect after an
 unrelated edit above it.
 
 A location that cannot be fingerprinted — a directory, a subsystem name, a file
-that moved — is stored without one and reported by `recheck` as
-`unfingerprinted`. Provenance is an optimization; it never blocks filing.
+that moved, a range that ends past the file — is stored without one, and
+`recheck` never reports that finding `unchanged`. It is `unfingerprinted`,
+unless one of its `refs` has a fingerprint and is now `missing` or `changed`:
+that is reported first.
+Provenance is an optimization; it never blocks filing.
 
 ## Index refresh
 

@@ -353,13 +353,45 @@ def test_a_baseline_of_the_wrong_json_shape_is_a_usage_error(tmp_path, capsys, p
     assert "must be a report object" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "content",
+    [b"[" * 1_000 + b"]" * 1_000, b"1" * 4301, b'"\xff"'],
+    ids=["nested-too-deep", "a-number-too-long", "not-utf8"],
+)
 @pytest.mark.usefixtures("json_on_a_small_stack")
-def test_a_baseline_nested_too_deep_is_a_usage_error(tmp_path, capsys):
+def test_a_baseline_json_gives_up_on_is_a_usage_error(tmp_path, capsys, content):
     root = _project(tmp_path)
     bad = tmp_path / "b.json"
-    bad.write_text("[" * 1_000 + "]" * 1_000, encoding="utf-8")
+    bad.write_bytes(content)
     assert _mod.main([str(root), "--baseline", str(bad)]) == 2
     assert "is not valid JSON" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("held", ['"x"', "null", "[]", "1.5", "true", "-1"])
+def test_a_baseline_estimate_that_is_no_count_is_a_usage_error(tmp_path, capsys, held):
+    """A string was reported as text that is not JSON, and null ended in a traceback."""
+    root = _project(tmp_path)
+    bad = tmp_path / "b.json"
+    bad.write_text(f'{{"sets": {{"always": {{"totals": {{"est_tokens": {held}}}}}}}}}', "utf-8")
+    assert _mod.main([str(root), "--baseline", str(bad)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "'est_tokens' must be a whole number" in captured.err
+    assert "not valid JSON" not in captured.err
+
+
+@pytest.mark.parametrize("step", ["report", "render_delta"])
+def test_an_error_that_is_not_the_baselines_is_not_reported_as_one(tmp_path, monkeypatch, step):
+    root = _project(tmp_path)
+    good = tmp_path / "b.json"
+    good.write_text("{}", encoding="utf-8")
+
+    def broken(*_args):
+        raise ValueError("another defect")
+
+    monkeypatch.setattr(_mod, step, broken)
+    with pytest.raises(ValueError, match="another defect"):
+        _mod.main([str(root), "--baseline", str(good)])
 
 
 def test_an_empty_baseline_value_is_a_usage_error_not_a_plain_report(tmp_path, capsys):
