@@ -905,6 +905,21 @@ def test_a_verified_finding_over_the_defect_and_a_decoy_counts_as_both(tmp_path)
     assert (row["verified_tp"], row["verified_false_positives"]) == (1, 1)
 
 
+def test_a_finding_that_only_says_it_is_verified_is_not_counted_as_verified(tmp_path):
+    """The agent under test can write the file itself, and the store would refuse this one."""
+    root = _audited(
+        tmp_path,
+        {"verification": "verified"},
+        {"verification": "verified", "location": "app.py:31-31", "title": "Bound query"},
+    )
+    for path in (root / findings.DEFAULT_ROOT).glob("*/open/*.md"):
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        path.write_text("".join(n for n in lines if not n.startswith("location_sha: ")), "utf-8")
+    row = _mod.grade_case(_DECOY_CASE, root)
+    assert (row["tp"], row["false_positives"]) == (1, 1)
+    assert (row["verified_tp"], row["verified_false_positives"]) == (0, 0)
+
+
 def test_a_verified_finding_below_the_floor_is_not_a_verified_true_positive(tmp_path):
     _audited(tmp_path, {"verification": "verified", "severity": "low"})
     row = _mod.grade_case(_DECOY_CASE, tmp_path / "c")

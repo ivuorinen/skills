@@ -399,7 +399,9 @@ def _stored_findings(store_root: Path) -> list[dict]:
                 "auditor": fm.get("auditor", ""),
                 "severity": fm.get("severity", ""),
                 "location": fm.get("location", ""),
-                "verification": fm.get("verification", ""),
+                # The label as `validate` would take it: the agent under test can write it by hand.
+                "verified": fm.get("verification") == "verified"
+                and findings.has_fingerprinted_anchor(fm),
                 "title": title,
                 "body": body,
             }
@@ -513,7 +515,7 @@ def grade_case(case: dict, audited_dir: Path) -> dict:
             continue
         path, start, end = located
         rel = _repo_relative(path, audited_dir)
-        verified = finding["verification"] == "verified"
+        verified = finding["verified"]
         # bench-retrieval's overlap rule, not a local copy free to diverge from it
         # (complexity-f842d3fd).
         on_target = rel == want_file and _retrieval._overlaps((start, end), want)
