@@ -3,7 +3,7 @@ node = "26.15.1"
 uv = "0.13.17"
 ruff = "0.17.8"
 "npm:pyright" = "1.1.414"
-prek = "0.6.1"
+prek = "0.6.2"
 # github: backend, not the registry's aqua:opengrep/opengrep: opengrep 2.x renamed
 # its Linux assets (opengrep_manylinux_* became opengrep_linux_*) and the
 # aqua-registry recipe has no override for >= 2.0.0, so mise cannot resolve 2.x
