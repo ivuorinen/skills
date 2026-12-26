@@ -226,9 +226,9 @@ Severity reflects actual risk, never preference.
   by replacing the exact text the formatter left, and write them so that the
   formatter leaves them alone. Never put the whole copy back: someone else may
   have changed the file since. Where that exact text is no longer there, someone
-  has: leave the line, and name it in the summary. Take back in the same way what
-  `git diff HEAD` shows an aggregator changed in a file that the run did not
-  write, and unstage that file where the aggregator staged it.
+  has: leave the line, and name it in the summary. After an aggregator, `git status`
+  names each other file that it changed, staged or not. Take those changes back in
+  the same way, and unstage the file. Leave a new file, and name it in the summary.
 
   A file that no row handles is written to `.editorconfig`. If an aggregator
   that did not run could have formatted it, name its entry in the summary.
