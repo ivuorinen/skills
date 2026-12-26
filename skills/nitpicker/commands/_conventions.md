@@ -163,9 +163,12 @@ Severity reflects actual risk, never preference.
   is no such commit. Look for a change of meaning, as the formatting rule below says, and do
   so for a step that this run seeded itself too. That commit is not `HEAD` where the
   unfinished work was committed after the run stopped, as `execute-plan` has the user do:
-  find it with `git log -p` on those files. Work partly there then continues from what is
-  there. For a step found done, run the verification the command asks of it, and only once it
-  passes close the task `completed` with `resumed: "found done"` added to its `metadata`. Send the
+  find it with `git log -p` on those files. An aggregator that the stopped run started can
+  have changed other files too. Leave an uncommitted change in a file that no step names as
+  it is, since someone else can have made it, and name the file in the summary. Work partly
+  there then continues from what is there. For a step found done, run the verification the
+  command asks of it, and only once it passes close the task `completed` with
+  `resumed: "found done"` added to its `metadata`. Send the
   `anchors` of a task that stays open again after that check: no other update clears
   `stale`. A `stale` task's anchored files changed since its anchors were set; an
   `unverified` one has no anchors and another server made or updated it, or has one this
@@ -224,7 +227,8 @@ Severity reflects actual risk, never preference.
   formatter leaves them alone. Never put the whole copy back: someone else may
   have changed the file since. Where that exact text is no longer there, someone
   has: leave the line, and name it in the summary. Take back in the same way what
-  `git diff` shows an aggregator changed in a file that the run did not write.
+  `git diff HEAD` shows an aggregator changed in a file that the run did not
+  write, and unstage that file where the aggregator staged it.
 
   A file that no row handles is written to `.editorconfig`. If an aggregator
   that did not run could have formatted it, name its entry in the summary.
