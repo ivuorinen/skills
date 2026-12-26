@@ -418,6 +418,40 @@ def test_text_an_older_copy_stored_unmasked_is_masked_when_it_is_read(tmp_path):
     assert secret not in json.dumps(ledger.query(runs, "r1"))
 
 
+def _id(path: Path) -> tuple[int, int]:
+    """What `os.fstat` says of a descriptor of `path`, too."""
+    st = path.stat()
+    return st.st_dev, st.st_ino
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["all", "one refused"])
+def test_every_append_commits_the_directories_down_to_its_ledger(tmp_path, monkeypatch, refused):
+    """The first one creates them, and a name is on disk only once its directory is. As with
+    the ledger's own name, a later append cannot see that an earlier one never got to it.
+
+    Not every filesystem can commit a directory. The line is on disk by then, so the append
+    stands, and the other directories are still committed.
+    """
+    repo, runs = _repo(tmp_path)
+    synced: set[tuple[int, int]] = set()
+    real_fsync = os.fsync
+
+    def spy(fd):
+        st = os.fstat(fd)
+        if refused and runs.is_dir() and (st.st_dev, st.st_ino) == _id(runs):
+            raise OSError("directory fsync unsupported")
+        synced.add((st.st_dev, st.st_ino))
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    for held in (1, 2):
+        synced.clear()
+        _candidate(runs)
+        folders = [runs, runs.parent, runs.parent.parent, repo, repo.parent]
+        assert [_id(f) in synced for f in folders] == [not refused, True, True, True, False]
+        assert len(_found(runs)) == held
+
+
 def test_reading_a_run_with_no_ledger_names_the_runs_that_exist(tmp_path):
     _, runs = _repo(tmp_path)
     assert ledger.runs(runs) == []

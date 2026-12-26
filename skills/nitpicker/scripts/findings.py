@@ -1070,6 +1070,21 @@ def _write_whole(fd: int, data: bytes, p: Path) -> None:
         raise
 
 
+def _commit_names(folder: Path, top: Path) -> None:
+    """Fsync `folder` and what is above it up to `top`, so that the names in them are on disk.
+
+    Suppressed like write_ledger's: not every filesystem supports a directory fsync, and
+    the write has already succeeded, so raising would unwind out of a completed one.
+    """
+    for held in (folder, *(d for d in folder.parents if d.is_relative_to(top))):
+        with contextlib.suppress(OSError):
+            dir_fd = os.open(held, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+
+
 def append_jsonl(root: Path, p: Path, record: dict) -> None:
     """Append one record to the JSONL file `p` under `root`, as one write(2) plus fsync.
 
@@ -1091,7 +1106,7 @@ def append_jsonl(root: Path, p: Path, record: dict) -> None:
     leave `resolve` deleting an open file whose ledger record does not exist. Raise
     on the first — like write_ledger, the damaged bytes are the only surviving
     evidence — take the second back and raise (`_write_whole`), and fsync the
-    parent for the third, which write_ledger already does for its rename.
+    directories down to it for the third (`_commit_names`).
     """
     # security-3fbe26a3: a committed `resolved.jsonl` symlink turned this append
     # into a write to `~/.bashrc` and the fchmod below into a chmod of it. Refuse
@@ -1130,15 +1145,9 @@ def append_jsonl(root: Path, p: Path, record: dict) -> None:
     # all while the open finding's unlink stood, so the finding survives in
     # neither half. Every append does it, not only the one that creates the file:
     # that one can be taken back, or its process can die before it gets here, and
-    # nothing on disk says that the name is still to be committed. Suppressed like
-    # write_ledger's: not every filesystem supports a directory fsync, and the
-    # append has already succeeded, so raising would unwind out of a completed write.
-    with contextlib.suppress(OSError):
-        dir_fd = os.open(p.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+    # nothing on disk says that the name is still to be committed. The same goes for
+    # the directories above it, which the first append to a store creates.
+    _commit_names(p.parent.resolve(), project_of(root).resolve())
 
 
 def write_ledger(root: Path, records: list[dict]) -> None:
