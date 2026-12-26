@@ -119,13 +119,13 @@ each `evidence` call; running out of it ends the candidate `unverified`, never
   that any of its verdicts names, not only the last, is open, set
   `verification: unverified` in the finding's file and refresh the index. Then
   judge again, with that `finding_id` in the verdict, and look at the finding
-  before you act on the result. When it no longer reads `unverified`, another
-  session has judged it since: leave it as it is, and name it in the summary with
-  both verdicts. Otherwise, on `verified`, file it again as above, with
-  `findings.py new --force` and the same auditor, area and title: that takes the
-  new anchors, which a label changed back by hand does not. On `refuted`, resolve
-  it as `fixed` when the defect was there and is gone, as `invalid` when it never
-  was.
+  before you act on the result. When it is no longer open, whatever its label says,
+  or no longer reads `unverified`, another session has judged it since: leave it
+  as it is, and name it in the summary with both verdicts. Otherwise, on
+  `verified`, file it again as above, with `findings.py new --force` and the same
+  auditor, area and title: that takes the new anchors, which a label changed back
+  by hand does not. On `refuted`, resolve it as `fixed` when the defect was there
+  and is gone, as `invalid` when it never was.
 - `unverified` and blocked by state outside the repository (a deployed
   configuration, a production setting) → the store, `verification:
   unverified`, with the exact check the owner runs in `## Fix`.
