@@ -52,7 +52,9 @@ these again.
    `verdict` with `status` (`verified`, `refuted` or `unverified`), `tier` (the
    one the candidate was judged at), `steps` keyed `"0"`–`"6"` (`pass`, `fail`,
    `n/a`, `infeasible: <reason>`), and `evidence`: the anchors the status rests
-   on, each re-read from source.
+   on. Re-read each from source once the append is in, not before: the ledger
+   fingerprints what is there at that moment. Where that is not what you judged,
+   judge again.
 6. **Deduplicate findings by underlying defect rather than textual
    similarity.** One finding per defect site, the place where the fix lands.
    Every other entry point becomes a `refs` anchor on that finding. When
@@ -109,12 +111,14 @@ each `evidence` call; running out of it ends the candidate `unverified`, never
   the same verdict once more, with the returned id as `finding_id`: it is refused
   when the tier, the verdict or the cited source changed in between.
 - **A filed finding follows its verdict.** When that second append is refused or
-  fails, and before you raise the tier of a candidate with a `finding_id` in any of
-  its verdicts, not only the last, set `verification: unverified` in the finding's
-  file and refresh the index. Then judge again, with that `finding_id` in the
-  verdict, and look at the finding before you act on the result. When it no longer
-  reads `unverified`, somebody has judged it since: leave it as it is, and name it
-  in the summary with both verdicts. Otherwise, on `verified`, file it again as
+  fails, and before you raise the tier of a candidate with a `finding_id` in any
+  of its verdicts, not only the last, set `verification: unverified` in the
+  finding's file and refresh the index. Do it once more after the rise when it
+  reads `verified` again: until then, somebody who shares the run could still link
+  it at the old tier. Then judge again, with that `finding_id` in the verdict, and
+  look at the finding before you act on the result. When it no longer reads
+  `unverified`, somebody has judged it since: leave it as it is, and name it in
+  the summary with both verdicts. Otherwise, on `verified`, file it again as
   above, with `findings.py new --force` and the same auditor, area and title: that
   takes the new anchors, which a label changed back by hand does not. On
   `refuted`, resolve it as `fixed` when the defect was there and is gone, as
