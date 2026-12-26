@@ -198,6 +198,16 @@ def test_the_directory_is_marked_generated_and_its_lock_ignored(tmp_path):
     assert ".lock" in (runs / ".gitignore").read_text(encoding="utf-8").splitlines()
 
 
+def test_a_gitignore_that_is_not_utf8_does_not_fail_an_append_that_is_stored(tmp_path):
+    """An error says that nothing was stored, and its sender would send the entry again."""
+    _, runs = _repo(tmp_path)
+    runs.mkdir(parents=True)
+    (runs / ".gitignore").write_bytes(b"caf\xe9\n")
+    stored = _candidate(runs)
+    assert [e["cid"] for e in _found(runs)] == [stored["cid"]]
+    assert (runs / ".gitignore").read_bytes() == b"caf\xe9\n"
+
+
 def test_two_processes_appending_at_once_leave_every_line_whole(tmp_path):
     _, runs = _repo(tmp_path)
     script = (

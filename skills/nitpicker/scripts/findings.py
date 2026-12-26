@@ -1463,14 +1463,15 @@ def ensure_store_gitattributes(root: Path, body: str = _STORE_GITATTRIBUTES_BODY
         # check_review_hygiene already warns about — a warning beats a clobber.
         if not gitattributes.exists():
             _atomic_write(gitattributes, body)
-    except (OSError, FindingError):
+    except (OSError, FindingError, UnicodeDecodeError):
         # Store hygiene is best effort and never the caller's operation. A
         # read-only checkout, a missing parent, or a race with another writer
         # must not fail the finding that was actually being filed — the
         # .gitignore and .gitattributes entries are a convenience for review,
         # not a correctness requirement of the store. FindingError is a
         # committed symlink `_atomic_write` refused to write through
-        # (security-3fbe26a3); skipping leaves its target untouched.
+        # (security-3fbe26a3); skipping leaves its target untouched. A .gitignore
+        # that is not UTF-8 cannot be added to without changing what it holds.
         pass
 
 
