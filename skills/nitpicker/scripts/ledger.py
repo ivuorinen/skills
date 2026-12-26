@@ -304,6 +304,11 @@ def _check_verdict(entry: dict[str, Any], tier: str | None) -> None:
         )
 
 
+def _sent(verdict: dict[str, Any]) -> dict[str, Any]:
+    """`verdict` as its sender gave it: the fingerprints are the tool's, taken at each append."""
+    return verdict | {"evidence": [findings.parse_ref(ref)[0] for ref in verdict["evidence"]]}
+
+
 def _check_resent(entry: dict[str, Any], held: list[dict[str, Any]]) -> None:
     """Refuse a verdict that is in the run already, where a later one has replaced it.
 
@@ -312,8 +317,9 @@ def _check_resent(entry: dict[str, Any], held: list[dict[str, Any]]) -> None:
     """
     if entry["kind"] != "verdict":
         return
-    given = [e for e in held if e["kind"] == "verdict" and e["cid"] == entry["cid"]]
-    if entry in given and entry != given[-1]:
+    given = [_sent(e) for e in held if e["kind"] == "verdict" and e["cid"] == entry["cid"]]
+    sent = _sent(entry)
+    if sent in given and sent != given[-1]:
         raise LedgerError(
             f"this verdict on candidate {entry['cid']} is in the run, and a later one has "
             "replaced it: query them, and if yours still stands, say in `reason` why"

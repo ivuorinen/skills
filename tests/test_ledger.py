@@ -726,7 +726,7 @@ def test_a_verdict_counts_for_the_tier_it_was_given_at(tmp_path, status):
 
 def test_a_verdict_sent_again_does_not_undo_the_one_that_replaced_it(tmp_path):
     """Its sender missed the answer and does not know that somebody judged it since."""
-    _, runs = _repo(tmp_path)
+    repo, runs = _repo(tmp_path)
     cid = _candidate(runs)["cid"]
     refuted = {"status": "refuted", "steps": {"4": "pass"}, "evidence": ["src/app.py:2"]}
     _verdict(runs, cid, **refuted)
@@ -735,6 +735,10 @@ def test_a_verdict_sent_again_does_not_undo_the_one_that_replaced_it(tmp_path):
     _verdict(runs, cid, **refuted)
     assert ledger.summary(runs, "r1")["by_status"]["refuted"] == 1
     _verdict(runs, cid, status="verified", evidence=["src/app.py:4"])
+    with pytest.raises(ledger.LedgerError, match="a later one has replaced it"):
+        _verdict(runs, cid, **refuted)
+    # The fingerprint is the tool's: another one does not say that its sender read again.
+    (repo / "src" / "app.py").write_text(SOURCE.replace("allowed(q)", "ok(q)"), "utf-8")
     with pytest.raises(ledger.LedgerError, match="a later one has replaced it"):
         _verdict(runs, cid, **refuted)
     assert ledger.summary(runs, "r1")["by_status"]["verified"] == 1
