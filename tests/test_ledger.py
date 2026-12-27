@@ -1027,18 +1027,34 @@ def test_cited_is_bounded_in_bytes_as_well(tmp_path):
     six bytes; what fits after a range that does not is still shown."""
     repo, _ = _repo(tmp_path)
     limit = ledger._CITED_BYTES
-    half = limit // 2 - 2  # the quotes
-    lines = ["x" * (limit - 1), "\x01" * (limit // 6 + 1), "a" * half, "b" * half, "c"]
+    lines = ["x" * limit, "\x01" * (limit // 6 + 1), "a" * (limit // 2), "b" * (limit // 2), "c"]
     (repo / "src" / "min.js").write_text("\n".join(lines), "utf-8")
     specs = [f"src/min.js:{n}" for n in range(1, 6)]
     shown = ledger.cited(repo, ledger.findings.anchor_refs(repo, specs))
     assert shown == {
-        specs[0]: f"{limit + 1} bytes: read them again",
+        specs[0]: f"{limit + 2} bytes: read them again",
         specs[1]: f"{(limit // 6 + 1) * 6 + 2} bytes: read them again",
         specs[2]: lines[2],
-        specs[3]: lines[3],
-        specs[4]: "3 bytes: read them again",
+        specs[3]: f"{limit // 2 + 2} bytes: read them again",
+        specs[4]: "c",
     }
+    assert len(json.dumps(shown)) <= limit
+
+
+def test_cited_counts_the_ranges_that_find_no_room_at_all(tmp_path):
+    """A verdict can name any number of ranges, and each has its coordinate in the answer,
+    with a notice where it is not shown."""
+    repo, _ = _repo(tmp_path)
+    limit = ledger._CITED_BYTES
+    (repo / "src" / "many.py").write_text("x = 1\n" * 1000, "utf-8")
+    refs = ledger.findings.anchor_refs(repo, [f"src/many.py:{n}" for n in range(1, 1001)])
+    for text, said in (("x = 1\n", "x = 1"), ("y = 2\n", "changed since: read it again")):
+        (repo / "src" / "many.py").write_text(text * 1000, "utf-8")
+        shown = ledger.cited(repo, refs)
+        left_out = shown.pop("more")
+        assert set(shown.values()) == {said}
+        assert left_out == f"{1000 - len(shown)} more ranges: read them again"
+        assert limit - 100 < len(json.dumps(shown)) <= limit
 
 
 def _filing(**over) -> dict:

@@ -98,6 +98,8 @@ NEW_RUN = "new"
 _CITED_LINES = 60
 # And how much of an answer all of them may take, as JSON: a line has no length limit.
 _CITED_BYTES = 16_000
+# No sentence that stands in for a range is longer, so nothing shorter is replaced by one.
+_NOTICE = 40
 # What is read of one ledger. Every append reads all of it, so a run that got here is long
 # past what it can work with, and what is left at the path need not be a run's.
 _MAX_BYTES = 64 * 2**20
@@ -498,34 +500,41 @@ def append(root: Path, run_id: str, entry: object) -> dict[str, Any]:
     return built[-1]
 
 
+def _excerpt(repo: Path, spec: str, sha: str) -> str:
+    """The source at `spec`, redacted, or why it is not given back."""
+    found = findings.location_in_file(repo, spec)
+    if found is None or findings.text_digest(found[0]) != sha:
+        return "changed since: read it again"
+    text, file = found
+    if (lines := text.count("\n") + 1) > _CITED_LINES:
+        return f"{lines} lines: read them again"
+    quoted = findings.redact(text)
+    return quoted if quoted in findings.redact(file) else "part of a credential: not shown"
+
+
 def cited(repo: Path, refs: Sequence[str]) -> dict[str, str]:
     """The source that each fingerprint in `refs` was taken of, by its coordinate.
 
     Whoever judged it compares, and needs no further read to know that the fingerprint is
     of what they judged. A range that is too long, or finds no room in the answer beside
-    those before it, is named with its size instead. One that cuts through what is masked in
-    the file as a whole, a line within a private key, is not shown: alone it is not masked.
+    those before it, is named with its size instead, and one whose name finds none is counted
+    in `more`. One that cuts through what is masked in the file as a whole, a line within a
+    private key, is not shown: alone it is not masked.
     """
     shown: dict[str, str] = {}
-    room = _CITED_BYTES
+    room, more = _CITED_BYTES, 0
     for spec, sha in map(findings.parse_ref, refs):
         if not sha:
             continue
-        found = findings.location_in_file(repo, spec)
-        if found is None or findings.text_digest(found[0]) != sha:
-            shown[spec] = "changed since: read it again"
+        said = _excerpt(repo, spec, sha)
+        if len(json.dumps({spec: said})) > room and len(said) > _NOTICE:
+            said = f"{len(json.dumps(said))} bytes: read them again"
+        if (size := len(json.dumps({spec: said}))) > room:
+            more += 1
             continue
-        text, file = found
-        if (lines := text.count("\n") + 1) > _CITED_LINES:
-            shown[spec] = f"{lines} lines: read them again"
-        elif findings.redact(text) not in findings.redact(file):
-            shown[spec] = "part of a credential: not shown"
-        elif (size := len(json.dumps(quoted := findings.redact(text)))) > room:
-            shown[spec] = f"{size} bytes: read them again"
-        else:
-            shown[spec] = quoted
-            room -= size
-    return shown
+        shown[spec] = said
+        room -= size
+    return shown | ({"more": f"{more} more ranges: read them again"} if more else {})
 
 
 def _label(root: Path, run_id: str, verdict: dict[str, Any], write: Callable[[], None]) -> None:
