@@ -972,11 +972,11 @@ def test_a_new_run_id_is_valid_and_tells_two_of_one_minute_apart(tmp_path, monke
         def now(tz):
             return datetime(2026, 12, 27, 9, 5, 30, tzinfo=tz)
 
-    parts = iter(["00ff", "a1b2"])
+    parts = iter(["00ff00ff", "a1b2c3d4"])
     monkeypatch.setattr(ledger, "datetime", Clock)
-    monkeypatch.setattr(ledger.secrets, "token_hex", lambda _size: next(parts))
+    monkeypatch.setattr(ledger.secrets, "token_hex", lambda size: next(parts)[: 2 * size])
     ids = [ledger.new_run_id(), ledger.new_run_id()]
-    assert ids == ["run-20261227-0905-00ff", "run-20261227-0905-a1b2"]
+    assert ids == ["run-20261227-0905-00ff00ff", "run-20261227-0905-a1b2c3d4"]
     assert all(ledger.ledger_file(tmp_path, run_id) for run_id in ids)
 
 

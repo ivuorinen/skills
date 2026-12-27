@@ -122,8 +122,9 @@ def ledger_file(root: Path, run_id: str) -> Path:
 
 
 def new_run_id() -> str:
-    """An id for a run that begins now. The random part tells two of one minute apart."""
-    return f"run-{datetime.now(UTC):%Y%m%d-%H%M}-{secrets.token_hex(2)}"
+    """An id for a run that begins now. The random part tells two of one minute apart, and is
+    all that does: nothing reserves the name before the first entry is written."""
+    return f"run-{datetime.now(UTC):%Y%m%d-%H%M}-{secrets.token_hex(4)}"
 
 
 def runs(root: Path) -> list[str]:
