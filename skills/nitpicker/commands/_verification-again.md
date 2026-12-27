@@ -16,11 +16,13 @@ it still stands.
 - **`stale` in the summary.** A verdict whose source is not `unchanged`. Judge a
   refutation again on an anchor that the tool can read, or report the candidate
   as open.
-- **`unfiled` in the summary.** A verified candidate whose filing stopped part-way:
-  no verdict names its finding, or the one named is open and not `verified`. Take
-  that finding, or else the open one at its location, as if a verdict named it,
-  through the steps below. Where there is none, file it.
-- **No `stale` or no `unfiled` in the summary.** The server is older than this
+- **`unsettled` in the summary.** The finding does not say what the verdict does: a
+  verified candidate has none (`finding_id` is null), a refuted one's is still open,
+  or the label is another. The verdict stands, unless it is in `stale` too, so do
+  steps 1, 2 and 4 below. Where there is none, file it. A refusal names the finding
+  that is there already: append the verdict with that `finding_id`, and where the
+  finding reads `unverified`, do the same steps.
+- **No `stale` or no `unsettled` in the summary.** The server is older than this
   text and has not looked: run `ledger.py summary <run-id>` instead.
 - **The tier rises.** A verdict counts for the tier it was given at. Append the
   candidate at the new tier, do the steps that tier adds, and append the verdict
@@ -37,8 +39,7 @@ These checks see source that changed, not source that changed and changed back.
 1. Look at the finding now, and again before you act on the new verdict. When it is
    no longer open, whatever its label says, or is not as this run left it, another
    session has judged it since: leave it as it is, and name it in the summary with
-   both verdicts. So it is with one that `unfiled` named for its label and that
-   reads `verified` by now.
+   both verdicts. So it is with one that `unsettled` named and that is settled by now.
 2. Set `verification: unverified` in its file and refresh the index, when an append
    that names it is refused or fails, and before you judge a candidate again or
    raise its tier while a finding that any of its verdicts names, not only the last,

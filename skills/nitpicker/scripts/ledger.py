@@ -669,16 +669,24 @@ def _standing(entries: list[dict[str, Any]]) -> tuple[_Entries, _Entries]:
     return candidates, latest
 
 
+def _settled(status: str, finding: str | None, labels: Mapping[str, str]) -> bool:
+    """Whether the candidate's finding says what its verdict does; `labels` has the open ones."""
+    if status == "verified":
+        return finding is not None and labels.get(finding, "verified") == "verified"
+    if status == "refuted":
+        return finding not in labels
+    return labels.get(finding or "") != "verified"
+
+
 def summary(root: Path, run_id: str) -> dict[str, Any]:
     """Counts by kind, tier and status, the open hypotheses, the V3 refutations, the
     verdicts that are stale: `verified` or `refuted` on source that is not `unchanged`, and
-    the verified candidates whose filing is not complete (`unfiled`): no verdict links one
-    to a finding, or the finding is open and does not read `verified`.
+    the candidates whose finding does not say what their verdict does (`unsettled`).
 
     A candidate's tier is its highest and its status the latest verdict's at that
     tier. An open hypothesis is a candidate with none: never judged, or judged at a
-    lower tier, where a verdict was asked for less. Of a filing that stopped part-way,
-    `unfiled` is all that tells a later session.
+    lower tier, where a verdict was asked for less. Of a run that stopped between a verdict
+    and its finding, `unsettled` is all that tells a later session.
     """
     entries = read(root, run_id)
     candidates, verdicts = _standing(entries)
@@ -691,10 +699,9 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
         for cid, v in verdicts.items()
         if v["status"] != "unverified"
     }
-    unlabelled = {
-        path.stem
+    labels = {
+        path.stem: fm.get("verification", "")
         for path, fm, _ in findings.iter_open(repo / findings.DEFAULT_ROOT)
-        if fm.get("verification") != "verified"
     }
     return {
         "run_id": run_id,
@@ -715,10 +722,10 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
             for cid, state in states.items()
             if state != "unchanged"
         ],
-        "unfiled": [
-            cid
+        "unsettled": [
+            {"cid": cid, "status": s, "finding_id": linked.get(cid)}
             for cid, s in latest.items()
-            if s == "verified" and (cid not in linked or linked[cid] in unlabelled)
+            if not _settled(s, linked.get(cid), labels)
         ],
     }
 
@@ -750,7 +757,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = {
         "append": "check one entry against the run and append it",
         "query": "the run's entries, filtered, each with its anchor_state",
-        "summary": "counts, open hypotheses, V3 refutations, stale and unfiled verdicts",
+        "summary": "counts, open hypotheses, V3 refutations, stale and unsettled verdicts",
     }
     for name, help_text in commands.items():
         cmd = sub.add_parser(name, help=help_text, description=help_text)

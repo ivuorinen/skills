@@ -1214,6 +1214,11 @@ def test_summary_names_a_verdict_whose_source_has_moved_on(tmp_path):
     ]
 
 
+def _unsettled(runs: Path) -> list[tuple]:
+    listed = ledger.summary(runs, "r1")["unsettled"]
+    return [(e["cid"], e["status"], e["finding_id"]) for e in listed]
+
+
 def test_summary_names_a_verified_candidate_whose_filing_is_not_complete(tmp_path, monkeypatch):
     """The ledger says verified and the finding does not, or there is none. Whoever got the
     answer knows; a run that is taken up has only the ledger to learn it from."""
@@ -1221,7 +1226,7 @@ def test_summary_names_a_verified_candidate_whose_filing_is_not_complete(tmp_pat
     _file(repo, runs)
     _judged(runs, location="src/app.py:1", evidence=["src/app.py:1"])
     _file(repo, runs, title="Open", location="src/app.py:3", verification="unverified")
-    assert ledger.summary(runs, "r1")["unfiled"] == []
+    assert _unsettled(runs) == []
     append = ledger.append
 
     def refuse_the_link(root, run_id, entry):
@@ -1231,15 +1236,31 @@ def test_summary_names_a_verified_candidate_whose_filing_is_not_complete(tmp_pat
 
     monkeypatch.setattr(ledger, "append", refuse_the_link)
     path, stored, _ = _file(repo, runs, title="Second", location="src/app.py:2")
-    assert ledger.summary(runs, "r1")["unfiled"] == [stored["cid"]]
+    assert _unsettled(runs) == [(stored["cid"], "verified", None)]
     monkeypatch.setattr(ledger, "append", append)
     link = {k: stored[k] for k in ("kind", "cid", "status", "tier", "steps")}
     ledger.append(runs, "r1", link | {"evidence": ["src/app.py:2"], "finding_id": path.stem})
-    assert ledger.summary(runs, "r1")["unfiled"] == [stored["cid"]], "still reads unverified"
+    assert _unsettled(runs) == [(stored["cid"], "verified", path.stem)], "it reads unverified"
     store = repo / "docs/audit/findings"
     again = _filing(title="Second", location="src/app.py:2")
-    ledger.findings.new_finding(store, **again, force=True)
-    assert ledger.summary(runs, "r1")["unfiled"] == []
+    ledger.findings.new_finding(store, **again, refile=True)
+    assert _unsettled(runs) == []
+
+
+@pytest.mark.parametrize("status", ["refuted", "unverified"])
+def test_summary_names_a_finding_that_says_more_than_the_verdict_after_it(tmp_path, status):
+    """A run that is stopped between the two, or that skips the step, leaves it so."""
+    repo, runs = _repo(tmp_path)
+    store = repo / "docs/audit/findings"
+    path, stored, _ = _file(repo, runs)
+    again = {k: stored[k] for k in ("kind", "cid", "tier", "steps", "finding_id")}
+    ledger.append(runs, "r1", again | {"status": status, "evidence": ["src/app.py:1"]})
+    assert _unsettled(runs) == [(stored["cid"], status, path.stem)]
+    path.write_text(path.read_text("utf-8").replace(": verified", ": unverified"), "utf-8")
+    still_open = [(stored["cid"], status, path.stem)] if status == "refuted" else []
+    assert _unsettled(runs) == still_open
+    ledger.findings.resolve_finding(store, path.stem, "invalid", "the guard holds")
+    assert _unsettled(runs) == []
 
 
 def test_a_finding_that_was_resolved_is_no_open_filing(tmp_path, monkeypatch):
@@ -1252,9 +1273,9 @@ def test_a_finding_that_was_resolved_is_no_open_filing(tmp_path, monkeypatch):
     monkeypatch.setattr(ledger.findings, "verify", stop)
     path, stored, _ = _file(repo, runs)
     assert stored["finding_id"] == path.stem
-    assert ledger.summary(runs, "r1")["unfiled"] == [stored["cid"]]
+    assert _unsettled(runs) == [(stored["cid"], "verified", path.stem)]
     ledger.findings.resolve_finding(repo / "docs/audit/findings", path.stem, "fixed", "bound")
-    assert ledger.summary(runs, "r1")["unfiled"] == []
+    assert _unsettled(runs) == []
 
 
 # ── query and summary ────────────────────────────────────────────────────────

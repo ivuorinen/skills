@@ -74,7 +74,7 @@ runs in `## Fix`, or when the command file says so.
 **Load `_verification-again`** when `cited` is not what you judged, an answer
 holds `unverified`, an append that names a finding is refused or fails, a judged
 candidate has to be judged again or its tier raised, a run is taken up after a
-stop, or the closing summary has anything in `stale`, or in `unfiled` where this
+stop, or the closing summary has anything in `stale`, or in `unsettled` where this
 command files findings, or lacks either list.
 
 Without these tools: `python3 <skill-dir>/scripts/ledger.py append new --entry
