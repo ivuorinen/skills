@@ -62,9 +62,10 @@ parallel calls: every further round trip sends the whole context again.
 | intent | `np_ledger_append`, `kind: intent`, with `location` (where it is stated) and `scope` (the area it governs), and nothing else |
 
 `steps` is keyed `"0"`–`"6"`: `pass`, `fail`, `n/a` where it does not apply, or
-`infeasible: <reason>`. The first write of a run has `run_id: "new"`, and no
-other call names a run. `cited` in the answer is the source that was
-fingerprinted, so nothing is read again: compare it with what you judged.
+`infeasible: <reason>`. Each write in the first message of a run has `run_id: "new"`,
+which gives them one run in whatever order they arrive, and no later call names a
+run. `cited` in the answer is the source that was fingerprinted, so nothing is read
+again: compare it with what you judged.
 
 `unverified` is filed only when state outside the repository blocks it (a
 deployed configuration, a production setting), with the exact check the owner

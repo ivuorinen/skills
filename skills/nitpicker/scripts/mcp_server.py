@@ -1284,6 +1284,9 @@ def _assemble_body(args: dict) -> str:
 # The run that a ledger call is about where it names none: the one that a call named or began
 # last, a read too, since a run that is taken up is read first. One per project, this process's own.
 _RUNS: dict[Path, str] = {}
+# The projects whose last ledger call was a write with `new`. The next such write is of the
+# same message and goes to the same run, so none of them has to be the first to arrive.
+_BEGINNING: set[Path] = set()
 _RUN_ID_PROP = {"run_id": {"type": "string"}}
 _STEPS_PROP = {
     "steps": {
@@ -1301,11 +1304,13 @@ def _run_for_write(args: dict, root: Path) -> str:
     corrected, and belongs to the same run.
     """
     given = args.get("run_id")
-    if given and given != ledger.NEW_RUN:
+    begins = given == ledger.NEW_RUN
+    if given and not begins:
         ledger.ledger_file(root, given)  # refuses an id that is none
         _RUNS[root] = given
-    elif given or root not in _RUNS:
+    elif root not in _RUNS or (begins and root not in _BEGINNING):
         _RUNS[root] = ledger.new_run_id()
+    (_BEGINNING.add if begins else _BEGINNING.discard)(root)
     return _RUNS[root]
 
 
@@ -1468,13 +1473,13 @@ def _ledger_fenced(payload: str) -> str:
     "(location, scope), a `candidate` (lens, location, class, est_severity, tier; the "
     "result carries its derived `cid`) or a `verdict` (cid, status, tier, and optionally "
     "steps, evidence, finding_id, reason). A verdict with the candidate's lens, location, "
-    "class and est_severity in place of `cid` records both. `run_id`: 'new' begins a run, "
-    "none goes on with this session's. Anchors are path:START-END and are fingerprinted; "
-    "`cited` is the source read. Refused: a candidate's tier below the one it already holds; a "
-    "verdict at another tier than its candidate's current one, or one sent again as it "
-    "was after a later verdict replaced it or its source changed; 'verified' without a "
-    "fingerprinted evidence anchor; a V3 'refuted' without one, or without step 4 "
-    "recorded as 'pass' or 'infeasible: <reason>'.",
+    "class and est_severity in place of `cid` records both. `run_id`: 'new' begins a run, one "
+    "for all such writes in a row; none goes on with this session's. Anchors are "
+    "path:START-END and are fingerprinted; `cited` is the source read. Refused: a "
+    "candidate's tier below the one it already holds; a verdict at another tier than its "
+    "candidate's current one, or one sent again as it was after a later verdict replaced "
+    "it or its source changed; 'verified' without a fingerprinted evidence anchor; a V3 "
+    "'refuted' without one, or without step 4 recorded as 'pass' or 'infeasible: <reason>'.",
     {
         "type": "object",
         "properties": {
@@ -1557,6 +1562,7 @@ def _ledger_query(args: dict) -> str:
     else:
         answer = ledger.query(runs, run_id, **filters)
     _RUNS[root] = run_id
+    _BEGINNING.discard(root)
     return _ledger_fenced(_compact(answer))
 
 

@@ -1269,6 +1269,33 @@ def test_the_server_keeps_the_run_that_no_call_has_to_name(tmp_path, monkeypatch
     assert ledger_runs(tmp_path) == sorted([first, second])
 
 
+def test_the_writes_that_begin_a_run_together_share_it(tmp_path, monkeypatch):
+    """They are sent in one message, and a client may send those in any order. With `new` on
+    the first alone, one that overtook it went to another run than the summary counts."""
+    _ledger_repo(tmp_path)
+    mod = _load()
+    made = iter(["run-one", "run-two", "run-three"])
+    monkeypatch.setattr(mod.ledger, "new_run_id", lambda: next(made))
+    base = {"project_dir": str(tmp_path)}
+    new = {**base, "run_id": "new"}
+    intent = {"kind": "intent", "location": "src/app.py:1", "scope": "auth"}
+
+    def summary() -> tuple[str, int]:
+        answer = _call(mod, "np_ledger_query", {**base, "summary": True})
+        counted = _fenced_json(answer, "run-ledger")
+        return counted["run_id"], counted["entries"]
+
+    assert _call(mod, "np_ledger_append", {**new, "kind": "intent"})["isError"] is True
+    _call(mod, "np_ledger_append", new | intent)
+    _call(mod, "np_new_finding", {**new, **_FILING, **_JUDGED})
+    assert summary() == ("run-one", 4)
+    _call(mod, "np_ledger_append", new | intent)
+    assert summary() == ("run-two", 1), "the next command's run is its own"
+    _call(mod, "np_ledger_append", new | intent)
+    _call(mod, "np_ledger_append", base | intent)
+    assert summary() == ("run-three", 2)
+
+
 def test_a_run_that_is_taken_up_stays_the_run_of_the_calls_after_it(tmp_path):
     """The first call of a resumed run may read it or write to it, and the write may be
     refused. A write after that which names no run went to a new one, and the closing
