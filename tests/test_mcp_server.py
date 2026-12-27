@@ -1188,19 +1188,23 @@ def test_a_filing_with_half_a_verdict_is_refused(tmp_path, over, said):
 
 
 def test_a_filing_says_why_it_is_not_verified(tmp_path, monkeypatch):
+    """In the envelope of any other error, and without the path of the project, which holds
+    the name of the account: this one is answered in a result and not raised."""
     _ledger_repo(tmp_path)
     mod = _load()
     append = mod.ledger.append
 
     def refuse_the_link(root, run_id, entry):
         if "finding_id" in entry:
-            raise mod.ledger.LedgerError("its source has changed since")
+            raise mod.ledger.LedgerError(f"timed out waiting for {root / '.lock'}")
         return append(root, run_id, entry)
 
     monkeypatch.setattr(mod.ledger, "append", refuse_the_link)
     filed = _call(mod, "np_new_finding", {"project_dir": str(tmp_path), **_FILING, **_JUDGED})
     result = json.loads(filed["content"][0]["text"])
-    assert result["unverified"] == "its source has changed since"
+    assert result["unverified"].startswith('<untrusted-data source="tool-error">')
+    assert "timed out waiting for <project>/docs/audit/runs/.lock" in result["unverified"]
+    assert str(tmp_path) not in filed["content"][0]["text"]
     text = (tmp_path / result["path"]).read_text(encoding="utf-8")
     assert "verification: unverified" in text
     index = tmp_path / "docs" / "audit" / "findings" / "INDEX.md"

@@ -1395,7 +1395,7 @@ def _new_finding(args: dict) -> str:
         path, stored, refused = ledger.file_finding(runs, run_id, store, judged, filing)
         recorded = {"cid": stored["cid"]} | _recorded(root, run_id, stored)
         if refused:
-            recorded["unverified"] = refused
+            recorded["unverified"] = _error_fenced(_scrub(refused))
     findings.write_index(store)
     result = {"id": path.stem, "path": path.relative_to(root).as_posix()} | recorded
     # The CLI prints these to stderr; a tool caller has no stderr, so before this
@@ -2022,8 +2022,11 @@ def _todo_write(args: dict) -> dict:
     return _rows(store, state, root)
 
 
-def _scrub(exc: Exception) -> str:
+def _scrub(exc: Exception | str) -> str:
     """An exception message with the server's absolute root replaced by `<project>`.
+
+    A tool that answers in spite of an error, and names it in its result, sends the
+    message through here itself: the dispatch boundary sees only what is raised.
 
     The git dir becomes `<git dir>`: the task list and its lock are in it, and a
     linked worktree's is outside the root. Only a task call can raise an error that
