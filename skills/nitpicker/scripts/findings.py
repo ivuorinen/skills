@@ -1838,7 +1838,8 @@ def _over_open(path: Path, fm: dict[str, str], found: str | None) -> dict[str, s
 
 
 def verify(root: Path, path: Path, filed: str) -> None:
-    """Mark the finding at `path` verified, unless it is open no more.
+    """Mark the finding at `path` verified, unless it is open no more: a file that a
+    resolution could not remove after its record was written is not open either.
 
     For a filing that is only complete once something else is written: it files the
     finding unverified and calls this last, so one that stops part-way claims too little.
@@ -1847,7 +1848,7 @@ def verify(root: Path, path: Path, filed: str) -> None:
     """
     with store_lock(root):
         _refuse_symlink(root, path)
-        if path.exists():
+        if path.exists() and path.stem not in resolved_records(root):
             text = path.read_text(encoding="utf-8")
             if text != filed:
                 raise FindingError(
@@ -1877,9 +1878,9 @@ def _refuse_refiled(path: Path, title: str, area: str, ledger: dict[str, dict]) 
         )
 
 
-def _refuse_settled(path: Path) -> None:
+def _refuse_settled(path: Path, ledger: dict[str, dict]) -> None:
     """Refuse to file over a finding unless it is open at `path` and waits for a verdict."""
-    if not path.exists():
+    if path.stem in ledger or not path.exists():
         raise FindingError(
             f"finding {path.stem} is not open: it was resolved since, or never filed"
         )
@@ -1964,7 +1965,7 @@ def new_finding(
         records = read_ledger(root)
         ledger = {r["id"]: r for r in records if r.get("id")}
         if refile:
-            _refuse_settled(path)
+            _refuse_settled(path, ledger)
         elif not force:
             _refuse_refiled(path, title, area, ledger)
         if force and fid in ledger:

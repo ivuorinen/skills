@@ -853,6 +853,27 @@ def test_refile_replaces_only_a_finding_that_nobody_has_judged_since(tmp_path, c
         refile("--refile", "--force")
 
 
+def test_a_file_left_behind_by_a_resolution_is_not_filed_or_verified_again(tmp_path, monkeypatch):
+    """The record is written first and the open file removed after it. Where that fails, the
+    finding is resolved all the same."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    written: list[str] = []
+    path = _filed(store, location="src/auth.py:2-3", written=written)
+    with monkeypatch.context() as patched:
+
+        def stuck(*_args, **_kwargs):
+            raise OSError(16, "Device or resource busy")
+
+        patched.setattr(Path, "unlink", stuck)
+        with pytest.raises(OSError, match="busy"):
+            findings.resolve_finding(store, path.stem, "fixed", "bound")
+    assert path.exists()
+    findings.verify(store, path, written[0])
+    with pytest.raises(findings.FindingError, match="is not open: it was resolved since"):
+        _filed(store, location="src/auth.py:4", verification="verified", refile=True)
+    assert path.read_text(encoding="utf-8") == written[0]
+
+
 def test_an_unknown_verification_value_is_refused(tmp_path):
     _, store = _repo_with_store(tmp_path, SOURCE)
     with pytest.raises(findings.FindingError, match="verification must be one of"):
