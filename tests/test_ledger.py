@@ -1057,6 +1057,22 @@ def test_cited_counts_the_ranges_that_find_no_room_at_all(tmp_path):
         assert left_out == f"{1000 - len(shown)} more ranges: read them again"
 
 
+def test_cited_reads_nothing_once_the_answer_is_full(tmp_path, monkeypatch):
+    """Each range is a read of its whole file, and it was only counted by then."""
+    repo, _ = _repo(tmp_path)
+    (repo / "src" / "many.py").write_text("x = 1\n" * 1000, "utf-8")
+    refs = ledger.findings.anchor_refs(repo, [f"src/many.py:{n}" for n in range(1, 1001)])
+    read, look = [], ledger.findings.location_in_file
+
+    def counted(repo, spec):
+        read.append(spec)
+        return look(repo, spec)
+
+    monkeypatch.setattr(ledger.findings, "location_in_file", counted)
+    shown = ledger.cited(repo, refs)
+    assert len(read) == len(shown), "those shown, and the one that found no room"
+
+
 def _filing(**over) -> dict:
     return {
         "auditor": "security",

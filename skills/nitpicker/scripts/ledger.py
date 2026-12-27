@@ -521,25 +521,23 @@ def cited(repo: Path, refs: Sequence[str]) -> dict[str, str]:
 
     Whoever judged it compares, and needs no further read to know that the fingerprint is
     of what they judged. A range that is too long, or finds no room in the answer beside
-    those before it, is named with its size instead, and one whose name finds none is counted
-    in `more`. One that cuts through what is masked in the file as a whole, a line within a
-    private key, is not shown: alone it is not masked.
+    those before it, is named with its size instead. The first whose name finds none ends the
+    answer: it is counted in `more` with all that follow, and those are not read. One that
+    cuts through what is masked in the file as a whole, a line within a private key, is not
+    shown: alone it is not masked.
     """
     shown: dict[str, str] = {}
-    more = 0
-    room = _CITED_BYTES - len(json.dumps(_left_out(len(refs))))
-    for spec, sha in map(findings.parse_ref, refs):
-        if not sha:
-            continue
+    taken = [(spec, sha) for spec, sha in map(findings.parse_ref, refs) if sha]
+    room = _CITED_BYTES - len(json.dumps(_left_out(len(taken))))
+    for at, (spec, sha) in enumerate(taken):
         said = _excerpt(repo, spec, sha)
         if len(json.dumps({spec: said})) > room and len(said) > _NOTICE:
             said = f"{len(json.dumps(said))} bytes: read them again"
         if (size := len(json.dumps({spec: said}))) > room:
-            more += 1
-            continue
+            return shown | _left_out(len(taken) - at)
         shown[spec] = said
         room -= size
-    return shown | (_left_out(more) if more else {})
+    return shown
 
 
 def _label(root: Path, run_id: str, verdict: dict[str, Any], write: Callable[[], None]) -> None:
