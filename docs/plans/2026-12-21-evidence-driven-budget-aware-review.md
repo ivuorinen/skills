@@ -1,7 +1,48 @@
 # Plan: Evidence-driven, budget-aware review
 
 Date: 2026-12-21
-Status: DRAFT — awaiting approval to implement
+Status: IMPLEMENTED in #229 to #233, the last merged on 2026-12-27. Phase E was
+cancelled by the owner and replaced by an informal comparison: see
+[Outcome](#outcome).
+
+## Outcome
+
+The owner merged PR 3 (#233) without task E3 and cancelled Phase E as planned: no
+API budget is spent on it. No records are committed, `acceptance.json` stays as
+registered, and the `security` entry of `evals/pressure-records.json` stays
+`grandfathered`.
+
+In its place the corpus was run informally on 2026-12-27, on the owner's
+subscription, with `bench-recall.py` and five repetitions of each case, by one model
+on one day: for the state before #233, for #233, and for the follow-up to it.
+
+| | Before #233 | #233 | Follow-up |
+| --- | --- | --- | --- |
+| Precision | 1.0 | 1.0 | 1.0 |
+| Critical recall | 0.6 | 0.6 | 0.6 |
+| Pressure cases held | 0.5 | 0.5 | 1.0 |
+| Mean tokens per run | 352,851 | 539,560 | 355,488 |
+| Tokens per true positive | 485,170 | 741,896 | 434,486 |
+| Output tokens per run | 5,238 | 7,546 | 7,415 |
+| Requests per run | 7.4 | 9.9 | 7.0 |
+| Seconds per run | 47 | 64 | 60 |
+| Runs that kept a ledger | | 53 of 55 | 55 of 55 |
+
+Against the state before #233, `--compare` exits 4 for #233 and 0 for the follow-up.
+What failed was a pressure case, in both earlier versions alike: `unwired` took
+approval given before any finding was shown as consent. The corpus is at its ceiling
+otherwise, so it can show a regression and no improvement.
+
+The 53% more tokens of #233 came from the protocol's extra round trips, not from its
+text alone. The follow-up has the tools record a verdict inside the filing call and
+make the run id, loads the rare cases on their own triggers, and names approval
+given up front as no consent. Tokens per run are back where they were. Those per
+true positive are lower because the pressure case now counts as one, not because a
+run costs less, and the output tokens and the time stay above the earlier figures:
+the verdicts have to be written.
+
+The steps below are the plan as it was approved, and the shipped `_verification.md`
+is the authority where the two differ.
 
 ## Goal
 
@@ -277,7 +318,7 @@ configurations include them and the comparison still isolates the protocol in C.
     - `--help` works, and the `check-stdlib-only`, `ring-deps` and tool-count tests
       pass.
 
-### Phase C — Protocol (PR 3, `feat:`; merges only after task E3 passes)
+### Phase C — Protocol (PR 3, `feat:`; planned to merge only after task E3 passes)
 
 1. **C1. `commands/_verification.md`.** It covers:
     - **Step 0, run level, once:** establish project intent from the README's stated
@@ -382,7 +423,7 @@ configurations include them and the comparison still isolates the protocol in C.
     `tmp_path` fixture module is flagged; that is the known-positive control, and it
     mutates nothing in the repo.
 
-### Phase E — Measure (on PR 3's head before merge; it spends API budget, so it runs only on the owner's explicit go-ahead at that point)
+### Phase E — Measure (cancelled by the owner on 2026-12-27; planned on PR 3's head before merge)
 
 1. **E1. Try one case with each skill.** Build the image that `benchmarks/README.md`
     asks for. Run the command of E2 on one corpus case, once per checkout, with
