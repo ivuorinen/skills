@@ -11,6 +11,7 @@ import os
 import runpy
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -963,9 +964,19 @@ def _lines(runs: Path, run: str = "size") -> list[bytes]:
     return (runs / f"{run}.jsonl").read_bytes().splitlines(keepends=True)
 
 
-def test_a_new_run_id_is_valid_and_its_own(tmp_path):
-    ids = {ledger.new_run_id() for _ in range(20)}
-    assert len(ids) == 20
+def test_a_new_run_id_is_valid_and_tells_two_of_one_minute_apart(tmp_path, monkeypatch):
+    class Clock:
+        """Stands still, so that only the random part differs."""
+
+        @staticmethod
+        def now(tz):
+            return datetime(2026, 12, 27, 9, 5, 30, tzinfo=tz)
+
+    parts = iter(["00ff", "a1b2"])
+    monkeypatch.setattr(ledger, "datetime", Clock)
+    monkeypatch.setattr(ledger.secrets, "token_hex", lambda _size: next(parts))
+    ids = [ledger.new_run_id(), ledger.new_run_id()]
+    assert ids == ["run-20261227-0905-00ff", "run-20261227-0905-a1b2"]
     assert all(ledger.ledger_file(tmp_path, run_id) for run_id in ids)
 
 

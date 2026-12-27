@@ -1211,9 +1211,11 @@ def test_a_filing_says_why_it_is_not_verified(tmp_path, monkeypatch):
     assert "unverified" in index.read_text(encoding="utf-8")
 
 
-def test_the_server_keeps_the_run_that_no_call_has_to_name(tmp_path):
+def test_the_server_keeps_the_run_that_no_call_has_to_name(tmp_path, monkeypatch):
     _ledger_repo(tmp_path)
     mod = _load()
+    made = iter(["run-one", "run-two"])
+    monkeypatch.setattr(mod.ledger, "new_run_id", lambda: next(made))
     base = {"project_dir": str(tmp_path)}
     intent = {**base, "kind": "intent", "location": "src/app.py:1", "scope": "auth"}
 
@@ -1226,9 +1228,9 @@ def test_the_server_keeps_the_run_that_no_call_has_to_name(tmp_path):
     assert nothing_yet["isError"] is True
     assert "no run yet in this session" in nothing_yet["content"][0]["text"]
     first = run_of()
-    assert run_of() == first
+    assert run_of() == first == "run-one"
     second = run_of(run_id="new")
-    assert run_of() == second != first
+    assert run_of() == second == "run-two"
     assert run_of(run_id=first) == first == run_of()
     refused = _call(mod, "np_ledger_append", intent | {"run_id": "../x"})
     assert refused["isError"] is True
