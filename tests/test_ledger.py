@@ -1127,6 +1127,30 @@ def test_summary_names_a_verdict_whose_source_has_moved_on(tmp_path):
     ]
 
 
+def test_summary_names_a_verified_candidate_that_no_finding_is_linked_to(tmp_path, monkeypatch):
+    """The ledger says verified and the finding does not, or there is none. Whoever got the
+    answer knows; a run that is taken up has only the ledger to learn it from."""
+    repo, runs = _repo(tmp_path)
+    _file(repo, runs)
+    _judged(runs, location="src/app.py:1", evidence=["src/app.py:1"])
+    _file(repo, runs, title="Open", location="src/app.py:3", verification="unverified")
+    assert ledger.summary(runs, "r1")["unfiled"] == []
+    append = ledger.append
+
+    def refuse_the_link(root, run_id, entry):
+        if "finding_id" in entry:
+            raise ledger.LedgerError("no room for this entry")
+        return append(root, run_id, entry)
+
+    monkeypatch.setattr(ledger, "append", refuse_the_link)
+    path, stored, _ = _file(repo, runs, title="Second", location="src/app.py:2")
+    assert ledger.summary(runs, "r1")["unfiled"] == [stored["cid"]]
+    monkeypatch.setattr(ledger, "append", append)
+    link = {k: stored[k] for k in ("kind", "cid", "status", "tier", "steps")}
+    ledger.append(runs, "r1", link | {"evidence": ["src/app.py:2"], "finding_id": path.stem})
+    assert ledger.summary(runs, "r1")["unfiled"] == []
+
+
 # ── query and summary ────────────────────────────────────────────────────────
 def test_query_filters_by_kind_status_and_overlapping_range(tmp_path):
     _, runs = _repo(tmp_path)

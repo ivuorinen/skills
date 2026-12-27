@@ -646,16 +646,19 @@ def _standing(entries: list[dict[str, Any]]) -> tuple[_Entries, _Entries]:
 
 
 def summary(root: Path, run_id: str) -> dict[str, Any]:
-    """Counts by kind, tier and status, the open hypotheses, the V3 refutations, and the
-    verdicts that are stale: `verified` or `refuted` on source that is not `unchanged`.
+    """Counts by kind, tier and status, the open hypotheses, the V3 refutations, the
+    verdicts that are stale: `verified` or `refuted` on source that is not `unchanged`, and
+    the verified candidates that no verdict links to a finding (`unfiled`).
 
     A candidate's tier is its highest and its status the latest verdict's at that
     tier. An open hypothesis is a candidate with none: never judged, or judged at a
-    lower tier, where a verdict was asked for less.
+    lower tier, where a verdict was asked for less. A filing that stopped part-way leaves
+    its candidate unfiled, and this is all that tells a later session of it.
     """
     entries = read(root, run_id)
     candidates, verdicts = _standing(entries)
     latest = {cid: v["status"] for cid, v in verdicts.items()}
+    linked = {e["cid"] for e in entries if "finding_id" in e}
     kinds = Counter(e["kind"] for e in entries)
     repo = findings.project_of(root)
     states = {
@@ -682,6 +685,7 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
             for cid, state in states.items()
             if state != "unchanged"
         ],
+        "unfiled": [cid for cid, s in latest.items() if s == "verified" and cid not in linked],
     }
 
 
@@ -712,7 +716,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = {
         "append": "check one entry against the run and append it",
         "query": "the run's entries, filtered, each with its anchor_state",
-        "summary": "counts, open hypotheses, V3 refutations and stale verdicts",
+        "summary": "counts, open hypotheses, V3 refutations, stale and unfiled verdicts",
     }
     for name, help_text in commands.items():
         cmd = sub.add_parser(name, help=help_text, description=help_text)

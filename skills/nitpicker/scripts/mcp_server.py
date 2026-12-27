@@ -1504,8 +1504,9 @@ def _ledger_append(args: dict) -> str:
     "np_ledger_query",
     "Read a run's ledger. With `summary: true`: counts by kind, by tier (each "
     "candidate's highest) and by status (each candidate's latest verdict at that tier), the "
-    "candidates with no such verdict (open hypotheses), the cid of every V3 refutation, and "
-    "the verdicts whose source is no longer what was judged (`stale`). "
+    "candidates with no such verdict (open hypotheses), the cid of every V3 refutation, "
+    "the verdicts whose source is no longer what was judged (`stale`), and the verified "
+    "candidates that no finding is linked to (`unfiled`). "
     "Otherwise the entries, filtered by `kind`, `status` and `overlapping` "
     "('path:A-B', any anchor in that range), each with `anchor_state`: 'unchanged' "
     "only when every anchor was read and still matches, which is what licenses "

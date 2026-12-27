@@ -16,6 +16,11 @@ it still stands.
 - **`stale` in the summary.** A verdict whose source is not `unchanged`. Judge a
   refutation again on an anchor that the tool can read, or report the candidate
   as open.
+- **`unfiled` in the summary.** A verified candidate that no finding is linked to:
+  its filing stopped part-way. Take the open finding at its location through the
+  steps below, as if a verdict named it. Where there is none, file it.
+- **No `stale` or no `unfiled` in the summary.** The server is older than this
+  text and has not looked: run `ledger.py summary <run-id>` instead.
 - **The tier rises.** A verdict counts for the tier it was given at. Append the
   candidate at the new tier, do the steps that tier adds, and append the verdict
   again; until then it is an open hypothesis. A verdict refused for its tier
