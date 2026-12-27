@@ -40,9 +40,9 @@ These checks see source that changed, not source that changed and changed back.
    has left it so.
 2. Judge again, with that `finding_id` in the verdict.
 3. Look at the finding before you act on the result. When it is no longer open,
-   whatever its label says, or no longer reads `unverified`, another session has
-   judged it since: leave it as it is, and name it in the summary with both
-   verdicts.
+   whatever its label says, no longer reads `unverified`, or is not what you filed,
+   another session has judged it since: leave it as it is, and name it in the
+   summary with both verdicts.
 4. Otherwise, on `verified`, file it again with `findings.py new --force` and the
    same auditor, area and title, then append the verdict once more. That takes
    the new anchors, which a label changed back by hand does not. Where that append

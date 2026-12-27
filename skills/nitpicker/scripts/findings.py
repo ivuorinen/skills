@@ -1830,19 +1830,44 @@ def _over_open(path: Path, fm: dict[str, str], found: str | None) -> dict[str, s
     return fm | kept
 
 
-def verify(root: Path, path: Path) -> None:
+def verify(root: Path, path: Path, filed: str) -> None:
     """Mark the finding at `path` verified, unless it is open no more.
 
     For a filing that is only complete once something else is written: it files the
     finding unverified and calls this last, so one that stops part-way claims too little.
+    `filed` is the text it wrote. A file that holds another is refused: the id is of the
+    title and the area, so another session's claim on them is at the same path.
     """
     with store_lock(root):
         _refuse_symlink(root, path)
         if path.exists():
-            fm, title, body = parse_finding(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
+            if text != filed:
+                raise FindingError(
+                    f"finding {path.stem} is not what was filed: it was changed or replaced since"
+                )
+            fm, title, body = parse_finding(text)
             fm = fm | {"verification": "verified"}
             _refuse_unanchored(fm)
             _atomic_write(path, render_finding(fm, title, body))
+
+
+def _refuse_refiled(path: Path, title: str, area: str, ledger: dict[str, dict]) -> None:
+    """Refuse a finding that is open at `path` already, or is in the ledger as resolved."""
+    if path.exists():
+        try:
+            fm, held, _ = parse_finding(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            fm, held = {}, ""
+        if (held, fm.get("area", "")) != (title, area):
+            raise FindingError(f"id collision with different finding ({held!r}) at {path}")
+        raise FindingError(
+            f"finding {path.stem} already exists at {path}; use --force to overwrite"
+        )
+    if path.stem in ledger:
+        raise FindingError(
+            f"finding {path.stem} already exists (resolved) in the ledger; use --force to re-open"
+        )
 
 
 def new_finding(
@@ -1858,6 +1883,7 @@ def new_finding(
     location: str = "",
     verification: str = "unverified",
     refs: Sequence[str] = (),
+    written: list[str] | None = None,
 ) -> Path:
     """File a new open finding and return the path written.
 
@@ -1883,6 +1909,9 @@ def new_finding(
     its own fingerprint. `verification` says whether the claim was checked
     against source; `verified` needs at least one fingerprinted anchor among the
     location and the refs, so a bare assertion cannot be filed as proven.
+
+    `written` takes the text of the file, for a caller that calls `verify` later: read
+    from the disk once the lock is released, it could be another session's.
     """
     _check_auditor(auditor)
     # Redact and strip before hashing: the id is derived from title+area, so
@@ -1911,22 +1940,7 @@ def new_finding(
         records = read_ledger(root)
         ledger = {r["id"]: r for r in records if r.get("id")}
         if not force:
-            if path.exists():
-                try:
-                    efm, etitle, _ = parse_finding(path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeDecodeError):
-                    efm, etitle = {}, ""
-                if (etitle, efm.get("area", "")) != (title, area):
-                    raise FindingError(
-                        f"id collision with different finding ({etitle!r}) at {path}"
-                    )
-                raise FindingError(
-                    f"finding {fid} already exists at {path}; use --force to overwrite"
-                )
-            if fid in ledger:
-                raise FindingError(
-                    f"finding {fid} already exists (resolved) in the ledger; use --force to re-open"
-                )
+            _refuse_refiled(path, title, area, ledger)
         if force and fid in ledger:
             # write_ledger below refuses to run if the ledger has an unparseable
             # line; check that BEFORE materializing the open file, so a corrupt
@@ -1943,7 +1957,10 @@ def new_finding(
         path.parent.mkdir(parents=True, exist_ok=True)
         # Durable before the ledger rewrite below drops the record, so a crash
         # cannot lose a re-opened finding from both halves (reliability-ce1b17bb).
-        _atomic_write(path, render_finding(_over_open(path, fm, found), title, body))
+        text = render_finding(_over_open(path, fm, found), title, body)
+        _atomic_write(path, text)
+        if written is not None:
+            written.append(text)
         if force and fid in ledger:
             # Re-opening a resolved finding: drop its ledger record only AFTER the
             # open file exists, so a crash leaves it open+ledger (which validate

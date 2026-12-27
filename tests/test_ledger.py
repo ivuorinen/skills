@@ -1113,6 +1113,24 @@ def test_a_filing_that_stops_part_way_leaves_no_verified_finding(tmp_path, monke
     assert linked == ([None] if fails == "the link" else [None, path.stem])
 
 
+@pytest.mark.parametrize("over", [{"body": "Another claim."}, {"location": "src/app.py:2"}])
+def test_a_finding_that_another_session_has_replaced_is_not_labelled(tmp_path, monkeypatch, over):
+    """It is at the same path, since its id is, but the verdict was on what this call filed."""
+    repo, runs = _repo(tmp_path)
+    file, link = ledger.findings.new_finding, ledger.findings.append_jsonl
+    theirs = {**_filing(**over), "verification": "unverified"}
+
+    def replaced_after(root, path, entry):
+        link(root, path, entry)
+        if "finding_id" in entry:
+            file(repo / "docs/audit/findings", **theirs, force=True)
+
+    monkeypatch.setattr(ledger.findings, "append_jsonl", replaced_after)
+    path, _, refused = _file(repo, runs)
+    assert f"finding {path.stem} is not what was filed" in refused
+    assert _frontmatter(path)["verification"] == "unverified"
+
+
 def test_an_unverified_filing_is_recorded_as_one(tmp_path):
     repo, runs = _repo(tmp_path)
     path, stored, refused = _file(repo, runs, verification="unverified")

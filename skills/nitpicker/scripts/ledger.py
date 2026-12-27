@@ -546,11 +546,13 @@ def file_finding(
         "evidence": [filing["location"], *filing["refs"]],
     }
     stored = append(root, run_id, verdict)
-    path = findings.new_finding(store, **{**filing, "verification": "unverified"})
+    written: list[str] = []
+    unverified = {**filing, "verification": "unverified"}
+    path = findings.new_finding(store, **unverified, written=written)
     try:
         stored = append(root, run_id, verdict | {"finding_id": path.stem})
         if filing["verification"] == "verified":
-            findings.verify(store, path)
+            findings.verify(store, path, written[0])
     except (findings.FindingError, OSError) as e:
         return path, stored, str(e)
     return path, stored, ""
