@@ -16,9 +16,9 @@ trigger instead — `_findings-store` before the first store operation,
 `_verification` before the first candidate is recorded, `_verification-again`
 when a verdict no longer stands, `_committing` before a commit, `_documentation`
 before a fix or a `docs` finding, `_task-list` when the tree already holds a step's
-work or the task list holds another run's open entry or refuses a change,
-`_formatting` after a run writes files,
-`_audit-coverage` for `audit`. Each trigger is stated in `_conventions.md` and in
+work, an entry is to be deleted, or the task list holds another run's open entry,
+does not take a change, or answers as another list, `_formatting` after a run writes
+files, `_audit-coverage` for `audit`. Each trigger is stated in `_conventions.md` and in
 SKILL.md's execution order, and both are binding: a protocol not loaded is a
 protocol not followed. Rules that hold in *every* run — the finding contract,
 redaction, the migration consent gate, the run protocol's shape — stay in the

@@ -15,7 +15,7 @@ loaded is a protocol not followed, so these triggers are binding:
 | `_verification-again` | a verdict no longer stands, or a run is resumed |
 | `_committing` | before creating any commit |
 | `_documentation` | before applying a fix, or filing a `docs` finding |
-| `_task-list` | the tree already holds the work of a step, or the list holds an open entry of this command from another run, refuses a change, or answers without `list_id` or with `persistent: false` |
+| `_task-list` | the tree already holds the work of a step, an entry is to be deleted, or the list holds an open entry of this command or plan from another run, refuses a change or leaves one without an answer, or answers with another `list_id` or none, or with `persistent: false` |
 | `_formatting` | after a run writes files of the project |
 | `_audit-coverage` | `audit` only, at run start |
 
@@ -51,10 +51,8 @@ Severity reflects actual risk, never preference.
   begins, and closes every step before reporting: one `np_task_create` per step
   where the session exposes the nitpicker MCP tools (`np_task_update` closes it),
   else the harness's own tracker (`TaskCreate`/`TodoWrite` in Claude Code).
-  - Read the list first. Load `_task-list` where another run of this command, or of
-    this plan, left an open entry, where the tree already holds the work of a step,
-    where an answer says `persistent: false` or has no `list_id`, or where the list
-    refuses a change.
+  - Read the list first. The table above says when to load `_task-list`, then and at
+    each later answer.
   - An entry carries the step's id and title, never a restatement of the step, with
     `anchors` where the step names files (all of them, or none where the list
     refuses one), and `metadata.run`: the command and all the user asked with it,

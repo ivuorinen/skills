@@ -58,7 +58,7 @@ which binds `teach` alone, and all are named here, one level from this file:
 | [commands/_verification-again.md](commands/_verification-again.md) | a verdict no longer stands, or a run is resumed |
 | [commands/_committing.md](commands/_committing.md) | before creating any commit |
 | [commands/_documentation.md](commands/_documentation.md) | before applying a fix, or filing a `docs` finding |
-| [commands/_task-list.md](commands/_task-list.md) | the tree already holds the work of a step, or the task list holds an open entry of this command from another run, refuses a change, or answers without `list_id` or with `persistent: false` |
+| [commands/_task-list.md](commands/_task-list.md) | the tree already holds the work of a step, an entry is to be deleted, or the task list holds an open entry of this command or plan from another run, refuses a change or leaves one without an answer, or answers with another `list_id` or none, or with `persistent: false` |
 | [commands/_formatting.md](commands/_formatting.md) | after a run writes files of the project |
 | [commands/_audit-coverage.md](commands/_audit-coverage.md) | `audit` only, at run start |
 | [commands/_teach-formats.md](commands/_teach-formats.md) | `teach` only |
