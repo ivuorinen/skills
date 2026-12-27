@@ -538,13 +538,21 @@ def cited(repo: Path, refs: Sequence[str]) -> dict[str, str]:
 
 
 def _label(root: Path, run_id: str, verdict: dict[str, Any], write: Callable[[], None]) -> None:
-    """Call `write` if `verdict` is still what its candidate stands at, with no append between."""
+    """Call `write` if `verdict` is still what its candidate stands at, with no append between,
+    and its source is what was fingerprinted. No lock holds the source: an edit can still
+    come in the moment after that look, and `stale` in the summary names it then."""
     with findings.store_lock(root):
         held = _read(root, ledger_file(root, run_id))
         if _standing(held)[1].get(verdict["cid"]) != verdict:
             raise LedgerError(
                 f"the verdict on candidate {verdict['cid']} no longer stands: it was judged "
                 "again, or its tier raised, since the finding was filed"
+            )
+        state = findings.anchors_state(findings.project_of(root), _anchors(verdict))
+        if state in ("changed", "missing"):
+            raise LedgerError(
+                f"the source of the verdict on candidate {verdict['cid']} is {state} since it "
+                "was judged"
             )
         write()
 

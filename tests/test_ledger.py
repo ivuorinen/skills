@@ -1205,6 +1205,33 @@ def test_a_finding_whose_verdict_no_longer_stands_is_not_labelled(tmp_path, monk
     assert _frontmatter(path)["verification"] == "unverified"
 
 
+@pytest.mark.parametrize("now", [SOURCE.replace("allowed(q)", "ok(q)"), None])
+def test_a_finding_whose_source_changes_as_it_is_filed_is_not_labelled(tmp_path, monkeypatch, now):
+    """The last append took the fingerprints, and the label comes after it."""
+    repo, runs = _repo(tmp_path)
+    source, link = repo / "src/app.py", ledger.findings.append_jsonl
+
+    def edited_after(root, path, entry):
+        link(root, path, entry)
+        if "finding_id" in entry:
+            source.unlink() if now is None else source.write_text(now, "utf-8")
+
+    monkeypatch.setattr(ledger.findings, "append_jsonl", edited_after)
+    path, stored, refused = _file(repo, runs, location="src/app.py:2-3")
+    state = "missing" if now is None else "changed"
+    assert f"the source of the verdict on candidate {stored['cid']} is {state}" in refused
+    assert _frontmatter(path)["verification"] == "unverified"
+
+
+def test_a_ref_that_has_no_fingerprint_does_not_keep_the_label_away(tmp_path):
+    """Nothing says that it changed, and the verdict rests on the ref that has one."""
+    repo, runs = _repo(tmp_path)
+    path, stored, refused = _file(repo, runs, refs=["src/gone.py:1"])
+    assert stored["evidence"][-1] == "src/gone.py:1"
+    assert refused == ""
+    assert _frontmatter(path)["verification"] == "verified"
+
+
 def test_an_unverified_filing_is_recorded_as_one(tmp_path):
     repo, runs = _repo(tmp_path)
     path, stored, refused = _file(repo, runs, verification="unverified")
