@@ -1552,27 +1552,8 @@ def _source_file(repo_root: Path, path: str) -> Path | None:
     return target if target.is_relative_to(repo_root.resolve()) else None
 
 
-def location_fingerprint(repo_root: Path, spec: str) -> str | None:
-    """A short digest of the source at `spec` (`path:12` or `path:12-40`), or None.
-
-    `reverify` costs a full model pass per open finding, and most of that spend
-    is provably wasted: the code the finding cites usually has not moved. A
-    fingerprint recorded at filing time lets that command answer "did the
-    evidence change?" by reading a few lines instead of re-reasoning over the
-    whole finding.
-
-    Returns None rather than raising for every input it cannot fingerprint — an
-    `area` naming a directory, a subsystem, or a file that is gone. Provenance
-    is an optimization; refusing to file a finding because its location could
-    not be hashed would trade a real defect for a missing cache key.
-
-    ponytail: the digest is over the cited line range, so an unrelated edit
-    *above* it shifts the lines and invalidates the fingerprint even though the
-    evidence text is unchanged. That direction is the safe one — it costs a
-    re-check, never a missed change. Anchoring to the enclosing symbol
-    (`context_pack.symbols_of`) would survive line drift, if the wasted
-    re-checks ever measure.
-    """
+def location_text(repo_root: Path, spec: str) -> str | None:
+    """The source at `spec` (`path:12` or `path:12-40`), or None where it cannot be read."""
     match = _LOCATION_SPEC.match(spec.strip())
     if not match:
         return None
@@ -1596,8 +1577,37 @@ def location_fingerprint(repo_root: Path, spec: str) -> str | None:
     # lines than the finding cites.
     if start < 1 or end < start or end > len(lines):
         return None
-    excerpt = "\n".join(lines[start - 1 : end])
-    return hashlib.sha256(excerpt.encode("utf-8")).hexdigest()[:16]
+    return "\n".join(lines[start - 1 : end])
+
+
+def text_digest(text: str) -> str:
+    """The fingerprint of source that `location_text` read."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def location_fingerprint(repo_root: Path, spec: str) -> str | None:
+    """A short digest of the source at `spec` (`path:12` or `path:12-40`), or None.
+
+    `reverify` costs a full model pass per open finding, and most of that spend
+    is provably wasted: the code the finding cites usually has not moved. A
+    fingerprint recorded at filing time lets that command answer "did the
+    evidence change?" by reading a few lines instead of re-reasoning over the
+    whole finding.
+
+    Returns None rather than raising for every input it cannot fingerprint — an
+    `area` naming a directory, a subsystem, or a file that is gone. Provenance
+    is an optimization; refusing to file a finding because its location could
+    not be hashed would trade a real defect for a missing cache key.
+
+    ponytail: the digest is over the cited line range, so an unrelated edit
+    *above* it shifts the lines and invalidates the fingerprint even though the
+    evidence text is unchanged. That direction is the safe one — it costs a
+    re-check, never a missed change. Anchoring to the enclosing symbol
+    (`context_pack.symbols_of`) would survive line drift, if the wasted
+    re-checks ever measure.
+    """
+    text = location_text(repo_root, spec)
+    return None if text is None else text_digest(text)
 
 
 # A stored ref: the coordinate, then `@` and its fingerprint when one was taken.
@@ -1813,6 +1823,15 @@ def _over_open(path: Path, fm: dict[str, str], found: str | None) -> dict[str, s
     if not found and _is_date(held.get("found", "")):
         kept["found"] = held["found"]
     return fm | kept
+
+
+def unverify(root: Path, path: Path) -> None:
+    """Mark the finding at `path` unverified, unless it is open no more."""
+    with store_lock(root):
+        _refuse_symlink(root, path)
+        if path.exists():
+            fm, title, body = parse_finding(path.read_text(encoding="utf-8"))
+            _atomic_write(path, render_finding(fm | {"verification": "unverified"}, title, body))
 
 
 def new_finding(

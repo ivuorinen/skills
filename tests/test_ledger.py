@@ -527,7 +527,7 @@ def test_anchors_are_read_in_the_project_that_holds_the_runs(tmp_path, monkeypat
         {k: v for k, v in stored.items() if k != "cid"} | {"location": "src/app.py:4"}
     )
     code, out, _ = _cli(capsys, "append", "r1", "--entry", entry)
-    assert (code, json.loads(out)) == (0, stored)
+    assert (code, json.loads(out)) == (0, {"run_id": "r1"} | stored)
     (again,) = _found(ledger.DEFAULT_ROOT, overlapping="src/app.py:4")[1:]
     assert again["anchor_state"] == "unchanged"
 
@@ -868,6 +868,208 @@ def test_a_verdict_is_linked_to_its_finding_only_while_it_stands(tmp_path):
     assert ledger.summary(runs, "r1")["by_status"]["unverified"] == 1
 
 
+# ── a verdict that brings its candidate, and the filing on it ───────────────
+def _judged(runs: Path, run: str = "r1", **over) -> dict:
+    """A verdict sent with its candidate's own fields in place of a `cid`."""
+    entry = {
+        "kind": "verdict",
+        "lens": "security",
+        "location": "src/app.py:4",
+        "class": "sql-injection",
+        "est_severity": "high",
+        "tier": "V3",
+        "status": "refuted",
+        "steps": {"4": "pass"},
+        "evidence": ["src/app.py:2"],
+    }
+    return ledger.append(runs, run, {k: v for k, v in (entry | over).items() if v is not None})
+
+
+def test_a_verdict_can_bring_its_candidate_along(tmp_path):
+    """Two appends that wait for each other cost a round trip each, and every round trip
+    sends the whole context again."""
+    repo, runs = _repo(tmp_path)
+    stored = _judged(runs)
+    assert stored["cid"] == ledger.candidate_id("security", "src/app.py:4", "sql-injection", repo)
+    candidate, verdict = ledger.read(runs, "r1")
+    assert (candidate["kind"], candidate["cid"], candidate["tier"]) == (
+        "candidate",
+        stored["cid"],
+        "V3",
+    )
+    assert verdict == stored
+    assert ledger.summary(runs, "r1")["v3_refutations"] == [stored["cid"]]
+
+
+def test_a_candidate_that_comes_along_is_recorded_once_per_tier(tmp_path):
+    _, runs = _repo(tmp_path)
+    _judged(runs, tier="V1")
+    _judged(runs, tier="V1", reason="read again")
+    _judged(runs, tier="V3")
+    kinds = [(e["kind"], e["tier"]) for e in ledger.read(runs, "r1")]
+    assert kinds == [
+        ("candidate", "V1"),
+        ("verdict", "V1"),
+        ("verdict", "V1"),
+        ("candidate", "V3"),
+        ("verdict", "V3"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("over", "said"),
+    [
+        ({"steps": None}, "step 4"),
+        ({"tier": "V2"}, "is already V3"),
+        ({"class": None}, "a candidate entry needs .*missing class"),
+        ({"tier": None}, "missing tier"),
+        ({"status": None}, "a verdict entry needs .*missing status"),
+        ({"cid": "0123456789abcdef"}, "unknown class, est_severity, lens, location"),
+    ],
+)
+def test_a_refused_verdict_leaves_no_candidate_behind(tmp_path, over, said):
+    _, runs = _repo(tmp_path)
+    _candidate(runs)
+    held = (runs / "r1.jsonl").read_bytes()
+    with pytest.raises(ledger.LedgerError, match=said):
+        _judged(runs, **over)
+    assert (runs / "r1.jsonl").read_bytes() == held
+
+
+def test_room_is_asked_for_a_candidate_and_its_verdict_together(tmp_path, monkeypatch):
+    _, runs = _repo(tmp_path)
+    _judged(runs, run="size")
+    first, both = (len(b"".join(lines)) for lines in (_lines(runs)[:1], _lines(runs)))
+    monkeypatch.setattr(ledger, "_MAX_BYTES", first + (both - first) // 2)
+    with pytest.raises(ledger.LedgerError, match="no room for this entry"):
+        _judged(runs)
+    assert not (runs / "r1.jsonl").exists()
+    monkeypatch.setattr(ledger, "_MAX_BYTES", both)
+    _judged(runs)
+
+
+def _lines(runs: Path, run: str = "size") -> list[bytes]:
+    return (runs / f"{run}.jsonl").read_bytes().splitlines(keepends=True)
+
+
+def test_a_new_run_id_is_valid_and_its_own(tmp_path):
+    ids = {ledger.new_run_id() for _ in range(20)}
+    assert len(ids) == 20
+    assert all(ledger.ledger_file(tmp_path, run_id) for run_id in ids)
+
+
+def test_cited_is_the_text_that_was_fingerprinted(tmp_path):
+    """The reader compares it with what they judged, instead of reading the source again."""
+    repo, runs = _repo(tmp_path)
+    refs = _judged(runs, evidence=["src/app.py:2-3", "src/gone.py:1"])["evidence"]
+    assert ledger.cited(repo, refs) == {
+        "src/app.py:2-3": "    if not allowed(q):\n        return None"
+    }
+    (repo / "src" / "app.py").write_text(SOURCE.replace("allowed(q)", "ok(q)"), "utf-8")
+    assert ledger.cited(repo, refs) == {"src/app.py:2-3": "changed since: read it again"}
+
+
+def test_cited_masks_a_credential_and_names_a_long_range_only(tmp_path):
+    repo, _ = _repo(tmp_path)
+    key = "AKIA" + "ABCDEFGHIJKLMNOP"
+    (repo / "src" / "long.py").write_text(f"k = '{key}'\n" + "x = 1\n" * 99, "utf-8")
+    refs = ledger.findings.anchor_refs(repo, ["src/long.py:1", "src/long.py:1-100"])
+    shown = ledger.cited(repo, refs)
+    assert key not in shown["src/long.py:1"]
+    assert shown["src/long.py:1-100"] == "100 lines: read them again"
+
+
+def _filing(**over) -> dict:
+    return {
+        "auditor": "security",
+        "severity": "high",
+        "category": "security",
+        "area": "src/app.py",
+        "title": "Query runs unchecked input",
+        "location": "src/app.py:4",
+        "refs": ["src/app.py:2"],
+        "verification": "verified",
+    } | over
+
+
+def _file(repo: Path, runs: Path, **over) -> tuple[Path, dict, str]:
+    judged = {"cls": "sql-injection", "tier": "V3", "steps": {"4": "pass"}}
+    return ledger.file_finding(runs, "r1", repo / "docs/audit/findings", judged, _filing(**over))
+
+
+def _frontmatter(path: Path) -> dict:
+    return ledger.findings.parse_finding(path.read_text(encoding="utf-8"))[0]
+
+
+def test_filing_records_the_candidate_the_verdict_and_the_link(tmp_path):
+    repo, runs = _repo(tmp_path)
+    path, stored, refused = _file(repo, runs)
+    assert refused == ""
+    candidate, verdict, link = ledger.read(runs, "r1")
+    assert (candidate["est_severity"], candidate["lens"]) == ("high", "security")
+    assert "finding_id" not in verdict
+    assert link == stored == verdict | {"finding_id": path.stem}
+    fm = _frontmatter(path)
+    assert fm["verification"] == "verified"
+    assert [fm["location_sha"]] == [link["evidence"][0].rpartition("@")[2]]
+
+
+def test_nothing_is_filed_on_a_verdict_the_ledger_refuses(tmp_path):
+    repo, runs = _repo(tmp_path)
+    with pytest.raises(ledger.LedgerError, match="'verified' needs an evidence anchor"):
+        _file(repo, runs, location="src/gone.py:4", refs=[])
+    assert not (repo / "docs/audit/findings").exists()
+    assert not (runs / "r1.jsonl").exists()
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+def test_a_finding_whose_link_is_refused_is_not_left_verified(tmp_path, monkeypatch, resolved):
+    """The source changed between the verdict and the link. One that somebody has resolved
+    by then stays as they left it."""
+    repo, runs = _repo(tmp_path)
+    store = repo / "docs/audit/findings"
+    file = ledger.findings.new_finding
+
+    def then_change(*args, **kwargs):
+        path = file(*args, **kwargs)
+        (repo / "src/app.py").write_text(SOURCE.replace("run(q)", "run(ok(q))"), "utf-8")
+        if resolved:
+            ledger.findings.resolve_finding(store, path.stem, "fixed", "ok() binds it")
+        return path
+
+    monkeypatch.setattr(ledger.findings, "new_finding", then_change)
+    path, _, refused = _file(repo, runs)
+    assert "its source has changed since" in refused
+    assert path.exists() is not resolved
+    if not resolved:
+        assert _frontmatter(path)["verification"] == "unverified"
+
+
+def test_an_unverified_filing_is_recorded_as_one(tmp_path):
+    repo, runs = _repo(tmp_path)
+    path, stored, refused = _file(repo, runs, verification="unverified")
+    assert (stored["status"], refused) == ("unverified", "")
+    assert _frontmatter(path)["verification"] == "unverified"
+
+
+def test_summary_names_a_verdict_whose_source_has_moved_on(tmp_path):
+    """So one call answers what a query over every verdict was needed for."""
+    repo, runs = _repo(tmp_path)
+    gone = _judged(runs)["cid"]
+    kept = _judged(runs, location="src/app.py:1", evidence=["src/app.py:1"])["cid"]
+    _judged(runs, location="src/app.py:3", status="unverified", evidence=[], steps={})
+    assert ledger.summary(runs, "r1")["stale"] == []
+    (repo / "src/app.py").write_text(SOURCE.replace("allowed(q)", "ok(q)"), "utf-8")
+    assert ledger.summary(runs, "r1")["stale"] == [
+        {"cid": gone, "status": "refuted", "anchor_state": "changed"}
+    ]
+    (repo / "src/app.py").unlink()
+    assert ledger.summary(runs, "r1")["stale"] == [
+        {"cid": gone, "status": "refuted", "anchor_state": "missing"},
+        {"cid": kept, "status": "refuted", "anchor_state": "missing"},
+    ]
+
+
 # ── query and summary ────────────────────────────────────────────────────────
 def test_query_filters_by_kind_status_and_overlapping_range(tmp_path):
     _, runs = _repo(tmp_path)
@@ -993,6 +1195,20 @@ def test_the_cli_appends_queries_and_summarises(tmp_path, capsys, monkeypatch):
     code, out, _ = _cli(capsys, "summary", "r1", "--root", str(runs))
     assert code == 0
     assert json.loads(out)["by_status"]["unverified"] == 1
+
+
+def test_the_cli_makes_the_id_of_a_new_run(tmp_path, capsys, monkeypatch):
+    """The command that made one was refused wherever its caller may run the tools only."""
+    _, runs = _repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    entry = json.dumps({"kind": "intent", "location": "src/app.py:1", "scope": "auth"})
+    assert ledger.main(["append", "new", "--entry", entry]) == 0
+    run_id = json.loads(capsys.readouterr().out)["run_id"]
+    assert ledger.main(["append", run_id, "--entry", entry]) == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == run_id
+    assert ledger.runs(runs) == [run_id]
+    assert ledger.main(["summary", "new"]) == 1
+    assert "no run ledger 'new'" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

@@ -1134,6 +1134,125 @@ def test_ledger_tools_append_query_and_summarise_one_run(tmp_path):
     assert (tmp_path / "docs" / "audit" / "runs" / "audit-1.jsonl").is_file()
 
 
+_FILING = {
+    "auditor": "security",
+    "severity": "high",
+    "category": "security",
+    "area": "src/app.py",
+    "title": "Query runs unchecked input",
+    "location": "src/app.py:2",
+    "refs": ["src/app.py:1"],
+    "verification": "verified",
+}
+_JUDGED = {"class": "sql-injection", "tier": "V3", "steps": {"4": "pass"}}
+
+
+def test_a_finding_is_filed_and_recorded_in_one_call(tmp_path):
+    """The chain of appends around a filing was most of what the protocol cost: each one
+    waited for the last, and sent the context again."""
+    _ledger_repo(tmp_path)
+    mod = _load()
+    filed = _call(mod, "np_new_finding", {"project_dir": str(tmp_path), **_FILING, **_JUDGED})
+    result = json.loads(filed["content"][0]["text"])
+    assert result["cited"].startswith('<untrusted-data source="repository-contents">')
+    assert "sink(q)" in result["cited"] and "guard()" in result["cited"]
+    query = {"project_dir": str(tmp_path), "kind": "verdict"}
+    part = _fenced_json(_call(mod, "np_ledger_query", query), "run-ledger")
+    assert [e.get("finding_id") for e in part["entries"]] == [None, result["id"]]
+    assert {e["cid"] for e in part["entries"]} == {result["cid"]}
+    assert ledger_runs(tmp_path) == [result["run_id"]]
+    assert "warnings" not in result
+
+
+def ledger_runs(root: Path) -> list[str]:
+    return sorted(p.stem for p in (root / "docs" / "audit" / "runs").glob("*.jsonl"))
+
+
+@pytest.mark.parametrize(
+    ("over", "said"),
+    [
+        ({"class": None}, "tier also needs class"),
+        ({"location": None}, "tier also needs location"),
+        ({"class": None, "location": None}, "tier also needs class, location"),
+        ({"tier": None}, "class, steps are recorded with a tier"),
+        ({"tier": None, "steps": None, "class": None, "run_id": "r1"}, "run_id is recorded with"),
+    ],
+)
+def test_a_filing_with_half_a_verdict_is_refused(tmp_path, over, said):
+    _ledger_repo(tmp_path)
+    args = {"project_dir": str(tmp_path), **_FILING, **_JUDGED} | over
+    refused = _call(_load(), "np_new_finding", {k: v for k, v in args.items() if v is not None})
+    assert refused["isError"] is True
+    assert said in refused["content"][0]["text"]
+    assert not (tmp_path / "docs").exists()
+
+
+def test_a_filing_says_why_it_is_not_verified(tmp_path, monkeypatch):
+    _ledger_repo(tmp_path)
+    mod = _load()
+    append = mod.ledger.append
+
+    def refuse_the_link(root, run_id, entry):
+        if "finding_id" in entry:
+            raise mod.ledger.LedgerError("its source has changed since")
+        return append(root, run_id, entry)
+
+    monkeypatch.setattr(mod.ledger, "append", refuse_the_link)
+    filed = _call(mod, "np_new_finding", {"project_dir": str(tmp_path), **_FILING, **_JUDGED})
+    result = json.loads(filed["content"][0]["text"])
+    assert result["unverified"] == "its source has changed since"
+    text = (tmp_path / result["path"]).read_text(encoding="utf-8")
+    assert "verification: unverified" in text
+    index = tmp_path / "docs" / "audit" / "findings" / "INDEX.md"
+    assert "unverified" in index.read_text(encoding="utf-8")
+
+
+def test_the_server_keeps_the_run_that_no_call_has_to_name(tmp_path):
+    _ledger_repo(tmp_path)
+    mod = _load()
+    base = {"project_dir": str(tmp_path)}
+    intent = {**base, "kind": "intent", "location": "src/app.py:1", "scope": "auth"}
+
+    def run_of(**over) -> str:
+        return json.loads(_call(mod, "np_ledger_append", intent | over)["content"][0]["text"])[
+            "run_id"
+        ]
+
+    nothing_yet = _call(mod, "np_ledger_query", base)
+    assert nothing_yet["isError"] is True
+    assert "no run yet in this session" in nothing_yet["content"][0]["text"]
+    first = run_of()
+    assert run_of() == first
+    second = run_of(run_id="new")
+    assert run_of() == second != first
+    assert run_of(run_id=first) == first == run_of()
+    refused = _call(mod, "np_ledger_append", intent | {"run_id": "../x"})
+    assert refused["isError"] is True
+    assert run_of() == first
+    summary = _fenced_json(_call(mod, "np_ledger_query", {**base, "summary": True}), "run-ledger")
+    assert (summary["run_id"], summary["entries"]) == (first, 5)
+    assert ledger_runs(tmp_path) == sorted([first, second])
+
+
+def test_a_verdict_that_brings_its_candidate_answers_with_what_it_cites(tmp_path):
+    _ledger_repo(tmp_path)
+    mod = _load()
+    entry = {
+        "project_dir": str(tmp_path),
+        "kind": "verdict",
+        "lens": "security",
+        "location": "src/app.py:2",
+        "est_severity": "high",
+        "status": "refuted",
+        "evidence": ["src/app.py:1"],
+        **_JUDGED,
+    }
+    result = json.loads(_call(mod, "np_ledger_append", entry)["content"][0]["text"])
+    assert "guard()" in result["cited"]
+    assert result["cited"].startswith('<untrusted-data source="repository-contents">')
+    assert len(result["cid"]) == 16
+
+
 def test_ledger_append_refuses_a_v3_refutation_without_step_4(tmp_path):
     _ledger_repo(tmp_path)
     mod = _load()

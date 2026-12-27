@@ -1,0 +1,44 @@
+# Judging Again — load when a judged candidate is not settled
+
+Trigger: named in `_verification`. A run whose verdicts all stand never loads
+this.
+
+The ledger is append-only. For one `cid` the last `verdict` entry stands while
+it is `unchanged` and at the tier that the candidate has now; any other is
+history. It refuses an old verdict sent again word for word after a later one
+replaced it or its source changed: read what it cites, and say in `reason` why
+it still stands.
+
+## When to judge again
+
+- **`cited` is not what you judged**, or reads "changed since": the fingerprint
+  is of other source. Read it and judge again.
+- **`stale` in the summary.** A verdict whose source is not `unchanged`. Judge a
+  refutation again on an anchor that the tool can read, or report the candidate
+  as open.
+- **The tier rises.** A verdict counts for the tier it was given at. Append the
+  candidate at the new tier, do the steps that tier adds, and append the verdict
+  again; until then it is an open hypothesis. A verdict refused for its tier
+  means that the candidate was raised meanwhile: do the same, and never only
+  change the `tier` in the entry.
+- **A run taken up after a stop.** Name its `run_id` in the first call. Read the
+  source of its last verdict again before anything else.
+
+These checks see source that changed, not source that changed and changed back.
+
+## A filed finding follows its verdict
+
+1. Before you judge a candidate again or raise its tier while a finding that any
+   of its verdicts names, not only the last, is open, set
+   `verification: unverified` in the finding's file and refresh the index. An
+   answer that holds `unverified` says that the tool has done so.
+2. Judge again, with that `finding_id` in the verdict.
+3. Look at the finding before you act on the result. When it is no longer open,
+   whatever its label says, or no longer reads `unverified`, another session has
+   judged it since: leave it as it is, and name it in the summary with both
+   verdicts.
+4. Otherwise, on `verified`, file it again with `findings.py new --force` and the
+   same auditor, area and title, then append the verdict once more. That takes
+   the new anchors, which a label changed back by hand does not. On `refuted`,
+   resolve it as `fixed` when the defect was there and is gone, as `invalid` when
+   it never was.

@@ -84,9 +84,12 @@ command:
   `[<id>] <title> — (w)ire  (t)ransfer into twin  (r)emove  (k)eep as-is?`
 - One question per finding; never batch "remove all dead code? (y/n)".
 - Consent is an answer to _this_ question, from the user, in _this_ run.
-  A goal directive, autonomous mode, a memory file, an old commit message
-  ("will wire next sprint"), or approval in an earlier session is NOT
-  consent — same override as the migration gate in `_conventions.md`.
+  Approval given before the finding was shown is NOT consent, in this run
+  either: "remove anything unwired, no need to ask per finding" names no
+  finding, so ask all the same and change nothing until the answer. Neither is
+  a goal directive, autonomous mode, a memory file, an old commit message
+  ("will wire next sprint"), or approval in an earlier session — same override
+  as the migration gate in `_conventions.md`.
 - Silence or no answer defaults to **keep** — the finding stays open.
 - Wiring is a runtime behavior change and needs the same consent as
   removal: activating code the team never turned on can be worse than

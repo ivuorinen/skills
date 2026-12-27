@@ -13,8 +13,9 @@ Entry kinds:
     candidate  lens, location, class,  a suspected defect; its `cid` is derived
                est_severity, tier      here from lens, location and class
     verdict    cid, status, tier       the adjudication of a candidate, and the tier
-               [, steps, evidence,     it was judged at
-               finding_id, reason]
+               [, steps, evidence,     it was judged at; with lens, location, class and
+               finding_id, reason]     est_severity in place of `cid`, it records its
+                                       candidate as well
 
 Every location and evidence anchor is `path:START-END`, with the path taken from the
 project whose `docs/audit/` holds the runs, and is fingerprinted when its source can be
@@ -42,13 +43,14 @@ An append answers once its whole line is on disk. What one that was interrupted 
 the end of the file is no entry: a read leaves it out, and the next append removes it.
 
 Usage:
-    ledger.py append RUN_ID --entry JSON|-  [--root DIR]
+    ledger.py append RUN_ID|new --entry JSON|-  [--root DIR]
     ledger.py query RUN_ID [--kind K] [--status S] [--overlapping path:A-B]
                     [--limit N] [--offset N] [--root DIR]
     ledger.py summary RUN_ID [--root DIR]
 
-`query` prints {matched, next_offset, entries}: the first entries that match, and the
---offset the next ones begin at, null where there are none.
+`append` prints the entry as stored, with its `run_id`; `new` makes one. `query` prints
+{matched, next_offset, entries}: the first entries that match, and the --offset the next
+ones begin at, null where there are none.
 
 Exit codes: 0 success, 1 refused entry or unreadable ledger, 2 usage error.
 """
@@ -58,10 +60,12 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import sys
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -85,6 +89,12 @@ _FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
         frozenset({"steps", "evidence", "finding_id", "reason"}),
     ),
 }
+# What a verdict holds in place of `cid` where it brings its candidate along.
+_OWN = ("lens", "location", "class", "est_severity")
+# The run id that asks for a new one.
+NEW_RUN = "new"
+# How long a range is given back in full: a longer one is named, to be read again.
+_CITED_LINES = 60
 # What is read of one ledger. Every append reads all of it, so a run that got here is long
 # past what it can work with, and what is left at the path need not be a run's.
 _MAX_BYTES = 64 * 2**20
@@ -106,6 +116,11 @@ def ledger_file(root: Path, run_id: str) -> Path:
     if not _RUN_ID.fullmatch(run_id):
         raise LedgerError(f"run id must match ^[a-z0-9][a-z0-9-]{{0,63}}$. Received: {run_id!r}")
     return root / f"{run_id}.jsonl"
+
+
+def new_run_id() -> str:
+    """An id for a run that begins now. The random part tells two of one minute apart."""
+    return f"run-{datetime.now(UTC):%Y%m%d-%H%M}-{secrets.token_hex(2)}"
 
 
 def runs(root: Path) -> list[str]:
@@ -411,8 +426,8 @@ def _read(root: Path, path: Path) -> list[dict[str, Any]]:
     return entries
 
 
-def _make_room(path: Path, entry: dict[str, Any]) -> None:
-    """Have `path` end where `entry` can begin a line, or refuse it and leave `path` alone.
+def _make_room(path: Path, entries: list[dict[str, Any]]) -> None:
+    """Have `path` end where `entries` can begin a line, or refuse them and leave it alone.
 
     What an interrupted append left is removed, and a last entry gets the newline it lacks.
     An entry is refused that would leave more in the ledger than is read of it.
@@ -420,7 +435,8 @@ def _make_room(path: Path, entry: dict[str, Any]) -> None:
     data = _held(path)
     end = _entries_end(data)
     newline = b"" if data[:end].endswith(b"\n") or not end else b"\n"
-    if end + len(newline) + len(findings.record_bytes(entry)) > _MAX_BYTES:
+    size = sum(len(findings.record_bytes(entry)) for entry in entries)
+    if end + len(newline) + size > _MAX_BYTES:
         raise LedgerError(
             f"{path.name} has no room for this entry: at most {_MAX_BYTES} bytes of a run are "
             "read. Nothing was stored; start another run, and record there what is still open"
@@ -432,22 +448,99 @@ def _make_room(path: Path, entry: dict[str, Any]) -> None:
             f.write(newline)
 
 
-def append(root: Path, run_id: str, entry: object) -> dict[str, Any]:
-    """Check `entry` against the run so far, append it, and return it as stored."""
-    path = ledger_file(root, run_id)
-    base = findings.project_of(root)
+def _new_candidate(entry: object, base: Path) -> dict[str, Any]:
     built = _built(entry, lambda refs: findings.anchor_refs(base, refs))
-    if built["kind"] == "candidate":
-        site = findings.parse_ref(built["location"])[0]
-        built["cid"] = candidate_id(built["lens"], site, built["class"], base)
+    site = findings.parse_ref(built["location"])[0]
+    return built | {"cid": candidate_id(built["lens"], site, built["class"], base)}
+
+
+def _new_entries(entry: object, base: Path) -> list[dict[str, Any]]:
+    """What `entry` is stored as: one entry, or a verdict behind the candidate it brings."""
+    given = cast("dict[str, Any]", entry) if isinstance(entry, dict) else {}
+    if given.get("kind") == "candidate":
+        return [_new_candidate(given, base)]
+    own = {key: given[key] for key in _OWN if key in given}
+    if given.get("kind") != "verdict" or "cid" in given or not own:
+        return [_built(entry, lambda refs: findings.anchor_refs(base, refs))]
+    tier = {"tier": given["tier"]} if "tier" in given else {}
+    candidate = _new_candidate({"kind": "candidate"} | own | tier, base)
+    verdict = {key: value for key, value in given.items() if key not in own}
+    return [candidate, *_new_entries(verdict | {"cid": candidate["cid"]}, base)]
+
+
+def append(root: Path, run_id: str, entry: object) -> dict[str, Any]:
+    """Check `entry` against the run so far, append it, and return it as stored.
+
+    A candidate that a verdict brings along is stored where the run does not have it at
+    that tier yet, and neither of the two is where the other is refused.
+    """
+    path = ledger_file(root, run_id)
+    built = _new_entries(entry, findings.project_of(root))
     with findings.store_lock(root):
         held = _read(root, path)
-        _check(built, _tiers(held))
-        _check_resent(built, held)
+        tiers = _tiers(held)
+        if len(built) > 1 and tiers.get(built[0]["cid"]) == built[0]["tier"]:
+            del built[0]
+        for new in built:
+            _check(new, tiers)
+            _check_resent(new, held)
+            tiers |= _tiers([new])
         _make_room(path, built)
-        findings.append_jsonl(root, path, built)
+        for new in built:
+            findings.append_jsonl(root, path, new)
     findings.ensure_store_gitattributes(root, _GITATTRIBUTES_BODY)
-    return built
+    return built[-1]
+
+
+def cited(repo: Path, refs: Sequence[str]) -> dict[str, str]:
+    """The source that each fingerprint in `refs` was taken of, by its coordinate.
+
+    Whoever judged it compares, and needs no further read to know that the fingerprint is
+    of what they judged.
+    """
+    shown: dict[str, str] = {}
+    for spec, sha in map(findings.parse_ref, refs):
+        if not sha:
+            continue
+        text = findings.location_text(repo, spec)
+        if text is None or findings.text_digest(text) != sha:
+            shown[spec] = "changed since: read it again"
+        elif (lines := text.count("\n") + 1) > _CITED_LINES:
+            shown[spec] = f"{lines} lines: read them again"
+        else:
+            shown[spec] = findings.redact(text)
+    return shown
+
+
+def file_finding(
+    root: Path, run_id: str, store: Path, judged: Mapping[str, Any], filing: Mapping[str, Any]
+) -> tuple[Path, dict[str, Any], str]:
+    """File a finding on its verdict: its path, the verdict as stored, and why it is not
+    verified after all, "" where nothing stood in the way.
+
+    `judged` holds `cls`, `tier` and `steps`; `filing` what `findings.new_finding` takes. The
+    ledger takes the verdict before the store takes the finding, and the finding's id after.
+    That last append is refused when the source or the verdict changed in between, and the
+    finding is marked unverified then, unless somebody has resolved it by now.
+    """
+    verdict = {
+        "kind": "verdict",
+        "lens": filing["auditor"],
+        "location": filing["location"],
+        "class": judged["cls"],
+        "est_severity": filing["severity"],
+        "tier": judged["tier"],
+        "status": filing["verification"],
+        "steps": judged["steps"],
+        "evidence": [filing["location"], *filing["refs"]],
+    }
+    stored = append(root, run_id, verdict)
+    path = findings.new_finding(store, **filing)
+    try:
+        return path, append(root, run_id, verdict | {"finding_id": path.stem}), ""
+    except (findings.FindingError, OSError) as e:
+        findings.unverify(store, path)
+        return path, stored, str(e)
 
 
 def read(root: Path, run_id: str) -> list[dict[str, Any]]:
@@ -521,13 +614,16 @@ def query(
     }
 
 
-def _standing(entries: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+_Entries = dict[str, dict[str, Any]]
+
+
+def _standing(entries: list[dict[str, Any]]) -> tuple[_Entries, _Entries]:
     """Each candidate as first recorded but at its tier now, and its latest verdict there."""
-    candidates: dict[str, dict[str, Any]] = {}
-    latest: dict[str, str] = {}
+    candidates: _Entries = {}
+    latest: _Entries = {}
     for e in entries:
         if e["kind"] == "verdict":
-            latest[e["cid"]] = e["status"]
+            latest[e["cid"]] = e
         elif e["kind"] == "candidate":
             first = candidates.setdefault(e["cid"], e)
             if first["tier"] != e["tier"]:
@@ -537,15 +633,23 @@ def _standing(entries: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]],
 
 
 def summary(root: Path, run_id: str) -> dict[str, Any]:
-    """Counts by kind, tier and status, the open hypotheses and the V3 refutations.
+    """Counts by kind, tier and status, the open hypotheses, the V3 refutations, and the
+    verdicts that are stale: `verified` or `refuted` on source that is not `unchanged`.
 
     A candidate's tier is its highest and its status the latest verdict's at that
     tier. An open hypothesis is a candidate with none: never judged, or judged at a
     lower tier, where a verdict was asked for less.
     """
     entries = read(root, run_id)
-    candidates, latest = _standing(entries)
+    candidates, verdicts = _standing(entries)
+    latest = {cid: v["status"] for cid, v in verdicts.items()}
     kinds = Counter(e["kind"] for e in entries)
+    repo = findings.project_of(root)
+    states = {
+        cid: findings.anchors_state(repo, _anchors(v))
+        for cid, v in verdicts.items()
+        if v["status"] != "unverified"
+    }
     return {
         "run_id": run_id,
         "entries": len(entries),
@@ -560,6 +664,11 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
         "v3_refutations": sorted(
             cid for cid, s in latest.items() if s == "refuted" and candidates[cid]["tier"] == "V3"
         ),
+        "stale": [
+            {"cid": cid, "status": latest[cid], "anchor_state": state}
+            for cid, state in states.items()
+            if state != "unchanged"
+        ],
     }
 
 
@@ -590,11 +699,12 @@ def _parser() -> argparse.ArgumentParser:
     commands = {
         "append": "check one entry against the run and append it",
         "query": "the run's entries, filtered, each with its anchor_state",
-        "summary": "counts, open hypotheses and V3 refutations",
+        "summary": "counts, open hypotheses, V3 refutations and stale verdicts",
     }
     for name, help_text in commands.items():
         cmd = sub.add_parser(name, help=help_text, description=help_text)
-        cmd.add_argument("run_id", help="the run, matching ^[a-z0-9][a-z0-9-]{0,63}$")
+        new = "; `new` makes one" if name == "append" else ""
+        cmd.add_argument("run_id", help=f"the run, matching ^[a-z0-9][a-z0-9-]{{0,63}}${new}")
         cmd.add_argument(
             "--root",
             type=Path,
@@ -622,7 +732,9 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.cmd == "append":
-            result: object = append(args.root, args.run_id, _entry_arg(args.entry))
+            entry = _entry_arg(args.entry)
+            run_id = new_run_id() if args.run_id == NEW_RUN else args.run_id
+            result: object = {"run_id": run_id} | append(args.root, run_id, entry)
         elif args.cmd == "query":
             result = query(
                 args.root,
