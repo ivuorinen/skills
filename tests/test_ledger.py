@@ -990,6 +990,26 @@ def test_cited_masks_a_credential_and_names_a_long_range_only(tmp_path):
     assert shown["src/long.py:1-100"] == "100 lines: read them again"
 
 
+def test_cited_is_bounded_in_bytes_as_well(tmp_path):
+    """A minified file is one line, whatever its size, and a harness cuts a long answer.
+    The limit is on the whole answer, counted as it is sent, where a control character is
+    six bytes; what fits after a range that does not is still shown."""
+    repo, _ = _repo(tmp_path)
+    limit = ledger._CITED_BYTES
+    half = limit // 2 - 2  # the quotes
+    lines = ["x" * (limit - 1), "\x01" * (limit // 6 + 1), "a" * half, "b" * half, "c"]
+    (repo / "src" / "min.js").write_text("\n".join(lines), "utf-8")
+    specs = [f"src/min.js:{n}" for n in range(1, 6)]
+    shown = ledger.cited(repo, ledger.findings.anchor_refs(repo, specs))
+    assert shown == {
+        specs[0]: f"{limit + 1} bytes: read them again",
+        specs[1]: f"{(limit // 6 + 1) * 6 + 2} bytes: read them again",
+        specs[2]: lines[2],
+        specs[3]: lines[3],
+        specs[4]: "3 bytes: read them again",
+    }
+
+
 def _filing(**over) -> dict:
     return {
         "auditor": "security",

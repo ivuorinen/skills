@@ -95,6 +95,8 @@ _OWN = ("lens", "location", "class", "est_severity")
 NEW_RUN = "new"
 # How long a range is given back in full: a longer one is named, to be read again.
 _CITED_LINES = 60
+# And how much of an answer all of them may take, as JSON: a line has no length limit.
+_CITED_BYTES = 16_000
 # What is read of one ledger. Every append reads all of it, so a run that got here is long
 # past what it can work with, and what is left at the path need not be a run's.
 _MAX_BYTES = 64 * 2**20
@@ -498,9 +500,11 @@ def cited(repo: Path, refs: Sequence[str]) -> dict[str, str]:
     """The source that each fingerprint in `refs` was taken of, by its coordinate.
 
     Whoever judged it compares, and needs no further read to know that the fingerprint is
-    of what they judged.
+    of what they judged. A range that is too long, or finds no room in the answer beside
+    those before it, is named with its size instead.
     """
     shown: dict[str, str] = {}
+    room = _CITED_BYTES
     for spec, sha in map(findings.parse_ref, refs):
         if not sha:
             continue
@@ -509,8 +513,11 @@ def cited(repo: Path, refs: Sequence[str]) -> dict[str, str]:
             shown[spec] = "changed since: read it again"
         elif (lines := text.count("\n") + 1) > _CITED_LINES:
             shown[spec] = f"{lines} lines: read them again"
+        elif (size := len(json.dumps(quoted := findings.redact(text)))) > room:
+            shown[spec] = f"{size} bytes: read them again"
         else:
-            shown[spec] = findings.redact(text)
+            shown[spec] = quoted
+            room -= size
     return shown
 
 
