@@ -33,10 +33,11 @@ These checks see source that changed, not source that changed and changed back.
 
 ## A filed finding follows its verdict
 
-1. Before you judge a candidate again or raise its tier while a finding that any
-   of its verdicts names, not only the last, is open, set
-   `verification: unverified` in the finding's file and refresh the index. An
-   answer that holds `unverified` says that the tool has done so.
+1. Set `verification: unverified` in the finding's file and refresh the index, when
+   an append that names the finding is refused or fails, and before you judge a
+   candidate again or raise its tier while a finding that any of its verdicts names,
+   not only the last, is open. An answer that holds `unverified` says that the tool
+   has left it so.
 2. Judge again, with that `finding_id` in the verdict.
 3. Look at the finding before you act on the result. When it is no longer open,
    whatever its label says, or no longer reads `unverified`, another session has
@@ -44,6 +45,7 @@ These checks see source that changed, not source that changed and changed back.
    verdicts.
 4. Otherwise, on `verified`, file it again with `findings.py new --force` and the
    same auditor, area and title, then append the verdict once more. That takes
-   the new anchors, which a label changed back by hand does not. On `refuted`,
-   resolve it as `fixed` when the defect was there and is gone, as `invalid` when
-   it never was.
+   the new anchors, which a label changed back by hand does not. Where that append
+   is refused or fails, or its `cited` is not what you judged, begin again at 1. On
+   `refuted`, resolve it as `fixed` when the defect was there and is gone, as
+   `invalid` when it never was.
