@@ -989,6 +989,11 @@ def test_cited_is_the_text_that_was_fingerprinted(tmp_path):
     }
     (repo / "src" / "app.py").write_text(SOURCE.replace("allowed(q)", "ok(q)"), "utf-8")
     assert ledger.cited(repo, refs) == {"src/app.py:2-3": "changed since: read it again"}
+    (repo / "src" / "blank.py").write_text("\n", "utf-8")
+    blank = ledger.findings.anchor_refs(repo, ["src/blank.py:1"])
+    assert ledger.cited(repo, blank) == {"src/blank.py:1": ""}
+    (repo / "src" / "blank.py").unlink()
+    assert ledger.cited(repo, blank) == {"src/blank.py:1": "changed since: read it again"}
 
 
 def test_cited_masks_a_credential_and_names_a_long_range_only(tmp_path):
@@ -999,6 +1004,21 @@ def test_cited_masks_a_credential_and_names_a_long_range_only(tmp_path):
     shown = ledger.cited(repo, refs)
     assert key not in shown["src/long.py:1"]
     assert shown["src/long.py:1-100"] == "100 lines: read them again"
+
+
+def test_cited_withholds_a_part_of_what_is_masked_as_a_whole(tmp_path):
+    """The lines within a private key do not say what they are; those around them do."""
+    repo, _ = _repo(tmp_path)
+    edge, body = "-" * 5, "QUJD" * 16
+    begin, end = (f"{edge}{word} {'PRIVATE'} KEY{edge}" for word in ("BEGIN", "END"))
+    key = f"{begin}\n{body}\n{body}\n{end}\n"
+    (repo / "src" / "key.py").write_text(f'KEY = """\n{key}"""\nx = 1\n', "utf-8")
+    specs = ["src/key.py:3-4", "src/key.py:1-6", "src/key.py:7"]
+    assert ledger.cited(repo, ledger.findings.anchor_refs(repo, specs)) == {
+        specs[0]: "part of a credential: not shown",
+        specs[1]: 'KEY = """\n[REDACTED PRIVATE KEY]\n"""',
+        specs[2]: "x = 1",
+    }
 
 
 def test_cited_is_bounded_in_bytes_as_well(tmp_path):

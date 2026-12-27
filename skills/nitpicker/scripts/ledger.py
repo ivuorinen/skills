@@ -502,18 +502,23 @@ def cited(repo: Path, refs: Sequence[str]) -> dict[str, str]:
 
     Whoever judged it compares, and needs no further read to know that the fingerprint is
     of what they judged. A range that is too long, or finds no room in the answer beside
-    those before it, is named with its size instead.
+    those before it, is named with its size instead. One that cuts through what is masked in
+    the file as a whole, a line within a private key, is not shown: alone it is not masked.
     """
     shown: dict[str, str] = {}
     room = _CITED_BYTES
     for spec, sha in map(findings.parse_ref, refs):
         if not sha:
             continue
-        text = findings.location_text(repo, spec)
-        if text is None or findings.text_digest(text) != sha:
+        found = findings.location_in_file(repo, spec)
+        if found is None or findings.text_digest(found[0]) != sha:
             shown[spec] = "changed since: read it again"
-        elif (lines := text.count("\n") + 1) > _CITED_LINES:
+            continue
+        text, file = found
+        if (lines := text.count("\n") + 1) > _CITED_LINES:
             shown[spec] = f"{lines} lines: read them again"
+        elif findings.redact(text) not in findings.redact(file):
+            shown[spec] = "part of a credential: not shown"
         elif (size := len(json.dumps(quoted := findings.redact(text)))) > room:
             shown[spec] = f"{size} bytes: read them again"
         else:

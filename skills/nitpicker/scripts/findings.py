@@ -1552,8 +1552,9 @@ def _source_file(repo_root: Path, path: str) -> Path | None:
     return target if target.is_relative_to(repo_root.resolve()) else None
 
 
-def location_text(repo_root: Path, spec: str) -> str | None:
-    """The source at `spec` (`path:12` or `path:12-40`), or None where it cannot be read."""
+def location_in_file(repo_root: Path, spec: str) -> tuple[str, str] | None:
+    """The source at `spec` (`path:12` or `path:12-40`) and the whole file it is in, of one
+    read, or None where it cannot be read."""
     match = _LOCATION_SPEC.match(spec.strip())
     if not match:
         return None
@@ -1577,7 +1578,13 @@ def location_text(repo_root: Path, spec: str) -> str | None:
     # lines than the finding cites.
     if start < 1 or end < start or end > len(lines):
         return None
-    return "\n".join(lines[start - 1 : end])
+    return "\n".join(lines[start - 1 : end]), "\n".join(lines)
+
+
+def location_text(repo_root: Path, spec: str) -> str | None:
+    """The source at `spec`, as `location_in_file` reads it, or None."""
+    found = location_in_file(repo_root, spec)
+    return found[0] if found else None
 
 
 def text_digest(text: str) -> str:
