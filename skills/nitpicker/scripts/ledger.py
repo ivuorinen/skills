@@ -569,10 +569,10 @@ def file_finding(
     verified after all, "" where nothing stood in the way.
 
     `judged` holds `cls`, `tier` and `steps`; `filing` what `findings.new_finding` takes. The
-    ledger takes the verdict before the store takes the finding, and the finding's id after.
-    That last append is refused when the source or the verdict changed in between. So the
-    finding is filed unverified, and marked verified only once the ledger holds its id: a
-    refusal, a full disk or an interruption before that leaves a claim that is too small.
+    ledger takes the verdict before the store takes the finding, with the id that it is going
+    to have, so a run that stops in between knows what is missing. The finding is filed
+    unverified and marked verified last, once the verdict and its source are looked at again:
+    a refusal, a full disk or an interruption before that leaves a claim that is too small.
     """
     verdict = {
         "kind": "verdict",
@@ -585,6 +585,11 @@ def file_finding(
         "steps": judged["steps"],
         "evidence": [filing["location"], *filing["refs"]],
     }
+    fid = findings.filed_id(filing["auditor"], filing["area"], filing["title"])
+    # One that is there already has the same title, and need not make the same claim. It is
+    # refused below, and the verdict names no finding until somebody has read that one.
+    if not findings.is_filed(store, fid):
+        verdict["finding_id"] = fid
     stored = append(root, run_id, verdict)
     written: list[str] = []
     unverified = {**filing, "verification": "unverified"}
@@ -594,10 +599,10 @@ def file_finding(
         raise LedgerError(
             f"the verdict is recorded (cid {stored['cid']}), and nothing is filed: {e}"
         ) from e
+    if filing["verification"] != "verified":
+        return path, stored, ""
     try:
-        stored = append(root, run_id, verdict | {"finding_id": path.stem})
-        if filing["verification"] == "verified":
-            _label(root, run_id, stored, lambda: findings.verify(store, path, written[0]))
+        _label(root, run_id, stored, lambda: findings.verify(store, path, written[0]))
     except (findings.FindingError, OSError) as e:
         return path, stored, str(e)
     return path, stored, ""
@@ -700,7 +705,7 @@ def _settled(status: str, finding: str | None, labels: Mapping[str, str]) -> boo
         return label in ("verified", "resolved")
     if status == "refuted":
         return label in (None, "resolved")
-    return label != "verified"
+    return finding is None or label not in (None, "verified")
 
 
 def summary(root: Path, run_id: str) -> dict[str, Any]:

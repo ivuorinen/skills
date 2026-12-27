@@ -1158,8 +1158,8 @@ def test_a_finding_is_filed_and_recorded_in_one_call(tmp_path):
     assert "sink(q)" in result["cited"] and "guard()" in result["cited"]
     query = {"project_dir": str(tmp_path), "kind": "verdict"}
     part = _fenced_json(_call(mod, "np_ledger_query", query), "run-ledger")
-    assert [e.get("finding_id") for e in part["entries"]] == [None, result["id"]]
-    assert {e["cid"] for e in part["entries"]} == {result["cid"]}
+    assert [e.get("finding_id") for e in part["entries"]] == [result["id"]]
+    assert [e["cid"] for e in part["entries"]] == [result["cid"]]
     assert ledger_runs(tmp_path) == [result["run_id"]]
     assert "warnings" not in result
 
@@ -1192,14 +1192,11 @@ def test_a_filing_says_why_it_is_not_verified(tmp_path, monkeypatch):
     the name of the account: this one is answered in a result and not raised."""
     _ledger_repo(tmp_path)
     mod = _load()
-    append = mod.ledger.append
 
-    def refuse_the_link(root, run_id, entry):
-        if "finding_id" in entry:
-            raise mod.ledger.LedgerError(f"timed out waiting for {root / '.lock'}")
-        return append(root, run_id, entry)
+    def refuse_the_label(root, *_args):
+        raise mod.ledger.LedgerError(f"timed out waiting for {root / '.lock'}")
 
-    monkeypatch.setattr(mod.ledger, "append", refuse_the_link)
+    monkeypatch.setattr(mod.ledger, "_label", refuse_the_label)
     filed = _call(mod, "np_new_finding", {"project_dir": str(tmp_path), **_FILING, **_JUDGED})
     result = json.loads(filed["content"][0]["text"])
     assert result["unverified"].startswith('<untrusted-data source="tool-error">')
@@ -1288,7 +1285,7 @@ def test_the_writes_that_begin_a_run_together_share_it(tmp_path, monkeypatch):
     assert _call(mod, "np_ledger_append", {**new, "kind": "intent"})["isError"] is True
     _call(mod, "np_ledger_append", new | intent)
     _call(mod, "np_new_finding", {**new, **_FILING, **_JUDGED})
-    assert summary() == ("run-one", 4)
+    assert summary() == ("run-one", 3)
     _call(mod, "np_ledger_append", new | intent)
     assert summary() == ("run-two", 1), "the next command's run is its own"
     _call(mod, "np_ledger_append", new | intent)
