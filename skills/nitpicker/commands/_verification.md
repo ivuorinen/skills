@@ -15,7 +15,8 @@ was skipped, not a tool fault; an accepted entry proves only its shape.
 
 - **0. Project intent**, once per run: what the README, docs, ADRs,
   `docs/audit/arch-profile.md` and tests that assert behaviour say the project
-  means to do. Where nothing states it, there is nothing to record.
+  means to do. Record each source that states it as an `intent` entry: `pass` says
+  that the entry is there, `n/a` that nothing states an intent.
 - **1. Source.** Read the original at the cited range, never only a pack or a
   summary.
 - **2. Path and preconditions.** Callers and entry points through
@@ -58,9 +59,9 @@ parallel calls: every further round trip sends the whole context again.
 | --- | --- |
 | to be filed | `np_new_finding` with `tier`, `class` and `steps`. It records the candidate, the verdict and the finding's id, and files nothing where the ledger refuses |
 | refuted, or `unverified` and not filed | `np_ledger_append`, `kind: verdict`, with `lens`, `location`, `class` and `est_severity` in place of a `cid` |
-| intent | `np_ledger_append`, `kind: intent`: `location` states it, `scope` is the area it governs |
+| intent | `np_ledger_append`, `kind: intent`, with `location` (where it is stated) and `scope` (the area it governs), and nothing else |
 
-`steps` is keyed `"0"`–`"6"`: `pass`, `fail`, `n/a` where the tier skips it, or
+`steps` is keyed `"0"`–`"6"`: `pass`, `fail`, `n/a` where it does not apply, or
 `infeasible: <reason>`. The first write of a run has `run_id: "new"`, and no
 other call names a run. `cited` in the answer is the source that was
 fingerprinted, so nothing is read again: compare it with what you judged.

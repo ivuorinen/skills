@@ -541,7 +541,7 @@ def test_anchors_are_read_in_the_project_that_holds_the_runs(tmp_path, monkeypat
     [
         (["not", "an", "object"], "must be a JSON object"),
         ({"kind": "rumour"}, "kind must be one of intent, candidate, verdict"),
-        ({"kind": "intent", "location": "src/app.py:1"}, "missing scope"),
+        ({"kind": "intent", "location": "src/app.py:1"}, "^an intent entry needs .*missing scope"),
         (
             {"kind": "intent", "location": "src/app.py:1", "scope": "x", "tier": "V1"},
             "unknown tier",
@@ -883,6 +883,17 @@ def _judged(runs: Path, run: str = "r1", **over) -> dict:
         "evidence": ["src/app.py:2"],
     }
     return ledger.append(runs, run, {k: v for k, v in (entry | over).items() if v is not None})
+
+
+def test_a_step_that_does_not_apply_may_say_why(tmp_path):
+    """Its reason is kept, and stands for step 4 of a V3 refutation no more than `n/a` does."""
+    _, runs = _repo(tmp_path)
+    steps = {"0": "n/a: no document states an intent", "4": "pass"}
+    assert _judged(runs, steps=steps)["steps"] == steps
+    with pytest.raises(ledger.LedgerError, match="step 0 must be pass, fail, n/a"):
+        _judged(runs, steps={"0": "n/a: ", "4": "pass"})
+    with pytest.raises(ledger.LedgerError, match="step 4 recorded as"):
+        _judged(runs, steps={"4": "n/a: nothing to run"})
 
 
 def test_a_verdict_can_bring_its_candidate_along(tmp_path):

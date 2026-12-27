@@ -79,7 +79,7 @@ STATUSES = ("verified", "refuted", "unverified")
 STEPS = tuple(str(n) for n in range(7))
 
 _RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-_STEP_VALUE = re.compile(r"pass|fail|n/a|infeasible: .*\S.*")
+_STEP_VALUE = re.compile(r"pass|fail|n/a(: .*\S.*)?|infeasible: .*\S.*")
 # (required, optional) keys per kind, `kind` itself aside.
 _FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "intent": (frozenset({"location", "scope"}), frozenset()),
@@ -180,14 +180,15 @@ def _shaped(entry: object) -> dict[str, Any]:
     kind = _choice(entry, "kind", KINDS)
     required, optional = _FIELDS[kind]
     given = set(entry) - {"kind"}
+    this = f"{'an' if kind == 'intent' else 'a'} {kind} entry"
     if missing := sorted(required - given):
         raise LedgerError(
-            f"a {kind} entry needs {', '.join(sorted(required))}; missing {', '.join(missing)}"
+            f"{this} needs {', '.join(sorted(required))}; missing {', '.join(missing)}"
         )
     if unknown := sorted(given - required - optional):
         derived = " (a candidate's cid is derived by the tool)" if "cid" in unknown else ""
         raise LedgerError(
-            f"a {kind} entry takes {', '.join(sorted(required | optional))}; "
+            f"{this} takes {', '.join(sorted(required | optional))}; "
             f"unknown {', '.join(unknown)}{derived}"
         )
     return entry
@@ -221,7 +222,8 @@ def _steps(value: object) -> dict[str, str]:
             raise LedgerError(f"steps keys are {', '.join(STEPS)}. Received: {key!r}")
         if not isinstance(step, str) or not _STEP_VALUE.fullmatch(step.strip()):
             raise LedgerError(
-                f"step {key} must be pass, fail, n/a or 'infeasible: <reason>'. Received: {step!r}"
+                f"step {key} must be pass, fail, n/a (or 'n/a: <reason>') or "
+                f"'infeasible: <reason>'. Received: {step!r}"
             )
         out[key] = findings.redact(step.strip())
     return out
