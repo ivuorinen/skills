@@ -14,8 +14,10 @@ Entry kinds:
                est_severity, tier      here from lens, location and class
     verdict    cid, status, tier       the adjudication of a candidate, and the tier
                [, steps, evidence,     it was judged at; with lens, location, class and
-               finding_id, reason]     est_severity in place of `cid`, it records its
-                                       candidate as well
+               filing, finding_id,     est_severity in place of `cid`, it records its
+               reason]                 candidate as well. `filing` is the id that a finding
+                                       is about to be filed with, `finding_id` that of one
+                                       that was
 
 Every location and evidence anchor is `path:START-END`, with the path taken from the
 project whose `docs/audit/` holds the runs, and is fingerprinted when its source can be
@@ -87,7 +89,7 @@ _FIELDS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "candidate": (frozenset({"lens", "location", "class", "est_severity", "tier"}), frozenset()),
     "verdict": (
         frozenset({"cid", "status", "tier"}),
-        frozenset({"steps", "evidence", "finding_id", "reason"}),
+        frozenset({"steps", "evidence", "filing", "finding_id", "reason"}),
     ),
 }
 # What a verdict holds in place of `cid` where it brings its candidate along.
@@ -249,7 +251,7 @@ def _verdict(entry: dict[str, Any], anchor: _Anchor) -> dict[str, Any]:
         "steps": _steps(entry.get("steps", {})),
         "evidence": anchor(cast("list[str]", evidence)),
     }
-    for key in ("finding_id", "reason"):
+    for key in ("filing", "finding_id", "reason"):
         if key in entry:
             out[key] = _text(entry, key)
     return out
@@ -333,8 +335,8 @@ def _check_verdict(entry: dict[str, Any], tier: str | None) -> None:
 
 def _sent(verdict: dict[str, Any]) -> dict[str, Any]:
     """`verdict` as its sender judged: the fingerprints are the tool's, taken at each append,
-    and the id of the finding that was filed on it is no part of the judgement."""
-    judged = {key: value for key, value in verdict.items() if key != "finding_id"}
+    and the id of the finding that is filed on it is no part of the judgement."""
+    judged = {k: v for k, v in verdict.items() if k not in ("filing", "finding_id")}
     return judged | {"evidence": [findings.parse_ref(ref)[0] for ref in verdict["evidence"]]}
 
 
@@ -568,9 +570,11 @@ def file_finding(
 
     `judged` holds `cls`, `tier` and `steps`; `filing` what `findings.new_finding` takes. The
     ledger takes the verdict before the store takes the finding, with the id that it is going
-    to have, so a run that stops in between knows what is missing. The finding is filed
-    unverified and marked verified last, once the verdict and its source are looked at again:
-    a refusal, a full disk or an interruption before that leaves a claim that is too small.
+    to have, and once more after it, with the id that it has. A run that stops in between
+    knows what it was about, and does not take another finding with that id for its own. The
+    second append is refused when the source or the verdict has changed. The finding is filed
+    unverified and marked verified last: a refusal, a full disk or an interruption before
+    that leaves a claim that is too small.
     """
     verdict = {
         "kind": "verdict",
@@ -584,11 +588,7 @@ def file_finding(
         "evidence": [filing["location"], *filing["refs"]],
     }
     fid = findings.filed_id(filing["auditor"], filing["area"], filing["title"])
-    # One that is there already has the same title, and need not make the same claim. It is
-    # refused below, and the verdict names no finding until somebody has read that one.
-    if not findings.is_filed(store, fid):
-        verdict["finding_id"] = fid
-    stored = append(root, run_id, verdict)
+    stored = append(root, run_id, verdict | {"filing": fid})
     written: list[str] = []
     unverified = {**filing, "verification": "unverified"}
     try:
@@ -597,10 +597,10 @@ def file_finding(
         raise LedgerError(
             f"the verdict is recorded (cid {stored['cid']}), and nothing is filed: {e}"
         ) from e
-    if filing["verification"] != "verified":
-        return path, stored, ""
     try:
-        _label(root, run_id, stored, lambda: findings.verify(store, path, written[0]))
+        stored = append(root, run_id, verdict | {"finding_id": path.stem})
+        if filing["verification"] == "verified":
+            _label(root, run_id, stored, lambda: findings.verify(store, path, written[0]))
     except (findings.FindingError, OSError) as e:
         return path, stored, str(e)
     return path, stored, ""
@@ -695,14 +695,32 @@ def _standing(entries: list[dict[str, Any]]) -> tuple[_Entries, _Entries]:
     return candidates, latest
 
 
-def _settled(status: str, finding: str | None, labels: Mapping[str, str]) -> bool:
+def _filings(entries: Sequence[Mapping[str, Any]]) -> tuple[dict[str, str], dict[str, str]]:
+    """By candidate, the finding that was filed on it last, and the id of one that was to be
+    filed since and is not known to have been."""
+    filed: dict[str, str] = {}
+    begun: dict[str, str] = {}
+    for e in entries:
+        if "finding_id" in e:
+            filed[e["cid"]] = e["finding_id"]
+            begun.pop(e["cid"], None)
+        elif "filing" in e and e["filing"] != filed.get(e["cid"]):
+            begun[e["cid"]] = e["filing"]
+    return filed, begun
+
+
+def _settled(
+    status: str, finding: str | None, filing: str | None, labels: Mapping[str, str]
+) -> bool:
     """Whether the candidate's finding says what its verdict does. `labels` holds that of each
     open finding, and `resolved` for one that is not open any more."""
     label = labels.get(finding or "")
+    if status == "refuted":
+        return {label, labels.get(filing or "")} <= {None, "resolved"}
+    if filing:
+        return False
     if status == "verified":
         return label in ("verified", "resolved")
-    if status == "refuted":
-        return label in (None, "resolved")
     return finding is None or label not in (None, "verified")
 
 
@@ -719,7 +737,7 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
     entries = read(root, run_id)
     candidates, verdicts = _standing(entries)
     latest = {cid: v["status"] for cid, v in verdicts.items()}
-    linked = {e["cid"]: e["finding_id"] for e in entries if "finding_id" in e}
+    filed, begun = _filings(entries)
     kinds = Counter(e["kind"] for e in entries)
     repo = findings.project_of(root)
     states = {
@@ -751,9 +769,10 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
             if state != "unchanged"
         ],
         "unsettled": [
-            {"cid": cid, "status": s, "finding_id": linked.get(cid)}
+            {"cid": cid, "status": s, "finding_id": filed.get(cid)}
+            | ({"filing": begun[cid]} if cid in begun else {})
             for cid, s in latest.items()
-            if not _settled(s, linked.get(cid), labels)
+            if not _settled(s, filed.get(cid), begun.get(cid), labels)
         ],
     }
 

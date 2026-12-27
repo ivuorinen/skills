@@ -1012,11 +1012,6 @@ def filed_id(auditor: str, area: str, title: str) -> str:
     return finding_id(auditor, redact(area).strip(), redact(title).strip())
 
 
-def is_filed(root: Path, fid: str) -> bool:
-    """Whether the store has a finding with this id, open or resolved."""
-    return any(root.glob(f"*/open/{fid}.md")) or fid in resolved_records(root)
-
-
 def _ledger_summary(root: Path) -> dict[str, tuple[str, str]]:
     """id -> (auditor, status), streamed a line at a time.
 

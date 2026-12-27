@@ -1095,18 +1095,19 @@ def _frontmatter(path: Path) -> dict:
     return ledger.findings.parse_finding(path.read_text(encoding="utf-8"))[0]
 
 
-def test_filing_records_the_candidate_and_a_verdict_that_names_the_finding(tmp_path):
+def test_filing_records_what_is_to_be_filed_and_then_that_it_was(tmp_path):
     """The id is of the text as it is stored, so the ledger has it before there is a file."""
     repo, runs = _repo(tmp_path)
     path, stored, refused = _file(repo, runs, title=" Query runs unchecked input ")
     assert refused == ""
-    candidate, verdict = ledger.read(runs, "r1")
+    candidate, verdict, link = ledger.read(runs, "r1")
     assert (candidate["est_severity"], candidate["lens"]) == ("high", "security")
-    assert verdict == stored
-    assert verdict["finding_id"] == path.stem
+    assert "finding_id" not in verdict
+    assert verdict.pop("filing") == path.stem
+    assert link == stored == verdict | {"finding_id": path.stem}
     fm = _frontmatter(path)
     assert fm["verification"] == "verified"
-    assert [fm["location_sha"]] == [verdict["evidence"][0].rpartition("@")[2]]
+    assert [fm["location_sha"]] == [link["evidence"][0].rpartition("@")[2]]
 
 
 def test_nothing_is_filed_on_a_verdict_the_ledger_refuses(tmp_path):
@@ -1132,8 +1133,8 @@ def test_a_finding_whose_source_changes_once_filed_is_not_labelled(tmp_path, mon
         return path
 
     monkeypatch.setattr(ledger.findings, "new_finding", then_change)
-    path, stored, refused = _file(repo, runs)
-    assert f"the source of the verdict on candidate {stored['cid']} is changed" in refused
+    path, _, refused = _file(repo, runs)
+    assert "its source has changed since" in refused
     assert path.exists() is not resolved
     if not resolved:
         assert _frontmatter(path)["verification"] == "unverified"
@@ -1161,33 +1162,93 @@ def test_a_filing_that_stops_before_its_label_leaves_no_verified_finding(tmp_pat
     assert _unsettled(runs) == [(stored["cid"], "verified", path.stem)]
 
 
+def _begun(repo: Path, runs: Path, **over) -> tuple[str, str]:
+    """A filing whose file could not be written: its candidate, and the id it was to have."""
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(ledger.findings, "new_finding", _full)
+        with pytest.raises(ledger.LedgerError, match=r"and nothing is filed: .*No space left"):
+            _file(repo, runs, **over)
+    (row,) = ledger.summary(runs, "r1")["unsettled"]
+    assert row["finding_id"] is None
+    return row["cid"], row["filing"]
+
+
 @pytest.mark.parametrize("status", ["verified", "unverified"])
-def test_a_filing_that_stops_before_its_file_is_named_in_the_summary(tmp_path, monkeypatch, status):
-    """An unverified verdict can be meant for the ledger alone. One that names a finding is
-    not: its owner was to get a check to run."""
+def test_a_filing_that_stops_before_its_file_is_named_in_the_summary(tmp_path, status):
+    """An unverified verdict can be meant for the ledger alone. One with a filing is not: its
+    owner was to get a check to run."""
     repo, runs = _repo(tmp_path)
-    monkeypatch.setattr(ledger.findings, "new_finding", _full)
-    with pytest.raises(ledger.LedgerError, match=r"and nothing is filed: .*No space left"):
-        _file(repo, runs, verification=status)
-    monkeypatch.undo()
-    ((cid, listed, fid),) = _unsettled(runs)
-    assert listed == status
+    cid, filing = _begun(repo, runs, verification=status)
     path, stored, refused = _file(repo, runs, verification=status)
-    assert (stored["cid"], path.stem, refused) == (cid, fid, "")
+    assert (stored["cid"], path.stem, refused) == (cid, filing, "")
     assert _unsettled(runs) == []
 
 
-@pytest.mark.parametrize("resolved", [False, True])
-def test_a_filing_does_not_name_a_finding_that_was_there_before(tmp_path, resolved):
-    """It has the same title, which does not make it the same claim: somebody has to read it."""
+@pytest.mark.parametrize("status", ["verified", "unverified"])
+def test_a_filing_that_stopped_is_not_completed_by_another_finding(tmp_path, status):
+    """It has the same title, which does not make it the same claim: somebody has to read it
+    before a verdict names it."""
     repo, runs = _repo(tmp_path)
+    cid, filing = _begun(repo, runs, verification=status)
     store = repo / "docs/audit/findings"
-    theirs = ledger.findings.new_finding(store, **_filing(body="Another claim."))
-    if resolved:
-        ledger.findings.resolve_finding(store, theirs.stem, "invalid", "the guard holds")
+    theirs = _filing(body="Another claim.", verification=status)
+    path = ledger.findings.new_finding(store, **theirs)
+    assert path.stem == filing
+    assert _unsettled(runs) == [(cid, status, None)]
+    with pytest.raises(ledger.LedgerError, match="already exists"):
+        _file(repo, runs, verification=status)
+    assert _unsettled(runs) == [(cid, status, None)]
+    held = ledger.read(runs, "r1")[-1]
+    read = {k: held[k] for k in ("kind", "cid", "status", "tier", "steps")}
+    ledger.append(runs, "r1", read | {"evidence": ["src/app.py:4"], "finding_id": path.stem})
+    assert _unsettled(runs) == []
+
+
+def test_a_refuted_candidate_whose_filing_stopped_after_its_file(tmp_path, monkeypatch):
+    """The finding is open, and only the filing says which one it is."""
+    repo, runs = _repo(tmp_path)
+    file = ledger.findings.new_finding
+
+    def then_fill_up(*args, **kwargs):
+        path = file(*args, **kwargs)
+        monkeypatch.setattr(ledger.findings, "append_jsonl", _full)
+        return path
+
+    monkeypatch.setattr(ledger.findings, "new_finding", then_fill_up)
+    path, stored, refused = _file(repo, runs)
+    monkeypatch.undo()
+    assert "No space left on device" in refused
+    assert _frontmatter(path)["verification"] == "unverified"
+    again = {k: stored[k] for k in ("kind", "cid", "tier", "steps")}
+    ledger.append(runs, "r1", again | {"status": "refuted", "evidence": ["src/app.py:1"]})
+    assert _unsettled(runs) == [(stored["cid"], "refuted", None)]
+    ledger.findings.resolve_finding(repo / "docs/audit/findings", path.stem, "invalid", "held")
+    assert _unsettled(runs) == []
+
+
+def test_a_filing_that_is_sent_again_stays_complete(tmp_path):
+    """Whoever missed the answer sends it once more, and is told that the finding is there."""
+    repo, runs = _repo(tmp_path)
+    _file(repo, runs)
     with pytest.raises(ledger.LedgerError, match="already exists"):
         _file(repo, runs)
-    assert [(s, fid) for _, s, fid in _unsettled(runs)] == [("verified", None)]
+    assert _unsettled(runs) == []
+
+
+def test_a_ref_that_becomes_readable_as_the_finding_is_filed(tmp_path, monkeypatch):
+    """The finding then has a fingerprint that the verdict has not, and would be taken for
+    unchanged on source that nobody judged."""
+    repo, runs = _repo(tmp_path)
+    file = ledger.findings.new_finding
+
+    def appears_before(*args, **kwargs):
+        (repo / "src/late.py").write_text("x = 1\n", "utf-8")
+        return file(*args, **kwargs)
+
+    monkeypatch.setattr(ledger.findings, "new_finding", appears_before)
+    path, _, refused = _file(repo, runs, refs=["src/late.py:1"])
+    assert "its source has changed since" in refused
+    assert _frontmatter(path)["verification"] == "unverified"
 
 
 @pytest.mark.parametrize("over", [{"body": "Another claim."}, {"location": "src/app.py:2"}])
@@ -1223,22 +1284,19 @@ def test_a_finding_whose_verdict_no_longer_stands_is_not_labelled(tmp_path, monk
     """Its text is as it was filed, so only the ledger knows. The label is written while no
     other append can come between it and that check."""
     repo, runs = _repo(tmp_path)
-    file = ledger.findings.new_finding
+    append = ledger.append
 
-    def then_judged_again(store, **kwargs):
-        path = file(store, **kwargs)
-        stored = ledger.read(runs, "r1")[-1]
-        if since == "refuted":
+    def judged_again_after(root, run_id, entry):
+        stored = append(root, run_id, entry)
+        if "finding_id" in entry and since == "refuted":
             again = {k: stored[k] for k in ("kind", "cid", "tier", "steps")}
-            again |= {"status": "refuted", "evidence": ["src/app.py:1"]}
-            ledger.append(runs, "r1", again)
-        else:
-            own = {"lens": "security", "location": "src/app.py:4", "class": "sql-injection"}
-            raised = {"kind": "candidate", "tier": "V3", "est_severity": "high"} | own
-            ledger.append(runs, "r1", raised)
-        return path
+            append(root, run_id, again | {"status": "refuted", "evidence": ["src/app.py:1"]})
+        elif "finding_id" in entry:
+            own = {k: entry[k] for k in ("lens", "location", "class", "est_severity")}
+            append(root, run_id, {"kind": "candidate", "tier": "V3"} | own)
+        return stored
 
-    monkeypatch.setattr(ledger.findings, "new_finding", then_judged_again)
+    monkeypatch.setattr(ledger, "append", judged_again_after)
     judged = {"cls": "sql-injection", "tier": "V3" if since == "refuted" else "V2"}
     store = repo / "docs/audit/findings"
     path, stored, refused = ledger.file_finding(
@@ -1250,7 +1308,7 @@ def test_a_finding_whose_verdict_no_longer_stands_is_not_labelled(tmp_path, monk
 
 @pytest.mark.parametrize("now", [SOURCE.replace("allowed(q)", "ok(q)"), None])
 def test_a_finding_whose_source_changes_as_it_is_filed_is_not_labelled(tmp_path, monkeypatch, now):
-    """The verdict has the fingerprints of what was judged, and the finding is filed after it."""
+    """The last append took the fingerprints, and the label comes after it."""
     repo, runs = _repo(tmp_path)
     source, link = repo / "src/app.py", ledger.findings.append_jsonl
 

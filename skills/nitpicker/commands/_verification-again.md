@@ -17,11 +17,12 @@ it still stands.
   refutation again on an anchor that the tool can read, or report the candidate
   as open.
 - **`unsettled` in the summary.** The finding does not say what the verdict does: it is
-  not there (`finding_id` is null, or of none that is open or resolved), it is still
-  open after a refutation, or its label is another. The verdict stands, unless it is
-  in `stale` too, so do steps 1, 2 and 4 below. Where there is none, file it. A
-  refusal names the finding that has this title already: read it. Where it makes the
-  same claim, append the verdict with that `finding_id`, and where it reads
+  not there (`finding_id` is null, or of none that is open or resolved), its filing
+  was not finished (`filing` is the id it was to get), it is still open after a
+  refutation, or its label is another. The verdict stands, unless it is in `stale`
+  too, so do steps 1, 2 and 4 below. Where there is none, or `filing` is set, file
+  it. A refusal names the finding that has this title already: read it. Where it
+  makes the same claim, append the verdict with that `finding_id`, and where it reads
   `unverified`, do the same steps. Otherwise leave it, and name both in the summary.
 - **No `stale` or no `unsettled` in the summary.** The server is older than this
   text and has not looked: run `ledger.py summary <run-id>` instead.

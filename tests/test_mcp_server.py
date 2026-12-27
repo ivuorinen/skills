@@ -1158,8 +1158,8 @@ def test_a_finding_is_filed_and_recorded_in_one_call(tmp_path):
     assert "sink(q)" in result["cited"] and "guard()" in result["cited"]
     query = {"project_dir": str(tmp_path), "kind": "verdict"}
     part = _fenced_json(_call(mod, "np_ledger_query", query), "run-ledger")
-    assert [e.get("finding_id") for e in part["entries"]] == [result["id"]]
-    assert [e["cid"] for e in part["entries"]] == [result["cid"]]
+    assert [e.get("finding_id") for e in part["entries"]] == [None, result["id"]]
+    assert {e["cid"] for e in part["entries"]} == {result["cid"]}
     assert ledger_runs(tmp_path) == [result["run_id"]]
     assert "warnings" not in result
 
@@ -1285,7 +1285,7 @@ def test_the_writes_that_begin_a_run_together_share_it(tmp_path, monkeypatch):
     assert _call(mod, "np_ledger_append", {**new, "kind": "intent"})["isError"] is True
     _call(mod, "np_ledger_append", new | intent)
     _call(mod, "np_new_finding", {**new, **_FILING, **_JUDGED})
-    assert summary() == ("run-one", 3)
+    assert summary() == ("run-one", 4)
     _call(mod, "np_ledger_append", new | intent)
     assert summary() == ("run-two", 1), "the next command's run is its own"
     _call(mod, "np_ledger_append", new | intent)
