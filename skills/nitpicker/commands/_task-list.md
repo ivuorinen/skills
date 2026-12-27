@@ -2,10 +2,11 @@
 
 Trigger: at the run's first `np_task_list`, an open entry whose `metadata.run`
 names this command, or, for `execute-plan`, an entry with this plan's
-`metadata.plan`; or later, a change that the list refuses or that ends without an
+`metadata.plan`; or later, a step whose work the tree already holds, one that this
+run seeded itself too, a change that the list refuses or that ends without an
 answer, an answer without the `list_id` or with another one, `persistent: false`,
-or an entry to be deleted. A run that seeds, closes and reads back its own steps
-never loads this.
+or an entry to be deleted. A run that seeds its own steps, does their work, closes
+them and reads them back never loads this.
 
 ## When the list refuses a change
 
