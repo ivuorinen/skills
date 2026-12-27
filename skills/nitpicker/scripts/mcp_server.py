@@ -1281,8 +1281,9 @@ def _assemble_body(args: dict) -> str:
     )
 
 
-# The run that a ledger call is about where it names none: the one that a call named or began
-# last, a read too, since a run that is taken up is read first. One per project, this process's own.
+# The run that a ledger call is about where it names none: the one that a write named or began
+# last. A read decides only where there is none yet, since a run that is taken up is read first;
+# later on, it can be of any earlier run. One per project, this process's own.
 _RUNS: dict[Path, str] = {}
 # The projects whose last ledger call was a write with `new`. The next such write is of the
 # same message and goes to the same run, so none of them has to be the first to arrive.
@@ -1563,7 +1564,7 @@ def _ledger_query(args: dict) -> str:
         answer = ledger.summary(runs, run_id)
     else:
         answer = ledger.query(runs, run_id, **filters)
-    _RUNS[root] = run_id
+    _RUNS.setdefault(root, run_id)
     _BEGINNING.discard(root)
     return _ledger_fenced(_compact(answer))
 

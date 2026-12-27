@@ -1333,6 +1333,22 @@ def test_a_run_that_is_taken_up_stays_the_run_of_the_calls_after_it(tmp_path):
         assert ledger_runs(tmp_path) == ["stopped"]
 
 
+@pytest.mark.parametrize("summary", [{}, {"summary": True}])
+def test_reading_another_run_does_not_send_the_next_write_there(tmp_path, summary):
+    """The tool is read-only. An audit that looked into an earlier run wrote its next entry
+    to that one, and its own summary was without it."""
+    _ledger_repo(tmp_path)
+    base = {"project_dir": str(tmp_path)}
+    intent = {**base, "kind": "intent", "location": "src/app.py:1", "scope": "auth"}
+    _call(_load(), "np_ledger_append", intent | {"run_id": "earlier"})
+    mod = _load()
+    _call(mod, "np_ledger_append", intent | {"run_id": "mine"})
+    read = _call(mod, "np_ledger_query", {**base, "run_id": "earlier", **summary})
+    assert read["isError"] is False
+    written = json.loads(_call(mod, "np_ledger_append", intent)["content"][0]["text"])
+    assert written["run_id"] == "mine"
+
+
 def test_a_verdict_that_brings_its_candidate_answers_with_what_it_cites(tmp_path):
     _ledger_repo(tmp_path)
     mod = _load()

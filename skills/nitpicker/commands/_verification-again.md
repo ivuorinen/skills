@@ -31,8 +31,8 @@ it still stands.
   again; until then it is an open hypothesis. A verdict refused for its tier
   means that the candidate was raised meanwhile: do the same, and never only
   change the `tier` in the entry.
-- **A run taken up after a stop.** Name its `run_id` in the first call. Read the
-  source of its last verdict again before anything else.
+- **A run taken up after a stop.** Name its `run_id` in each call, up to and with the
+  first write. Read the source of its last verdict again before anything else.
 
 These checks see source that changed, not source that changed and changed back.
 
