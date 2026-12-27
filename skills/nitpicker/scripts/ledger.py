@@ -512,6 +512,10 @@ def _excerpt(repo: Path, spec: str, sha: str) -> str:
     return quoted if quoted in findings.redact(file) else "part of a credential: not shown"
 
 
+def _left_out(count: int) -> dict[str, str]:
+    return {"more": f"{count} more ranges: read them again"}
+
+
 def cited(repo: Path, refs: Sequence[str]) -> dict[str, str]:
     """The source that each fingerprint in `refs` was taken of, by its coordinate.
 
@@ -522,7 +526,8 @@ def cited(repo: Path, refs: Sequence[str]) -> dict[str, str]:
     private key, is not shown: alone it is not masked.
     """
     shown: dict[str, str] = {}
-    room, more = _CITED_BYTES, 0
+    more = 0
+    room = _CITED_BYTES - len(json.dumps(_left_out(len(refs))))
     for spec, sha in map(findings.parse_ref, refs):
         if not sha:
             continue
@@ -534,7 +539,7 @@ def cited(repo: Path, refs: Sequence[str]) -> dict[str, str]:
             continue
         shown[spec] = said
         room -= size
-    return shown | ({"more": f"{more} more ranges: read them again"} if more else {})
+    return shown | (_left_out(more) if more else {})
 
 
 def _label(root: Path, run_id: str, verdict: dict[str, Any], write: Callable[[], None]) -> None:

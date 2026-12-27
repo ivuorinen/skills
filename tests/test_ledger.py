@@ -1051,10 +1051,10 @@ def test_cited_counts_the_ranges_that_find_no_room_at_all(tmp_path):
     for text, said in (("x = 1\n", "x = 1"), ("y = 2\n", "changed since: read it again")):
         (repo / "src" / "many.py").write_text(text * 1000, "utf-8")
         shown = ledger.cited(repo, refs)
+        assert limit - 100 < len(json.dumps(shown)) <= limit
         left_out = shown.pop("more")
         assert set(shown.values()) == {said}
         assert left_out == f"{1000 - len(shown)} more ranges: read them again"
-        assert limit - 100 < len(json.dumps(shown)) <= limit
 
 
 def _filing(**over) -> dict:
