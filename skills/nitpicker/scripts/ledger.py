@@ -522,6 +522,18 @@ def cited(repo: Path, refs: Sequence[str]) -> dict[str, str]:
     return shown
 
 
+def _label(root: Path, run_id: str, verdict: dict[str, Any], write: Callable[[], None]) -> None:
+    """Call `write` if `verdict` is still what its candidate stands at, with no append between."""
+    with findings.store_lock(root):
+        held = _read(root, ledger_file(root, run_id))
+        if _standing(held)[1].get(verdict["cid"]) != verdict:
+            raise LedgerError(
+                f"the verdict on candidate {verdict['cid']} no longer stands: it was judged "
+                "again, or its tier raised, since the finding was filed"
+            )
+        write()
+
+
 def file_finding(
     root: Path, run_id: str, store: Path, judged: Mapping[str, Any], filing: Mapping[str, Any]
 ) -> tuple[Path, dict[str, Any], str]:
@@ -552,7 +564,7 @@ def file_finding(
     try:
         stored = append(root, run_id, verdict | {"finding_id": path.stem})
         if filing["verification"] == "verified":
-            findings.verify(store, path, written[0])
+            _label(root, run_id, stored, lambda: findings.verify(store, path, written[0]))
     except (findings.FindingError, OSError) as e:
         return path, stored, str(e)
     return path, stored, ""

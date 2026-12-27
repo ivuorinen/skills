@@ -1131,6 +1131,33 @@ def test_a_finding_that_another_session_has_replaced_is_not_labelled(tmp_path, m
     assert _frontmatter(path)["verification"] == "unverified"
 
 
+@pytest.mark.parametrize("since", ["refuted", "raised"])
+def test_a_finding_whose_verdict_no_longer_stands_is_not_labelled(tmp_path, monkeypatch, since):
+    """Its text is as it was filed, so only the ledger knows. The label is written while no
+    other append can come between it and that check."""
+    repo, runs = _repo(tmp_path)
+    append = ledger.append
+
+    def judged_again_after(root, run_id, entry):
+        stored = append(root, run_id, entry)
+        if "finding_id" in entry and since == "refuted":
+            again = {k: stored[k] for k in ("kind", "cid", "tier", "steps")}
+            append(root, run_id, again | {"status": "refuted", "evidence": ["src/app.py:1"]})
+        elif "finding_id" in entry:
+            own = {k: entry[k] for k in ("lens", "location", "class", "est_severity")}
+            append(root, run_id, {"kind": "candidate", "tier": "V3"} | own)
+        return stored
+
+    monkeypatch.setattr(ledger, "append", judged_again_after)
+    judged = {"cls": "sql-injection", "tier": "V3" if since == "refuted" else "V2"}
+    store = repo / "docs/audit/findings"
+    path, stored, refused = ledger.file_finding(
+        runs, "r1", store, judged | {"steps": {"4": "pass"}}, _filing()
+    )
+    assert f"the verdict on candidate {stored['cid']} no longer stands" in refused
+    assert _frontmatter(path)["verification"] == "unverified"
+
+
 def test_an_unverified_filing_is_recorded_as_one(tmp_path):
     repo, runs = _repo(tmp_path)
     path, stored, refused = _file(repo, runs, verification="unverified")
