@@ -44,9 +44,9 @@ These checks see source that changed, not source that changed and changed back.
    raise its tier while a finding that any of its verdicts names, not only the last,
    is open. An answer that holds `unverified` says that the tool has left it so.
 3. Judge again, with that `finding_id` in the verdict.
-4. On `verified`, file it again with `findings.py new --force` and the same auditor,
-   area and title, then append the verdict once more. That takes the new anchors,
-   which a label changed back by hand does not. Where that append is refused or
-   fails, or its `cited` is not what you judged, begin again at 1. On `refuted`,
-   resolve it as `fixed` when the defect was there and is gone, as `invalid` when it
-   never was.
+4. On `verified`, file it again with `findings.py new --refile --verification
+   verified` and the same auditor, area and title, then append the verdict once more.
+   That takes the new anchors, which a label changed back by hand does not. Where
+   either is refused or fails, or `cited` is not what you judged, begin again at 1.
+   On `refuted`, resolve it as `fixed` when the defect was there and is gone, as
+   `invalid` when it never was.

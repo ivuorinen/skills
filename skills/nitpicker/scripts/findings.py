@@ -1877,6 +1877,19 @@ def _refuse_refiled(path: Path, title: str, area: str, ledger: dict[str, dict]) 
         )
 
 
+def _refuse_settled(path: Path) -> None:
+    """Refuse to file over a finding unless it is open at `path` and waits for a verdict."""
+    if not path.exists():
+        raise FindingError(
+            f"finding {path.stem} is not open: it was resolved since, or never filed"
+        )
+    label = parse_finding(path.read_text(encoding="utf-8"))[0].get("verification")
+    if label != "unverified":
+        raise FindingError(
+            f"finding {path.stem} reads {label!r}, not 'unverified': it was judged since"
+        )
+
+
 def new_finding(
     root: Path,
     auditor: str,
@@ -1891,6 +1904,7 @@ def new_finding(
     verification: str = "unverified",
     refs: Sequence[str] = (),
     written: list[str] | None = None,
+    refile: bool = False,
 ) -> Path:
     """File a new open finding and return the path written.
 
@@ -1919,6 +1933,9 @@ def new_finding(
 
     `written` takes the text of the file, for a caller that calls `verify` later: read
     from the disk once the lock is released, it could be another session's.
+
+    `refile` replaces a finding that is open and `unverified`, and is refused for any
+    other: `force` also takes one that another session has verified or resolved since.
     """
     _check_auditor(auditor)
     # Redact and strip before hashing: the id is derived from title+area, so
@@ -1946,7 +1963,9 @@ def new_finding(
         # for the rewrite below both wastes the work and widens the race window.
         records = read_ledger(root)
         ledger = {r["id"]: r for r in records if r.get("id")}
-        if not force:
+        if refile:
+            _refuse_settled(path)
+        elif not force:
             _refuse_refiled(path, title, area, ledger)
         if force and fid in ledger:
             # write_ledger below refuses to run if the ledger has an unparseable
@@ -2975,11 +2994,17 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         help="'verified' needs a fingerprinted --location or --ref (default: unverified)",
     )
     # docs-318027e3: the one route that removes a ledger record said only "overwrite".
-    p_new.add_argument(
+    over = p_new.add_mutually_exclusive_group()
+    over.add_argument(
         "--force",
         action="store_true",
         help="overwrite an existing open finding, which keeps its date and any key added by "
         "hand, or re-open a resolved one (removes its resolved.jsonl record)",
+    )
+    over.add_argument(
+        "--refile",
+        action="store_true",
+        help="as --force, and only over a finding that is open and `unverified`",
     )
     p_new.add_argument("title", help="one-line finding title; part of the content-hashed id")
 
@@ -3122,6 +3147,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 args.title,
                 body,
                 force=args.force,
+                refile=args.refile,
                 location=args.location,
                 verification=args.verification,
                 refs=args.ref,

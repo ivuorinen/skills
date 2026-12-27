@@ -825,6 +825,34 @@ def test_a_finding_is_verified_later_on_the_terms_it_is_filed_on(tmp_path):
     assert not anchored.exists()
 
 
+def test_refile_replaces_only_a_finding_that_nobody_has_judged_since(tmp_path, capsys):
+    """`--force` takes whatever is there: it reopened a finding that another session had
+    resolved, and wrote over one that it had verified."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+
+    def refile(*more: str) -> int:
+        filing = ["--auditor", "security", "--severity", "high", "--category", "security"]
+        where = ["--root", str(store), "--area", "src/auth.py", "--location", "src/auth.py:4"]
+        return findings.main(["new", *where, *filing, "--body", BODY, *more, "Bad"])
+
+    assert refile("--refile") == 1
+    assert "is not open: it was resolved since, or never filed" in capsys.readouterr().err
+    path = _filed(store, location="src/auth.py:2-3", found="2026-01-02")
+    assert refile("--refile", "--verification", "verified") == 0
+    held = _fm(path)
+    assert (held["location"], held["verification"]) == ("src/auth.py:4", "verified")
+    assert held["found"] == "2026-01-02"
+    assert refile("--refile") == 1
+    assert "reads 'verified', not 'unverified'" in capsys.readouterr().err
+    assert _fm(path) == held
+    findings.resolve_finding(store, path.stem, "fixed", "bound")
+    assert refile("--refile") == 1
+    assert not path.exists()
+    assert [r["id"] for r in findings.read_ledger(store)] == [path.stem]
+    with pytest.raises(SystemExit):
+        refile("--refile", "--force")
+
+
 def test_an_unknown_verification_value_is_refused(tmp_path):
     _, store = _repo_with_store(tmp_path, SOURCE)
     with pytest.raises(findings.FindingError, match="verification must be one of"):
