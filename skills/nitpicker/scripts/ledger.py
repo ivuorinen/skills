@@ -650,23 +650,29 @@ def _standing(entries: list[dict[str, Any]]) -> tuple[_Entries, _Entries]:
 def summary(root: Path, run_id: str) -> dict[str, Any]:
     """Counts by kind, tier and status, the open hypotheses, the V3 refutations, the
     verdicts that are stale: `verified` or `refuted` on source that is not `unchanged`, and
-    the verified candidates that no verdict links to a finding (`unfiled`).
+    the verified candidates whose filing is not complete (`unfiled`): no verdict links one
+    to a finding, or the finding is open and does not read `verified`.
 
     A candidate's tier is its highest and its status the latest verdict's at that
     tier. An open hypothesis is a candidate with none: never judged, or judged at a
-    lower tier, where a verdict was asked for less. A filing that stopped part-way leaves
-    its candidate unfiled, and this is all that tells a later session of it.
+    lower tier, where a verdict was asked for less. Of a filing that stopped part-way,
+    `unfiled` is all that tells a later session.
     """
     entries = read(root, run_id)
     candidates, verdicts = _standing(entries)
     latest = {cid: v["status"] for cid, v in verdicts.items()}
-    linked = {e["cid"] for e in entries if "finding_id" in e}
+    linked = {e["cid"]: e["finding_id"] for e in entries if "finding_id" in e}
     kinds = Counter(e["kind"] for e in entries)
     repo = findings.project_of(root)
     states = {
         cid: findings.anchors_state(repo, _anchors(v))
         for cid, v in verdicts.items()
         if v["status"] != "unverified"
+    }
+    unlabelled = {
+        path.stem
+        for path, fm, _ in findings.iter_open(repo / findings.DEFAULT_ROOT)
+        if fm.get("verification") != "verified"
     }
     return {
         "run_id": run_id,
@@ -687,7 +693,11 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
             for cid, state in states.items()
             if state != "unchanged"
         ],
-        "unfiled": [cid for cid, s in latest.items() if s == "verified" and cid not in linked],
+        "unfiled": [
+            cid
+            for cid, s in latest.items()
+            if s == "verified" and (cid not in linked or linked[cid] in unlabelled)
+        ],
     }
 
 

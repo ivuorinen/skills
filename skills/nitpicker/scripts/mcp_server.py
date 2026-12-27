@@ -1517,7 +1517,7 @@ def _ledger_append(args: dict) -> str:
     "candidate's highest) and by status (each candidate's latest verdict at that tier), the "
     "candidates with no such verdict (open hypotheses), the cid of every V3 refutation, "
     "the verdicts whose source is no longer what was judged (`stale`), and the verified "
-    "candidates that no finding is linked to (`unfiled`). "
+    "candidates with no finding linked, or one that is open and not `verified` (`unfiled`). "
     "Otherwise the entries, filtered by `kind`, `status` and `overlapping` "
     "('path:A-B', any anchor in that range), each with `anchor_state`: 'unchanged' "
     "only when every anchor was read and still matches, which is what licenses "
