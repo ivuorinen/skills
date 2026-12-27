@@ -85,7 +85,7 @@ from a repository containing nothing.
 
 **Roots.** `np_read_command`, `np_read_reference` and `np_read_skill` read the
 plugin's own bundled files and nothing else — `np_read_reference`'s vocabulary
-is every shared `_`-prefixed file named in the execution order above plus each
+is every shared `_`-prefixed file named in the execution order of `SKILL.md` plus each
 `references/tools/<tool>.md`. Every other project-scoped tool acts on the
 audited project: pass `project_dir`, or the server falls back to
 `CLAUDE_PROJECT_DIR` then the working directory's repo root. `project_dir` may
