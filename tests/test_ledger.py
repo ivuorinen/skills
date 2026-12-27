@@ -1151,6 +1151,17 @@ def test_a_finding_that_another_session_has_replaced_is_not_labelled(tmp_path, m
     assert _frontmatter(path)["verification"] == "unverified"
 
 
+def test_a_filing_that_is_refused_says_that_its_verdict_is_recorded(tmp_path):
+    """It is an error, since nothing is filed, and the verdict is in the run all the same."""
+    repo, runs = _repo(tmp_path)
+    _, stored, _ = _file(repo, runs)
+    with pytest.raises(ledger.LedgerError) as refused:
+        _file(repo, runs)
+    said = str(refused.value)
+    assert f"the verdict is recorded (cid {stored['cid']}), and nothing is filed" in said
+    assert "already exists" in said
+
+
 @pytest.mark.parametrize("since", ["refuted", "raised"])
 def test_a_finding_whose_verdict_no_longer_stands_is_not_labelled(tmp_path, monkeypatch, since):
     """Its text is as it was filed, so only the ledger knows. The label is written while no

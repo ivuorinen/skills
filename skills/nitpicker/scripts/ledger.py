@@ -565,7 +565,12 @@ def file_finding(
     stored = append(root, run_id, verdict)
     written: list[str] = []
     unverified = {**filing, "verification": "unverified"}
-    path = findings.new_finding(store, **unverified, written=written)
+    try:
+        path = findings.new_finding(store, **unverified, written=written)
+    except (findings.FindingError, OSError) as e:
+        raise LedgerError(
+            f"the verdict is recorded (cid {stored['cid']}), and nothing is filed: {e}"
+        ) from e
     try:
         stored = append(root, run_id, verdict | {"finding_id": path.stem})
         if filing["verification"] == "verified":
