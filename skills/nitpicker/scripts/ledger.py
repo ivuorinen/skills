@@ -688,12 +688,14 @@ def _standing(entries: list[dict[str, Any]]) -> tuple[_Entries, _Entries]:
 
 
 def _settled(status: str, finding: str | None, labels: Mapping[str, str]) -> bool:
-    """Whether the candidate's finding says what its verdict does; `labels` has the open ones."""
+    """Whether the candidate's finding says what its verdict does. `labels` holds that of each
+    open finding, and `resolved` for one that is not open any more."""
+    label = labels.get(finding or "")
     if status == "verified":
-        return finding is not None and labels.get(finding, "verified") == "verified"
+        return label in ("verified", "resolved")
     if status == "refuted":
-        return finding not in labels
-    return labels.get(finding or "") != "verified"
+        return label in (None, "resolved")
+    return label != "verified"
 
 
 def summary(root: Path, run_id: str) -> dict[str, Any]:
@@ -717,10 +719,10 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
         for cid, v in verdicts.items()
         if v["status"] != "unverified"
     }
+    store = repo / findings.DEFAULT_ROOT
     labels = {
-        path.stem: fm.get("verification", "")
-        for path, fm, _ in findings.iter_open(repo / findings.DEFAULT_ROOT)
-    }
+        path.stem: fm.get("verification", "") for path, fm, _ in findings.iter_open(store)
+    } | dict.fromkeys(findings.resolved_records(store), "resolved")
     return {
         "run_id": run_id,
         "entries": len(entries),

@@ -1306,6 +1306,31 @@ def test_summary_names_a_finding_that_says_more_than_the_verdict_after_it(tmp_pa
     assert _unsettled(runs) == []
 
 
+def test_summary_names_a_verified_candidate_whose_finding_is_gone(tmp_path):
+    """Neither open nor resolved: somebody removed the file, or the id was never filed."""
+    repo, runs = _repo(tmp_path)
+    path, stored, _ = _file(repo, runs)
+    path.unlink()
+    assert _unsettled(runs) == [(stored["cid"], "verified", path.stem)]
+    again = {k: stored[k] for k in ("kind", "cid", "tier", "steps", "finding_id")}
+    ledger.append(runs, "r1", again | {"status": "refuted", "evidence": ["src/app.py:1"]})
+    assert _unsettled(runs) == [], "nothing claims what was refuted"
+
+
+@pytest.mark.parametrize("status", ["verified", "refuted"])
+def test_a_file_that_a_resolution_left_behind_is_no_open_finding(tmp_path, status):
+    """The record says what became of it, whatever the file still reads."""
+    repo, runs = _repo(tmp_path)
+    path, stored, _ = _file(repo, runs)
+    left = path.read_text("utf-8").replace(": verified", ": unverified")
+    ledger.findings.resolve_finding(repo / "docs/audit/findings", path.stem, "fixed", "bound")
+    path.write_text(left, "utf-8")
+    again = {k: stored[k] for k in ("kind", "cid", "tier", "steps", "finding_id")}
+    evidence = {"status": status, "evidence": ["src/app.py:1"], "reason": "read again"}
+    ledger.append(runs, "r1", again | evidence)
+    assert _unsettled(runs) == []
+
+
 def test_a_finding_that_was_resolved_is_no_open_filing(tmp_path, monkeypatch):
     """The label is the last write, so a filing can stop with its link already there."""
     repo, runs = _repo(tmp_path)
