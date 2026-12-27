@@ -1884,19 +1884,12 @@ def _refuse_refiled(path: Path, title: str, area: str, ledger: dict[str, dict]) 
         )
 
 
-def _refuse_settled(path: Path, ledger: dict[str, dict]) -> None:
-    """Refuse to file over a finding unless it is open at `path` and waits for a verdict."""
-    if path.stem in ledger or not path.exists():
+def _refuse_unread(path: Path, sha256: str) -> None:
+    """Refuse the finding at `path` unless its file is the one that `sha256` was taken of."""
+    if hashlib.sha256(path.read_bytes()).hexdigest() != sha256:
         raise FindingError(
-            f"finding {path.stem} is not open: it was resolved since, or never filed"
+            f"finding {path.stem} is not the one that was read: it was changed or replaced since"
         )
-    _refuse_judged(path.stem, parse_finding(path.read_text(encoding="utf-8"))[0])
-
-
-def _refuse_judged(fid: str, fm: dict[str, str]) -> None:
-    label = fm.get("verification")
-    if label != "unverified":
-        raise FindingError(f"finding {fid} reads {label!r}, not 'unverified': it was judged since")
 
 
 def new_finding(
@@ -1913,7 +1906,7 @@ def new_finding(
     verification: str = "unverified",
     refs: Sequence[str] = (),
     written: list[str] | None = None,
-    refile: bool = False,
+    if_sha256: str | None = None,
 ) -> Path:
     """File a new open finding and return the path written.
 
@@ -1943,8 +1936,8 @@ def new_finding(
     `written` takes the text of the file, for a caller that calls `verify` later: read
     from the disk once the lock is released, it could be another session's.
 
-    `refile` replaces a finding that is open and `unverified`, and is refused for any
-    other: `force` also takes one that another session has verified or resolved since.
+    `if_sha256` replaces the open finding whose file has this SHA-256, and is refused for
+    any other: `force` also takes one that another session has filed or resolved since.
     """
     _check_auditor(auditor)
     # Redact and strip before hashing: the id is derived from title+area, so
@@ -1972,8 +1965,12 @@ def new_finding(
         # for the rewrite below both wastes the work and widens the race window.
         records = read_ledger(root)
         ledger = {r["id"]: r for r in records if r.get("id")}
-        if refile:
-            _refuse_settled(path, ledger)
+        if if_sha256 is not None:
+            if fid in ledger or not path.exists():
+                raise FindingError(
+                    f"finding {fid} is not open: it was resolved since, or never filed"
+                )
+            _refuse_unread(path, if_sha256)
         elif not force:
             _refuse_refiled(path, title, area, ledger)
         if force and fid in ledger:
@@ -2023,7 +2020,7 @@ def resolve_finding(
     notes: str,
     date: str | None = None,
     force: bool = False,
-    if_unverified: bool = False,
+    if_sha256: str | None = None,
 ) -> Path:
     """Move an open finding into the append-only ledger and delete the open file.
 
@@ -2035,8 +2032,8 @@ def resolve_finding(
     An open file reached through a symlink is refused before it is read or
     deleted (security-3fbe26a3), and so is a symlinked ledger or store.
 
-    `if_unverified` refuses a finding with any other label. Whoever judged it again
-    took the label back first, so another one is of somebody who judged it since.
+    `if_sha256` refuses a finding whose file has another SHA-256: whoever judged it has
+    read that file, and another session can have put its own finding there since.
     """
     if status not in ("fixed", "invalid"):
         raise FindingError(f"resolve status must be fixed|invalid, got {status!r}")
@@ -2071,9 +2068,9 @@ def resolve_finding(
             raise FindingError(f"no open finding with id {fid} under {root}")
 
         path = matches[0]
+        if if_sha256 is not None:
+            _refuse_unread(path, if_sha256)
         fm, title, body = parse_finding(path.read_text(encoding="utf-8"))
-        if if_unverified:
-            _refuse_judged(fid, fm)
         if "auditor" not in fm:
             fm["auditor"] = path.parent.parent.name
         _check_auditor(fm["auditor"])
@@ -3017,9 +3014,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         "hand, or re-open a resolved one (removes its resolved.jsonl record)",
     )
     over.add_argument(
-        "--refile",
-        action="store_true",
-        help="as --force, and only over a finding that is open and `unverified`",
+        "--if-sha256",
+        metavar="SUM",
+        help="as --force, and only over an open finding whose file has this SHA-256",
     )
     p_new.add_argument("title", help="one-line finding title; part of the content-hashed id")
 
@@ -3037,9 +3034,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     over = p_res.add_mutually_exclusive_group()
     over.add_argument("--force", action="store_true", help="re-resolve an already-resolved finding")
     over.add_argument(
-        "--if-unverified",
-        action="store_true",
-        help="refuse a finding that does not read `unverified`: it was judged again since",
+        "--if-sha256",
+        metavar="SUM",
+        help="refuse a finding whose file has another SHA-256: it is not the one that was read",
     )
 
     p_list = sub.add_parser("list", help="list findings")
@@ -3166,7 +3163,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 args.title,
                 body,
                 force=args.force,
-                refile=args.refile,
+                if_sha256=args.if_sha256,
                 location=args.location,
                 verification=args.verification,
                 refs=args.ref,
@@ -3195,7 +3192,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 args.notes,
                 args.date,
                 force=args.force,
-                if_unverified=args.if_unverified,
+                if_sha256=args.if_sha256,
             )
         except FindingError as e:
             print(f"ERROR  {e}", file=sys.stderr)

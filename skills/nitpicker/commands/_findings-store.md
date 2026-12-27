@@ -74,9 +74,9 @@ The mutate tools omit `new --force` (overwrite or re-open) and
 `resolve --date`/`--force` (back-date or re-resolve) for the same reason as the
 first three — re-opening a resolved finding, overwriting an existing one,
 back-dating a record or re-resolving one is a CLI-only escape hatch, not
-something a tool call should reach by accident. `new --refile` and
-`resolve --if-unverified` are CLI-only as well: only `_verification-again.md`
-asks for them, and a parameter is read by every session that has the tools.
+something a tool call should reach by accident. `--if-sha256`, on `new` and on
+`resolve`, is CLI-only as well: only `_verification-again.md` asks for it, and a
+parameter is read by every session that has the tools.
 
 ## CLI form
 

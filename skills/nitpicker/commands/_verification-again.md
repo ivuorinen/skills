@@ -40,19 +40,25 @@ These checks see source that changed, not source that changed and changed back.
 
 ## A filed finding follows its verdict
 
-1. Look at the finding now, and again before you act on the new verdict. When it is
-   no longer open, whatever its label says, or is not as this run left it, another
-   session has judged it since: leave it as it is, and name it in the summary with
-   both verdicts. So it is with one that `unsettled` named and that is settled by now.
+1. Look at the finding now. When it is no longer open, whatever its label says, or is
+   not as this run left it, another session has judged it since: leave it as it is,
+   and name it in the summary with both verdicts. So it is with one that `unsettled`
+   named and that is settled by now.
 2. Set `verification: unverified` in its file and refresh the index, when an append
    that names it is refused or fails, and before you judge a candidate again or
    raise its tier while a finding that any of its verdicts names, not only the last,
-   is open. An answer that holds `unverified` says that the tool has left it so.
+   is open. An answer that holds `unverified` says that the tool has left it so. Then
+   take the `sha256sum` of the file, and read the file after that, not before: where
+   it is not what you looked at, begin again at 1.
 3. Judge again, with that `finding_id` in the verdict.
-4. On `verified`, file it again with `findings.py new --refile --verification
-   verified` and the same auditor, area and title, then append the verdict once more.
-   That takes the new anchors, which a label changed back by hand does not. Where
-   either is refused or fails, or `cited` is not what you judged, begin again at 1.
-   On `refuted`, resolve it with `findings.py resolve --if-unverified`, as `fixed`
-   when the defect was there and is gone, as `invalid` when it never was. Where that
-   is refused, begin again at 1. On `unverified`, nothing is left to do after 2.
+4. Act on the file that you read and on no other: `--if-sha256 <sum>` is refused where
+   it was changed since. Where a step here is refused or fails, or `cited` is not what
+   you judged, begin again at 1.
+   - `verified`: `findings.py new --if-sha256 <sum> --verification verified` with the
+     same auditor, area and title, then append the verdict once more. That takes the
+     new anchors, which a label changed back by hand does not.
+   - `refuted`: `findings.py resolve --if-sha256 <sum>`, as `fixed` when the defect was
+     there and is gone, as `invalid` when it never was.
+   - `unverified`: nothing is left to do after 2.
+
+   Without a shell, leave the finding `unverified` and name it in the summary.

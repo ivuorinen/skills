@@ -1433,7 +1433,7 @@ def test_summary_names_a_verified_candidate_whose_filing_is_not_complete(tmp_pat
     link = {k: stored[k] for k in ("kind", "cid", "status", "tier", "steps")}
     ledger.append(runs, "r1", link | {"evidence": ["src/app.py:2"], "finding_id": path.stem})
     assert _unsettled(runs) == [(stored["cid"], "verified", path.stem)], "it reads unverified"
-    ledger.findings.new_finding(store, **second, refile=True)
+    ledger.findings.new_finding(store, **second, force=True)
     assert _unsettled(runs) == []
 
 

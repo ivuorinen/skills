@@ -1,6 +1,7 @@
 """Tests for skills/nitpicker/scripts/findings.py — the per-finding audit store CLI."""
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -676,7 +677,14 @@ def test_cli_new_accepts_a_location(tmp_path, capsys):
 
 def _filed(store, **kw):
     return findings.new_finding(
-        store, "security", "high", "security", kw.pop("area", "src/auth.py"), "Bad", BODY, **kw
+        store,
+        "security",
+        "high",
+        "security",
+        kw.pop("area", "src/auth.py"),
+        "Bad",
+        kw.pop("body", BODY),
+        **kw,
     )
 
 
@@ -825,9 +833,22 @@ def test_a_finding_is_verified_later_on_the_terms_it_is_filed_on(tmp_path):
     assert not anchored.exists()
 
 
-def test_refile_replaces_only_a_finding_that_nobody_has_judged_since(tmp_path, capsys):
-    """`--force` takes whatever is there: it reopened a finding that another session had
-    resolved, and wrote over one that it had verified."""
+def _sha256(path: Path) -> str:
+    """What `sha256sum` prints for it."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# What another session can have made of a finding since it was read.
+_SINCE = {
+    "verified": {"verification": "verified"},
+    "another claim": {"body": "Another claim."},
+    "moved": {"location": "src/auth.py:4"},
+}
+
+
+@pytest.mark.parametrize("since", _SINCE)
+def test_new_if_sha256_replaces_only_the_finding_that_was_read(tmp_path, capsys, since):
+    """`--force` takes whatever is there: it wrote over what another session had filed."""
     _, store = _repo_with_store(tmp_path, SOURCE)
 
     def refile(*more: str) -> int:
@@ -835,22 +856,27 @@ def test_refile_replaces_only_a_finding_that_nobody_has_judged_since(tmp_path, c
         where = ["--root", str(store), "--area", "src/auth.py", "--location", "src/auth.py:4"]
         return findings.main(["new", *where, *filing, "--body", BODY, *more, "Bad"])
 
-    assert refile("--refile") == 1
+    assert refile("--if-sha256", "0" * 64) == 1
     assert "is not open: it was resolved since, or never filed" in capsys.readouterr().err
     path = _filed(store, location="src/auth.py:2-3", found="2026-01-02")
-    assert refile("--refile", "--verification", "verified") == 0
+    read = _sha256(path)
+    _filed(store, **{"location": "src/auth.py:2-3"} | _SINCE[since], force=True)
+    theirs = path.read_text(encoding="utf-8")
+    for not_that in (read, ""):
+        assert refile("--if-sha256", not_that) == 1
+        assert "is not the one that was read" in capsys.readouterr().err
+    assert path.read_text(encoding="utf-8") == theirs
+    assert refile("--if-sha256", _sha256(path), "--verification", "verified") == 0
     held = _fm(path)
     assert (held["location"], held["verification"]) == ("src/auth.py:4", "verified")
     assert held["found"] == "2026-01-02"
-    assert refile("--refile") == 1
-    assert "reads 'verified', not 'unverified'" in capsys.readouterr().err
-    assert _fm(path) == held
+    read = _sha256(path)
     findings.resolve_finding(store, path.stem, "fixed", "bound")
-    assert refile("--refile") == 1
+    assert refile("--if-sha256", read) == 1
     assert not path.exists()
     assert [r["id"] for r in findings.read_ledger(store)] == [path.stem]
     with pytest.raises(SystemExit):
-        refile("--refile", "--force")
+        refile("--if-sha256", read, "--force")
 
 
 def test_a_file_left_behind_by_a_resolution_is_not_filed_or_verified_again(tmp_path, monkeypatch):
@@ -870,27 +896,31 @@ def test_a_file_left_behind_by_a_resolution_is_not_filed_or_verified_again(tmp_p
     assert path.exists()
     findings.verify(store, path, written[0])
     with pytest.raises(findings.FindingError, match="is not open: it was resolved since"):
-        _filed(store, location="src/auth.py:4", verification="verified", refile=True)
+        _filed(store, location="src/auth.py:4", if_sha256=_sha256(path))
     assert path.read_text(encoding="utf-8") == written[0]
 
 
-def test_resolve_if_unverified_leaves_a_finding_that_was_judged_since(tmp_path, capsys):
-    """Whoever refutes a finding looked at it before, and another session can have verified
-    one with the same title in the meantime. The record cannot be taken back."""
+@pytest.mark.parametrize("since", _SINCE)
+def test_resolve_if_sha256_leaves_a_finding_that_is_not_the_one_read(tmp_path, capsys, since):
+    """Whoever refutes a finding looked at it before, and another session can have put its
+    own there in the meantime. The record cannot be taken back."""
     _, store = _repo_with_store(tmp_path, SOURCE)
-    path = _filed(store, location="src/auth.py:2-3", verification="verified")
+    path = _filed(store, location="src/auth.py:2-3")
     settle = ["resolve", "--root", str(store), path.stem, "--status", "invalid", "--notes", "no"]
-    assert findings.main([*settle, "--if-unverified"]) == 1
-    assert "reads 'verified', not 'unverified'" in capsys.readouterr().err
+    read = _sha256(path)
+    _filed(store, **{"location": "src/auth.py:2-3"} | _SINCE[since], force=True)
+    for not_that in (read, ""):
+        assert findings.main([*settle, "--if-sha256", not_that]) == 1
+        assert "is not the one that was read" in capsys.readouterr().err
     assert path.exists()
     assert findings.read_ledger(store) == []
-    path.write_text(path.read_text("utf-8").replace(": verified", ": unverified"), "utf-8")
-    assert findings.main([*settle, "--if-unverified"]) == 0
+    read = _sha256(path)
+    assert findings.main([*settle, "--if-sha256", read]) == 0
     assert not path.exists()
-    assert findings.main([*settle, "--if-unverified"]) == 1
+    assert findings.main([*settle, "--if-sha256", read]) == 1
     assert "already resolved" in capsys.readouterr().err
     with pytest.raises(SystemExit):
-        findings.main([*settle, "--if-unverified", "--force"])
+        findings.main([*settle, "--if-sha256", read, "--force"])
 
 
 def test_an_unknown_verification_value_is_refused(tmp_path):
