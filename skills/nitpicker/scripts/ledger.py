@@ -48,9 +48,10 @@ Usage:
                     [--limit N] [--offset N] [--root DIR]
     ledger.py summary RUN_ID [--root DIR]
 
-`append` prints the entry as stored, with its `run_id`; `new` makes one. `query` prints
-{matched, next_offset, entries}: the first entries that match, and the --offset the next
-ones begin at, null where there are none.
+`append` prints the entry as stored, with its `run_id`, which `new` makes, and with
+`cited`: the source that its evidence was fingerprinted from, to compare with what was
+judged. `query` prints {matched, next_offset, entries}: the first entries that match, and
+the --offset the next ones begin at, null where there are none.
 
 Exit codes: 0 success, 1 refused entry or unreadable ledger, 2 usage error.
 """
@@ -746,7 +747,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "append":
             entry = _entry_arg(args.entry)
             run_id = new_run_id() if args.run_id == NEW_RUN else args.run_id
-            result: object = {"run_id": run_id} | append(args.root, run_id, entry)
+            stored = append(args.root, run_id, entry)
+            shown = cited(findings.project_of(args.root), stored.get("evidence", []))
+            result: object = {"run_id": run_id} | stored | ({"cited": shown} if shown else {})
         elif args.cmd == "query":
             result = query(
                 args.root,

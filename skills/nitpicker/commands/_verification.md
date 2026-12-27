@@ -75,8 +75,9 @@ holds `unverified` or the summary `stale`, a judged candidate has to be judged
 again or its tier raised, or a run is taken up after a stop.
 
 Without these tools: `python3 <skill-dir>/scripts/ledger.py append new --entry
-<JSON>` takes the same verdict and prints the `run_id` for the next ones. Then
-file with `findings.py new`, and send the verdict once more with `finding_id`.
+<JSON>` takes the same verdict, and answers with `cited` as well and with the
+`run_id` for the next ones. Then file with `findings.py new`, and send the verdict
+once more with `finding_id`.
 
 ## Rules
 

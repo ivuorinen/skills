@@ -1268,6 +1268,30 @@ def test_the_cli_makes_the_id_of_a_new_run(tmp_path, capsys, monkeypatch):
     assert "no run ledger 'new'" in capsys.readouterr().err
 
 
+def test_the_cli_answers_with_the_source_that_it_fingerprinted(tmp_path, capsys):
+    """A refutation is never filed, so no later read of its range would show that the source
+    had changed between the judgement and the append."""
+    repo, runs = _repo(tmp_path)
+    entry = {
+        "kind": "verdict",
+        "lens": "security",
+        "location": "src/app.py:4",
+        "class": "sql-injection",
+        "est_severity": "high",
+        "tier": "V3",
+        "status": "refuted",
+        "steps": {"4": "pass"},
+        "evidence": ["src/app.py:2"],
+    }
+    (repo / "src/app.py").write_text(SOURCE.replace("not allowed(q)", "False"), "utf-8")
+    code, out, _ = _cli(capsys, "append", "r1", "--entry", json.dumps(entry), "--root", str(runs))
+    assert (code, json.loads(out)["cited"]) == (0, {"src/app.py:2": "    if False:"})
+    bare = json.dumps({"kind": "intent", "location": "src/app.py:1", "scope": "auth"})
+    assert "cited" not in json.loads(
+        _cli(capsys, "append", "r1", "--entry", bare, "--root", str(runs))[1]
+    )
+
+
 @pytest.mark.parametrize(
     "text",
     ["[" * 1_000 + "]" * 1_000, "1" * 4301],

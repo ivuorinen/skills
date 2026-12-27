@@ -196,10 +196,10 @@ distinguishes the two.
 **The binding invariant: compression may decide what to inspect next; only
 original source may prove a finding.** A pack, a summary, a scanner synopsis, a
 retrieval score all *locate* evidence; none *is* evidence. Before judging, read
-the original file at the cited range, once: `np_new_finding` and
-`np_ledger_append` answer with the lines they fingerprinted (`cited`), which
-confirms the quote without another read. Without them, re-read the range before
-filing.
+the original file at the cited range, once: `np_new_finding` with a `tier`,
+`np_ledger_append` and `ledger.py append` answer with the lines they fingerprinted
+(`cited`), which confirms the quote without another read. Where none of them takes
+the verdict, re-read the range before filing.
 
 **Exhaustive coverage is not every lens reading every file.** An `audit` is
 exhaustive when every lens was applied and accounted for. A security lens must
