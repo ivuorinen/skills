@@ -70,11 +70,13 @@ unconsented migration one call away. `export` is CLI-only for the opposite
 reason — its output is a file for another system to ingest, so it belongs in a
 shell pipeline, not in the model context. `recheck` is the same: it is a bulk
 screen whose whole purpose is to keep findings *out* of the context window.
-The mutate tools omit `new --force` (overwrite or re-open), `new --refile` and
+The mutate tools omit `new --force` (overwrite or re-open) and
 `resolve --date`/`--force` (back-date or re-resolve) for the same reason as the
 first three — re-opening a resolved finding, overwriting an existing one,
 back-dating a record or re-resolving one is a CLI-only escape hatch, not
-something a tool call should reach by accident.
+something a tool call should reach by accident. `new --refile` and
+`resolve --if-unverified` are CLI-only as well: only `_verification-again.md`
+asks for them, and a parameter is read by every session that has the tools.
 
 ## CLI form
 

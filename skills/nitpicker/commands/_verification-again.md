@@ -51,5 +51,6 @@ These checks see source that changed, not source that changed and changed back.
    verified` and the same auditor, area and title, then append the verdict once more.
    That takes the new anchors, which a label changed back by hand does not. Where
    either is refused or fails, or `cited` is not what you judged, begin again at 1.
-   On `refuted`, resolve it as `fixed` when the defect was there and is gone, as
-   `invalid` when it never was.
+   On `refuted`, resolve it with `findings.py resolve --if-unverified`, as `fixed`
+   when the defect was there and is gone, as `invalid` when it never was. Where that
+   is refused, begin again at 1. On `unverified`, nothing is left to do after 2.

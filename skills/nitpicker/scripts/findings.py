@@ -1884,11 +1884,13 @@ def _refuse_settled(path: Path, ledger: dict[str, dict]) -> None:
         raise FindingError(
             f"finding {path.stem} is not open: it was resolved since, or never filed"
         )
-    label = parse_finding(path.read_text(encoding="utf-8"))[0].get("verification")
+    _refuse_judged(path.stem, parse_finding(path.read_text(encoding="utf-8"))[0])
+
+
+def _refuse_judged(fid: str, fm: dict[str, str]) -> None:
+    label = fm.get("verification")
     if label != "unverified":
-        raise FindingError(
-            f"finding {path.stem} reads {label!r}, not 'unverified': it was judged since"
-        )
+        raise FindingError(f"finding {fid} reads {label!r}, not 'unverified': it was judged since")
 
 
 def new_finding(
@@ -2015,6 +2017,7 @@ def resolve_finding(
     notes: str,
     date: str | None = None,
     force: bool = False,
+    if_unverified: bool = False,
 ) -> Path:
     """Move an open finding into the append-only ledger and delete the open file.
 
@@ -2025,6 +2028,9 @@ def resolve_finding(
 
     An open file reached through a symlink is refused before it is read or
     deleted (security-3fbe26a3), and so is a symlinked ledger or store.
+
+    `if_unverified` refuses a finding with any other label. Whoever judged it again
+    took the label back first, so another one is of somebody who judged it since.
     """
     if status not in ("fixed", "invalid"):
         raise FindingError(f"resolve status must be fixed|invalid, got {status!r}")
@@ -2060,6 +2066,8 @@ def resolve_finding(
 
         path = matches[0]
         fm, title, body = parse_finding(path.read_text(encoding="utf-8"))
+        if if_unverified:
+            _refuse_judged(fid, fm)
         if "auditor" not in fm:
             fm["auditor"] = path.parent.parent.name
         _check_auditor(fm["auditor"])
@@ -3020,8 +3028,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     )
     p_res.add_argument("--notes", required=True, help="what changed, or why it was invalid")
     p_res.add_argument("--date", default=None, help="ISO date to record instead of today")
-    p_res.add_argument(
-        "--force", action="store_true", help="re-resolve an already-resolved finding"
+    over = p_res.add_mutually_exclusive_group()
+    over.add_argument("--force", action="store_true", help="re-resolve an already-resolved finding")
+    over.add_argument(
+        "--if-unverified",
+        action="store_true",
+        help="refuse a finding that does not read `unverified`: it was judged again since",
     )
 
     p_list = sub.add_parser("list", help="list findings")
@@ -3171,7 +3183,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     if args.cmd == "resolve":
         try:
             path = resolve_finding(
-                args.root, args.id, args.status, args.notes, args.date, force=args.force
+                args.root,
+                args.id,
+                args.status,
+                args.notes,
+                args.date,
+                force=args.force,
+                if_unverified=args.if_unverified,
             )
         except FindingError as e:
             print(f"ERROR  {e}", file=sys.stderr)

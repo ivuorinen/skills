@@ -874,6 +874,25 @@ def test_a_file_left_behind_by_a_resolution_is_not_filed_or_verified_again(tmp_p
     assert path.read_text(encoding="utf-8") == written[0]
 
 
+def test_resolve_if_unverified_leaves_a_finding_that_was_judged_since(tmp_path, capsys):
+    """Whoever refutes a finding looked at it before, and another session can have verified
+    one with the same title in the meantime. The record cannot be taken back."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    path = _filed(store, location="src/auth.py:2-3", verification="verified")
+    settle = ["resolve", "--root", str(store), path.stem, "--status", "invalid", "--notes", "no"]
+    assert findings.main([*settle, "--if-unverified"]) == 1
+    assert "reads 'verified', not 'unverified'" in capsys.readouterr().err
+    assert path.exists()
+    assert findings.read_ledger(store) == []
+    path.write_text(path.read_text("utf-8").replace(": verified", ": unverified"), "utf-8")
+    assert findings.main([*settle, "--if-unverified"]) == 0
+    assert not path.exists()
+    assert findings.main([*settle, "--if-unverified"]) == 1
+    assert "already resolved" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        findings.main([*settle, "--if-unverified", "--force"])
+
+
 def test_an_unknown_verification_value_is_refused(tmp_path):
     _, store = _repo_with_store(tmp_path, SOURCE)
     with pytest.raises(findings.FindingError, match="verification must be one of"):
