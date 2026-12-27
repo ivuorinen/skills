@@ -1234,6 +1234,27 @@ def test_the_server_keeps_the_run_that_no_call_has_to_name(tmp_path):
     assert ledger_runs(tmp_path) == sorted([first, second])
 
 
+def test_a_run_that_is_taken_up_stays_the_run_of_the_calls_after_it(tmp_path):
+    """The first call of a resumed run may read it or write to it, and the write may be
+    refused. A write after that which names no run went to a new one, and the closing
+    summary then left out what the resumed run holds."""
+    _ledger_repo(tmp_path)
+    base = {"project_dir": str(tmp_path)}
+    intent = {**base, "kind": "intent", "location": "src/app.py:1", "scope": "auth"}
+    _call(_load(), "np_ledger_append", intent | {"run_id": "stopped"})
+    for first in (
+        ("np_ledger_query", {**base, "run_id": "stopped"}),
+        ("np_ledger_query", {**base, "run_id": "stopped", "summary": True}),
+        ("np_ledger_append", {**base, "run_id": "stopped", "kind": "intent"}),
+    ):
+        mod = _load()
+        _call(mod, *first)
+        unknown = _call(mod, "np_ledger_query", {**base, "run_id": "no-such-run"})
+        assert unknown["isError"] is True
+        assert _call(mod, "np_ledger_append", intent)["isError"] is False
+        assert ledger_runs(tmp_path) == ["stopped"]
+
+
 def test_a_verdict_that_brings_its_candidate_answers_with_what_it_cites(tmp_path):
     _ledger_repo(tmp_path)
     mod = _load()

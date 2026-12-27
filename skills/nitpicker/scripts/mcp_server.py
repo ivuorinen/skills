@@ -1281,7 +1281,8 @@ def _assemble_body(args: dict) -> str:
     )
 
 
-# The run that a ledger call is about where it names none: one per project, this process's own.
+# The run that a ledger call is about where it names none: the one that a call named or began
+# last, a read too, since a run that is taken up is read first. One per project, this process's own.
 _RUNS: dict[Path, str] = {}
 _RUN_ID_PROP = {"run_id": {"type": "string"}}
 _STEPS_PROP = {
@@ -1294,7 +1295,11 @@ _STEPS_PROP = {
 
 
 def _run_for_write(args: dict, root: Path) -> str:
-    """The run that a write goes to, which later calls then need not name."""
+    """The run that a write goes to, which later calls then need not name.
+
+    It is kept before the ledger has judged the entry: one that is refused is sent again,
+    corrected, and belongs to the same run.
+    """
     given = args.get("run_id")
     if given and given != ledger.NEW_RUN:
         ledger.ledger_file(root, given)  # refuses an id that is none
@@ -1536,8 +1541,11 @@ def _ledger_query(args: dict) -> str:
                 f"summary counts the whole run and takes no filter; drop {', '.join(given)} "
                 "or leave summary unset"
             )
-        return _ledger_fenced(_compact(ledger.summary(runs, run_id)))
-    return _ledger_fenced(_compact(ledger.query(runs, run_id, **filters)))
+        answer = ledger.summary(runs, run_id)
+    else:
+        answer = ledger.query(runs, run_id, **filters)
+    _RUNS[root] = run_id
+    return _ledger_fenced(_compact(answer))
 
 
 # ── task tracking (one list per git dir; `task_store.py` holds the state) ────
