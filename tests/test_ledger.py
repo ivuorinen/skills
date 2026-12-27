@@ -1171,7 +1171,8 @@ def _begun(repo: Path, runs: Path, **over) -> tuple[str, str]:
             _file(repo, runs, **over)
     (row,) = ledger.summary(runs, "r1")["unsettled"]
     assert row["finding_id"] is None
-    return row["cid"], row["filing"]
+    (filing,) = row["filing"]
+    return row["cid"], filing
 
 
 @pytest.mark.parametrize("status", ["verified", "unverified"])
@@ -1205,21 +1206,27 @@ def test_a_filing_that_stopped_is_not_completed_by_another_finding(tmp_path, sta
     assert _unsettled(runs) == []
 
 
-def test_a_refuted_candidate_whose_filing_stopped_after_its_file(tmp_path, monkeypatch):
-    """The finding is open, and only the filing says which one it is."""
-    repo, runs = _repo(tmp_path)
+def _unlinked(repo: Path, runs: Path, **over) -> tuple[Path, dict]:
+    """A filing that stopped after its file: the finding, and the verdict without its id."""
     file = ledger.findings.new_finding
+    with pytest.MonkeyPatch.context() as patched:
 
-    def then_fill_up(*args, **kwargs):
-        path = file(*args, **kwargs)
-        monkeypatch.setattr(ledger.findings, "append_jsonl", _full)
-        return path
+        def then_fill_up(*args, **kwargs):
+            path = file(*args, **kwargs)
+            patched.setattr(ledger.findings, "append_jsonl", _full)
+            return path
 
-    monkeypatch.setattr(ledger.findings, "new_finding", then_fill_up)
-    path, stored, refused = _file(repo, runs)
-    monkeypatch.undo()
+        patched.setattr(ledger.findings, "new_finding", then_fill_up)
+        path, stored, refused = _file(repo, runs, **over)
     assert "No space left on device" in refused
     assert _frontmatter(path)["verification"] == "unverified"
+    return path, stored
+
+
+def test_a_refuted_candidate_whose_filing_stopped_after_its_file(tmp_path):
+    """The finding is open, and only the filing says which one it is."""
+    repo, runs = _repo(tmp_path)
+    path, stored = _unlinked(repo, runs)
     again = {k: stored[k] for k in ("kind", "cid", "tier", "steps")}
     ledger.append(runs, "r1", again | {"status": "refuted", "evidence": ["src/app.py:1"]})
     assert _unsettled(runs) == [(stored["cid"], "refuted", None)]
@@ -1227,13 +1234,57 @@ def test_a_refuted_candidate_whose_filing_stopped_after_its_file(tmp_path, monke
     assert _unsettled(runs) == []
 
 
-def test_a_filing_that_is_sent_again_stays_complete(tmp_path):
-    """Whoever missed the answer sends it once more, and is told that the finding is there."""
+def test_a_filing_that_stopped_is_still_named_after_another_of_its_candidate(tmp_path):
+    """Whoever took the run up gave the finding another title. The first one is open, and
+    nothing else says so."""
     repo, runs = _repo(tmp_path)
-    _file(repo, runs)
+    first, stored = _unlinked(repo, runs)
+    second, _, refused = _file(repo, runs, title="The query is not bound")
+    assert refused == ""
+    (row,) = ledger.summary(runs, "r1")["unsettled"]
+    assert row == {
+        "cid": stored["cid"],
+        "status": "verified",
+        "finding_id": second.stem,
+        "filing": [first.stem],
+    }
+    ledger.findings.resolve_finding(repo / "docs/audit/findings", first.stem, "invalid", "twice")
+    assert _unsettled(runs) == []
+
+
+def test_every_filing_that_stopped_is_named_once(tmp_path):
+    repo, runs = _repo(tmp_path)
+    first, stored = _unlinked(repo, runs)
+    second, _ = _unlinked(repo, runs, title="The query is not bound")
     with pytest.raises(ledger.LedgerError, match="already exists"):
         _file(repo, runs)
+    (row,) = ledger.summary(runs, "r1")["unsettled"]
+    assert (row["cid"], row["filing"]) == (stored["cid"], [first.stem, second.stem])
+
+
+def test_a_filing_of_which_nothing_came_is_done_with_the_next_one(tmp_path):
+    """There is no finding to look for, and the candidate has its own by now."""
+    repo, runs = _repo(tmp_path)
+    _begun(repo, runs)
+    _file(repo, runs, title="The query is not bound")
     assert _unsettled(runs) == []
+
+
+@pytest.mark.parametrize("status", ["verified", "unverified"])
+@pytest.mark.parametrize("resolved", [False, True])
+def test_an_earlier_finding_does_not_stand_in_for_a_new_filing(tmp_path, resolved, status):
+    """The candidate has a finding with this id already. What was to be filed now can be
+    another claim, and whoever missed the refusal has only the summary."""
+    repo, runs = _repo(tmp_path)
+    path, stored, _ = _file(repo, runs)
+    if resolved:
+        store = repo / "docs/audit/findings"
+        ledger.findings.resolve_finding(store, path.stem, "fixed", "bound")
+    assert _unsettled(runs) == []
+    with pytest.raises(ledger.LedgerError, match="already exists"):
+        _file(repo, runs, verification=status, refs=["src/app.py:1"])
+    (row,) = ledger.summary(runs, "r1")["unsettled"]
+    assert (row["cid"], row["status"], row["filing"]) == (stored["cid"], status, [path.stem])
 
 
 def test_a_ref_that_becomes_readable_as_the_finding_is_filed(tmp_path, monkeypatch):

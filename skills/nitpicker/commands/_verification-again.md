@@ -16,14 +16,16 @@ it still stands.
 - **`stale` in the summary.** A verdict whose source is not `unchanged`. Judge a
   refutation again on an anchor that the tool can read, or report the candidate
   as open.
-- **`unsettled` in the summary.** The finding does not say what the verdict does: it is
-  not there (`finding_id` is null, or of none that is open or resolved), its filing
-  was not finished (`filing` is the id it was to get), it is still open after a
-  refutation, or its label is another. The verdict stands, unless it is in `stale`
-  too, so do steps 1, 2 and 4 below. Where there is none, or `filing` is set, file
-  it. A refusal names the finding that has this title already: read it. Where it
-  makes the same claim, append the verdict with that `finding_id`, and where it reads
-  `unverified`, do the same steps. Otherwise leave it, and name both in the summary.
+- **`unsettled` in the summary.** The finding does not say what the verdict does. The
+  verdict stands, unless it is in `stale` too. `filing` has the ids of findings that
+  were about to be filed and are not known to be: look for each before anything else.
+  - One that is there, or that a refusal names, has this title: read it. Where it
+    makes another claim, leave it, and name both in the summary. Where it makes the
+    same one, append the verdict with that `finding_id`, then do steps 1, 2 and 4
+    below unless its label is that of the verdict.
+  - A refuted candidate is never filed again: steps 1, 2 and 4 close what is open.
+  - Where there is no finding (`finding_id` is null, or of none that is open or
+    resolved), file it. Otherwise its label is another: steps 1, 2 and 4.
 - **No `stale` or no `unsettled` in the summary.** The server is older than this
   text and has not looked: run `ledger.py summary <run-id>` instead.
 - **The tier rises.** A verdict counts for the tier it was given at. Append the

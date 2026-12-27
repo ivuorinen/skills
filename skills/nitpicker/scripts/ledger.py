@@ -695,29 +695,36 @@ def _standing(entries: list[dict[str, Any]]) -> tuple[_Entries, _Entries]:
     return candidates, latest
 
 
-def _filings(entries: Sequence[Mapping[str, Any]]) -> tuple[dict[str, str], dict[str, str]]:
-    """By candidate, the finding that was filed on it last, and the id of one that was to be
-    filed since and is not known to have been."""
+def _filings(
+    entries: Sequence[Mapping[str, Any]], labels: Mapping[str, str]
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """By candidate, the finding that was filed on it last, and the ids of those that were to
+    be filed and are not known to have been. One from before a filing that was completed
+    counts only while it is open: otherwise nothing came of it."""
     filed: dict[str, str] = {}
-    begun: dict[str, str] = {}
+    begun: dict[str, list[str]] = {}
     for e in entries:
         if "finding_id" in e:
             filed[e["cid"]] = e["finding_id"]
-            begun.pop(e["cid"], None)
-        elif "filing" in e and e["filing"] != filed.get(e["cid"]):
-            begun[e["cid"]] = e["filing"]
+            begun[e["cid"]] = [
+                fid
+                for fid in begun.get(e["cid"], [])
+                if fid != e["finding_id"] and labels.get(fid, "resolved") != "resolved"
+            ]
+        elif "filing" in e and e["filing"] not in begun.setdefault(e["cid"], []):
+            begun[e["cid"]].append(e["filing"])
     return filed, begun
 
 
 def _settled(
-    status: str, finding: str | None, filing: str | None, labels: Mapping[str, str]
+    status: str, finding: str | None, begun: Sequence[str], labels: Mapping[str, str]
 ) -> bool:
     """Whether the candidate's finding says what its verdict does. `labels` holds that of each
     open finding, and `resolved` for one that is not open any more."""
     label = labels.get(finding or "")
     if status == "refuted":
-        return {label, labels.get(filing or "")} <= {None, "resolved"}
-    if filing:
+        return {label, *map(labels.get, begun)} <= {None, "resolved"}
+    if begun:
         return False
     if status == "verified":
         return label in ("verified", "resolved")
@@ -737,7 +744,6 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
     entries = read(root, run_id)
     candidates, verdicts = _standing(entries)
     latest = {cid: v["status"] for cid, v in verdicts.items()}
-    filed, begun = _filings(entries)
     kinds = Counter(e["kind"] for e in entries)
     repo = findings.project_of(root)
     states = {
@@ -749,6 +755,7 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
     labels = {
         path.stem: fm.get("verification", "") for path, fm, _ in findings.iter_open(store)
     } | dict.fromkeys(findings.resolved_records(store), "resolved")
+    filed, begun = _filings(entries, labels)
     return {
         "run_id": run_id,
         "entries": len(entries),
@@ -770,9 +777,9 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
         ],
         "unsettled": [
             {"cid": cid, "status": s, "finding_id": filed.get(cid)}
-            | ({"filing": begun[cid]} if cid in begun else {})
+            | ({"filing": begun[cid]} if begun.get(cid) else {})
             for cid, s in latest.items()
-            if not _settled(s, filed.get(cid), begun.get(cid), labels)
+            if not _settled(s, filed.get(cid), begun.get(cid, []), labels)
         ],
     }
 
