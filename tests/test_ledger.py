@@ -1103,7 +1103,8 @@ def test_filing_records_what_is_to_be_filed_and_then_that_it_was(tmp_path):
     candidate, verdict, link = ledger.read(runs, "r1")
     assert (candidate["est_severity"], candidate["lens"]) == ("high", "security")
     assert "finding_id" not in verdict
-    assert verdict.pop("filing") == path.stem
+    filing = verdict.pop("filing")
+    assert filing == path.stem
     assert link == stored == verdict | {"finding_id": path.stem}
     fm = _frontmatter(path)
     assert fm["verification"] == "verified"
