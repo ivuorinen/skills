@@ -808,6 +808,22 @@ def test_verified_rests_on_a_fingerprinted_location_or_ref(tmp_path):
     assert findings.validate_store(store) == []
 
 
+def test_a_finding_is_verified_later_on_the_terms_it_is_filed_on(tmp_path):
+    """And one that was resolved meanwhile is not written back among the open ones."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    anchored = _filed(store, location="src/auth.py:2-3")
+    before = _fm(anchored)
+    findings.verify(store, anchored)
+    assert _fm(anchored) == before | {"verification": "verified"}
+    bare = _filed(store, area="b")
+    with pytest.raises(findings.FindingError, match="needs a fingerprinted anchor"):
+        findings.verify(store, bare)
+    assert _fm(bare)["verification"] == "unverified"
+    findings.resolve_finding(store, anchored.stem, "fixed", "bound")
+    findings.verify(store, anchored)
+    assert not anchored.exists()
+
+
 def test_an_unknown_verification_value_is_refused(tmp_path):
     _, store = _repo_with_store(tmp_path, SOURCE)
     with pytest.raises(findings.FindingError, match="verification must be one of"):

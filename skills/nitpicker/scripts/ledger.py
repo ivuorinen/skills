@@ -522,8 +522,9 @@ def file_finding(
 
     `judged` holds `cls`, `tier` and `steps`; `filing` what `findings.new_finding` takes. The
     ledger takes the verdict before the store takes the finding, and the finding's id after.
-    That last append is refused when the source or the verdict changed in between, and the
-    finding is marked unverified then, unless somebody has resolved it by now.
+    That last append is refused when the source or the verdict changed in between. So the
+    finding is filed unverified, and marked verified only once the ledger holds its id: a
+    refusal, a full disk or an interruption before that leaves a claim that is too small.
     """
     verdict = {
         "kind": "verdict",
@@ -537,12 +538,14 @@ def file_finding(
         "evidence": [filing["location"], *filing["refs"]],
     }
     stored = append(root, run_id, verdict)
-    path = findings.new_finding(store, **filing)
+    path = findings.new_finding(store, **{**filing, "verification": "unverified"})
     try:
-        return path, append(root, run_id, verdict | {"finding_id": path.stem}), ""
+        stored = append(root, run_id, verdict | {"finding_id": path.stem})
+        if filing["verification"] == "verified":
+            findings.verify(store, path)
     except (findings.FindingError, OSError) as e:
-        findings.unverify(store, path)
         return path, stored, str(e)
+    return path, stored, ""
 
 
 def read(root: Path, run_id: str) -> list[dict[str, Any]]:

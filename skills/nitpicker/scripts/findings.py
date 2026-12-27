@@ -1801,12 +1801,17 @@ def _open_frontmatter(
     fm["verification"] = verification
     if refs:
         fm["refs"] = json.dumps(anchor_refs(repo, refs))
-    if verification == "verified" and not has_fingerprinted_anchor(fm):
+    _refuse_unanchored(fm)
+    return fm
+
+
+def _refuse_unanchored(fm: dict[str, str]) -> None:
+    """Refuse a `verified` that no source the tool read stands behind."""
+    if fm["verification"] == "verified" and not has_fingerprinted_anchor(fm):
         raise FindingError(
             "verification 'verified' needs a fingerprinted anchor: a location or ref "
             "whose source the tool could read. File it 'unverified' instead."
         )
-    return fm
 
 
 def _over_open(path: Path, fm: dict[str, str], found: str | None) -> dict[str, str]:
@@ -1825,13 +1830,19 @@ def _over_open(path: Path, fm: dict[str, str], found: str | None) -> dict[str, s
     return fm | kept
 
 
-def unverify(root: Path, path: Path) -> None:
-    """Mark the finding at `path` unverified, unless it is open no more."""
+def verify(root: Path, path: Path) -> None:
+    """Mark the finding at `path` verified, unless it is open no more.
+
+    For a filing that is only complete once something else is written: it files the
+    finding unverified and calls this last, so one that stops part-way claims too little.
+    """
     with store_lock(root):
         _refuse_symlink(root, path)
         if path.exists():
             fm, title, body = parse_finding(path.read_text(encoding="utf-8"))
-            _atomic_write(path, render_finding(fm | {"verification": "unverified"}, title, body))
+            fm = fm | {"verification": "verified"}
+            _refuse_unanchored(fm)
+            _atomic_write(path, render_finding(fm, title, body))
 
 
 def new_finding(
