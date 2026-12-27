@@ -1315,6 +1315,18 @@ def _recorded(root: Path, run_id: str, stored: dict) -> dict:
     return {"run_id": run_id} | ({"cited": _repo_fenced(_compact(shown))} if shown else {})
 
 
+def _index_after(store: Path) -> dict:
+    """Write the index after a change to the store: what the answer says where that fails.
+
+    The change is on the disk by then, and an error in place of its answer would hide it.
+    """
+    try:
+        findings.write_index(store)
+    except (findings.FindingError, OSError) as e:
+        return {"index_not_written": _error_fenced(_scrub(e))}
+    return {}
+
+
 def _judgement(args: dict) -> dict | None:
     """The verdict that a filing carries, or None; one that is given in part is an error."""
     if "tier" not in args:
@@ -1396,8 +1408,8 @@ def _new_finding(args: dict) -> str:
         recorded = {"cid": stored["cid"]} | _recorded(root, run_id, stored)
         if refused:
             recorded["unverified"] = _error_fenced(_scrub(refused))
-    findings.write_index(store)
     result = {"id": path.stem, "path": path.relative_to(root).as_posix()} | recorded
+    result |= _index_after(store)
     # The CLI prints these to stderr; a tool caller has no stderr, so before this
     # an MCP filing never saw the overlap (B3). Fenced, because each line quotes
     # the title of a finding another run wrote.
@@ -1434,9 +1446,8 @@ def _new_finding(args: dict) -> str:
 def _resolve_finding(args: dict) -> str:
     store = _store(args)
     findings.resolve_finding(store, args["id"], args["status"], args["notes"])
-    findings.write_index(store)
     return _code_warning(_project_root(args)) + _compact(
-        {"id": args["id"], "status": args["status"]}
+        {"id": args["id"], "status": args["status"]} | _index_after(store)
     )
 
 

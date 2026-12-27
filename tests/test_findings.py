@@ -2309,6 +2309,24 @@ def test_cli_mutation_leaves_index_fresh(tmp_path, mutation):
     assert (tmp_path / "INDEX.md").read_text(encoding="utf-8") == after_mutation
 
 
+def test_cli_names_what_it_wrote_before_the_index_can_fail(tmp_path, monkeypatch, capsys):
+    """The change is on the disk by then, and its path is how the caller finds it."""
+
+    def full(_root):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(findings, "write_index", full)
+    root = ["--root", str(tmp_path)]
+    filing = ["--auditor", "security", "--severity", "high", "--category", "security"]
+    with pytest.raises(OSError, match="No space left"):
+        findings.main(["new", *root, *filing, "--area", "src/auth.py", "--body", BODY, "Bad"])
+    path = Path(capsys.readouterr().out.strip())
+    assert path.is_file()
+    with pytest.raises(OSError, match="No space left"):
+        findings.main(["resolve", *root, path.stem, "--status", "fixed", "--notes", "d"])
+    assert capsys.readouterr().out.strip() == str(findings.ledger_path(tmp_path))
+
+
 _TOO_DEEP = "[" * 1_000 + "]" * 1_000
 _NOT_JSON = pytest.mark.parametrize(
     "text", [_TOO_DEEP, "1" * 4301], ids=["too-deep", "a-number-too-long"]

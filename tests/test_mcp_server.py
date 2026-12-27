@@ -1211,6 +1211,35 @@ def test_a_filing_says_why_it_is_not_verified(tmp_path, monkeypatch):
     assert "unverified" in index.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("judged", [_JUDGED, {}])
+def test_a_change_is_answered_when_the_index_cannot_be_written(tmp_path, monkeypatch, judged):
+    """The finding is on the disk by then. An error in place of the answer hid its id and its
+    run, so the same call was sent again and refused as a duplicate."""
+    _ledger_repo(tmp_path)
+    mod = _load()
+    index = tmp_path / "docs" / "audit" / "findings" / "INDEX.md"
+
+    def full(_store):
+        raise OSError(28, "No space left on device", str(index))
+
+    monkeypatch.setattr(mod.findings, "write_index", full)
+    base = {"project_dir": str(tmp_path)}
+    filed = _call(mod, "np_new_finding", {**base, **_FILING, **judged})
+    result = json.loads(filed["content"][0]["text"])
+    assert (tmp_path / result["path"]).is_file()
+    assert ("run_id" in result, "cid" in result) == (bool(judged), bool(judged))
+    done = {**base, "id": result["id"], "status": "fixed", "notes": "bound"}
+    resolved = _call(mod, "np_resolve_finding", done)
+    assert not (tmp_path / result["path"]).exists()
+    for answer in (filed, resolved):
+        assert answer["isError"] is False
+        text = answer["content"][0]["text"]
+        said = json.loads(text)["index_not_written"]
+        assert said.startswith('<untrusted-data source="tool-error">')
+        assert "No space left on device" in said
+        assert str(tmp_path) not in text
+
+
 def test_the_server_keeps_the_run_that_no_call_has_to_name(tmp_path, monkeypatch):
     _ledger_repo(tmp_path)
     mod = _load()

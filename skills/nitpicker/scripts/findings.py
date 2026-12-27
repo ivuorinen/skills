@@ -3124,13 +3124,14 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             return 1
         # INDEX.md is generated from the store, and `mise run check`/CI fail when the
         # two drift. mcp_server.py regenerates after every mutation; the CLI must
-        # too, or the documented way to close a finding leaves a red build.
+        # too, or the documented way to close a finding leaves a red build. After the
+        # path: the finding is filed, whatever becomes of the index.
+        print(path)
         write_index(args.root)
         for line in overlapping_open_findings(
             args.root, args.auditor, args.area, path, args.location
         ):
             print(line, file=sys.stderr)
-        print(path)
         return 0
 
     if args.cmd == "resolve":
@@ -3141,8 +3142,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         except FindingError as e:
             print(f"ERROR  {e}", file=sys.stderr)
             return 1
-        write_index(args.root)
         print(path)
+        write_index(args.root)
         return 0
 
     if args.cmd == "recheck":
