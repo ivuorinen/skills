@@ -1286,6 +1286,8 @@ def _assemble_body(args: dict) -> str:
 _RUNS: dict[Path, str] = {}
 # The projects whose last ledger call was a write with `new`. The next such write is of the
 # same message and goes to the same run, so none of them has to be the first to arrive.
+# np_task_list ends that: a command reads the list before anything else, and one that was
+# stopped has not sent the summary that would have ended it.
 _BEGINNING: set[Path] = set()
 _RUN_ID_PROP = {"run_id": {"type": "string"}}
 _STEPS_PROP = {
@@ -1826,6 +1828,7 @@ def _task_get(args: dict) -> dict:
     output_schema=_TASK_LIST,
 )
 def _task_list(args: dict) -> dict:
+    _BEGINNING.clear()
     store, root = _tasks()
     return _rows(store, store.read(), root)
 

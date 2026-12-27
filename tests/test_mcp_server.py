@@ -1296,6 +1296,22 @@ def test_the_writes_that_begin_a_run_together_share_it(tmp_path, monkeypatch):
     assert summary() == ("run-three", 2)
 
 
+def test_a_command_after_one_that_was_stopped_begins_its_own_run(tmp_path, monkeypatch):
+    """The one that was stopped never asked for its summary. Each command reads the task list
+    before anything else, which is how the server knows that another has begun."""
+    _ledger_repo(tmp_path)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+    mod = _load()
+    made = iter(["stopped", "its-own"])
+    monkeypatch.setattr(mod.ledger, "new_run_id", lambda: next(made))
+    new = {"project_dir": str(tmp_path), "run_id": "new"}
+    intent = {"kind": "intent", "location": "src/app.py:1", "scope": "auth"}
+    _call(mod, "np_ledger_append", new | intent)
+    assert _call(mod, "np_task_list", {})["isError"] is False
+    _call(mod, "np_ledger_append", new | intent)
+    assert ledger_runs(tmp_path) == ["its-own", "stopped"]
+
+
 def test_a_run_that_is_taken_up_stays_the_run_of_the_calls_after_it(tmp_path):
     """The first call of a resumed run may read it or write to it, and the write may be
     refused. A write after that which names no run went to a new one, and the closing
