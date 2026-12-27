@@ -1166,6 +1166,38 @@ def _terms(goal: str) -> set[str]:
     return {w.lower() for w in _WORD.findall(goal)} - stop
 
 
+# What JavaScript has in a name besides what every Python has: `$` anywhere, and two joiners
+# after its first character, where a digit can stand too.
+_NAME_PARTS = str.maketrans({"$": "_", "\u200c": "0", "\u200d": "0"})
+
+
+def _is_name(text: str) -> bool:
+    """True when `text` is one identifier, in Python or in JavaScript."""
+    return text.translate(_NAME_PARTS).isidentifier()
+
+
+def _named(goal: str) -> str:
+    """The identifier that a goal is, when it gives no term, else "".
+
+    `f`, `id` and `find` are names too, and a command asks for the callers of a symbol by
+    its name. As part of a line such a name would match nearly everywhere.
+    """
+    name = goal.strip()
+    return name if _is_name(name) and not _terms(goal) else ""
+
+
+def _has_name(line: str, name: str) -> bool:
+    """True when `line` holds `name` as a whole identifier.
+
+    `\\w` leaves out the combining marks that go on with one.
+    """
+    padded = f" {line} "
+    return any(
+        not _is_name("_" + padded[m.start() - 1]) and not _is_name("_" + padded[m.end()])
+        for m in re.finditer(re.escape(name), padded)
+    )
+
+
 def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int) -> None:
     """Level C: the smallest ranges matching the goal's terms, packed to the budget.
 
@@ -1174,8 +1206,8 @@ def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int)
     judged. Packing stops at the budget and records how many candidates were
     left behind — a truncated pack that says nothing reads like a thorough one.
     """
-    terms = _terms(goal)
-    if not terms:
+    terms, named = _terms(goal), _named(goal)
+    if not terms and not named:
         raise PackError("goal contains no searchable term; state what is being looked for")
     found: list[Candidate] = []
     unreadable = 0
@@ -1186,7 +1218,7 @@ def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int)
             oversize += too_big
             unreadable += not too_big
             continue
-        found.extend(_file_candidates(root, path, source, terms))
+        found.extend(_file_candidates(root, path, source, terms, named))
     found.sort(key=lambda c: (-c.score, c.path, c.start))
     packed, spent = _pack_to_budget(found, budget)
     pack.candidates = [asdict(c) for c in packed]
@@ -1200,7 +1232,7 @@ def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int)
         "files_oversize": oversize,
         "max_read_bytes": MAX_READ_BYTES,
         "candidates_over_budget": len(found) - len(packed),
-        "terms": sorted(terms),
+        "terms": sorted(terms) or [named],
         "reason": (
             "no goal term matched, the candidate did not fit the token budget, "
             "or the file exceeded max_read_bytes and was not searched"
@@ -1208,10 +1240,13 @@ def _evidence(root: Path, files: list[Path], pack: Pack, goal: str, budget: int)
     }
 
 
-def _file_candidates(root: Path, path: Path, source: str, terms: set[str]) -> list[Candidate]:
+def _file_candidates(
+    root: Path, path: Path, source: str, terms: set[str], named: str
+) -> list[Candidate]:
     """Matching ranges in one file, one per matched line, snapped to enclosing symbols.
 
-    A line matches on a goal TERM, on a CONSTRUCT the goal named, or on both.
+    A line matches on a goal TERM, on a CONSTRUCT the goal named, or on both; for a goal
+    that is one name without a term (`_named`), on that name.
     Construct matching runs against the raw line rather than the lowercased copy
     the term scan uses: `as User` is distinguished from `as user` by case, and
     lowercasing first would have made the cast pattern match a variable called
@@ -1230,6 +1265,8 @@ def _file_candidates(root: Path, path: Path, source: str, terms: set[str]) -> li
         matched = tuple(sorted(t for t in terms if t in lowered)) + tuple(
             sorted(name for name, pattern in constructs if pattern.search(line))
         )
+        if named and _has_name(line, named):
+            matched = (named,)
         if not matched:
             continue
         symbol = _enclosing(outline, index)

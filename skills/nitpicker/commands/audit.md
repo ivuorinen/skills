@@ -73,7 +73,10 @@ Analyze all of:
    nothing — an input scope, or a focus that orders the named lenses first —
    and never close a task `out of scope` on a scope nobody confirmed. Record in
    the run summary the question that went unasked and the reading taken.
-4. Work the task list in order. For each task: apply the lens (using its
+4. Before the first task, take one run id per `_verification`. Every lens,
+   deep-run or inline, records into that run's ledger, so a region one lens
+   read is reused by the next instead of read again.
+   Work the task list in order. For each task: apply the lens (using its
    specialist command as the authority; deep-run it via `np_read_command`,
    else `<command>.md`, when the lens is high-risk), and file findings as
    they are confirmed —

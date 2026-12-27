@@ -24,7 +24,7 @@ covers the read, the check and the append:
     - a candidate's tier only rises (V1 < V2 < V3);
     - a verdict judges its candidate at the tier it has now;
     - a verdict is not taken again as it was once a later one has replaced it or
-      its source has changed;
+      its source has changed, with the id of its finding neither;
     - `verified` needs a fingerprinted evidence anchor;
     - `refuted` at V3 needs a fingerprinted contradicting anchor, and step 4
       recorded as `pass` or `infeasible: <reason>`;
@@ -309,8 +309,10 @@ def _check_verdict(entry: dict[str, Any], tier: str | None) -> None:
 
 
 def _sent(verdict: dict[str, Any]) -> dict[str, Any]:
-    """`verdict` as its sender gave it: the fingerprints are the tool's, taken at each append."""
-    return verdict | {"evidence": [findings.parse_ref(ref)[0] for ref in verdict["evidence"]]}
+    """`verdict` as its sender judged: the fingerprints are the tool's, taken at each append,
+    and the id of the finding that was filed on it is no part of the judgement."""
+    judged = {key: value for key, value in verdict.items() if key != "finding_id"}
+    return judged | {"evidence": [findings.parse_ref(ref)[0] for ref in verdict["evidence"]]}
 
 
 def _check_resent(entry: dict[str, Any], held: list[dict[str, Any]]) -> None:

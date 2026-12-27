@@ -594,6 +594,42 @@ def test_an_anchor_that_was_never_read_does_not_let_the_others_skip_the_finding(
     assert state() == ["missing"]
 
 
+def test_recheck_never_skips_a_finding_with_an_unfingerprinted_anchor(tmp_path):
+    """review-630f3746: one fingerprinted ref must not vouch for a location it cannot see.
+
+    A directory location is stored without a sha, so the cited files can change
+    under it while the ref's bytes stay put. Reading that as `unchanged` exempts
+    the finding from adjudication on the strength of its secondary evidence.
+    """
+    repo, store = _repo_with_store(tmp_path, SOURCE)
+    findings.new_finding(
+        store,
+        "security",
+        "high",
+        "security",
+        "a",
+        "Directory location",
+        location="src",
+        refs=["src/auth.py:1-2"],
+    )
+    findings.new_finding(
+        store,
+        "security",
+        "high",
+        "security",
+        "b",
+        "Unhashable ref",
+        location="src/auth.py:1-2",
+        refs=["../gone.py:1"],
+    )
+    states = {r["title"]: r["state"] for r in findings.recheck_locations(store)}
+    assert states == {
+        "Directory location": "unfingerprinted",
+        "Unhashable ref": "unfingerprinted",
+    }
+    assert repo.exists()
+
+
 def test_cli_recheck_prints_rows_and_a_tally(tmp_path, capsys):
     _, store = _repo_with_store(tmp_path, SOURCE)
     findings.new_finding(
@@ -1019,6 +1055,63 @@ def test_new_refuses_to_overwrite_existing_finding(tmp_path):
     forced = _new(tmp_path, severity="low", body="", force=True)
     assert forced == path
     assert "severity: low" in path.read_text(encoding="utf-8")
+
+
+def _open_with_foreign_key(tmp_path, found="2026-01-02"):
+    """An open finding from January with an anchor, a ref, and a key that filing never writes."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    root = tmp_path / "docs" / "audit" / "findings"
+    path = _new(root, location="a.py:1", refs=["a.py:1"], verification="verified")
+    text = path.read_text(encoding="utf-8").replace("found: 2026-07-08", f"found: {found}")
+    path.write_text(text.replace("status: open", "status: open\ncve: CVE-2026-1"), encoding="utf-8")
+    return root, path
+
+
+def test_new_force_keeps_the_date_and_the_keys_that_filing_does_not_decide(tmp_path):
+    root, path = _open_with_foreign_key(tmp_path)
+    before, _, _ = findings.parse_finding(path.read_text(encoding="utf-8"))
+    (tmp_path / "a.py").write_text("x = 2\n", encoding="utf-8")
+    assert _new(root, severity="low", location="a.py:1", found=None, force=True) == path
+    after, _, _ = findings.parse_finding(path.read_text(encoding="utf-8"))
+    assert (after["found"], after["cve"]) == ("2026-01-02", "CVE-2026-1")
+    # what filing decides is the new filing's alone, a ref it does not name included
+    assert after["severity"] == "low"
+    assert after["location_sha"] != before["location_sha"]
+    assert (after["verification"], after.get("refs")) == ("unverified", None)
+    assert findings.validate_file(path) == []
+
+
+@pytest.mark.parametrize(
+    ("written", "value"),
+    [("'\"Security Team\"'", '"Security Team"'), ("' padded '", " padded "), ("''", "")],
+)
+def test_a_key_added_by_hand_keeps_its_value_whatever_the_parser_strips(tmp_path, written, value):
+    root, path = _open_with_foreign_key(tmp_path)
+    text = path.read_text(encoding="utf-8").replace("cve: CVE-2026-1", f"cve: {written}")
+    path.write_text(text, encoding="utf-8")
+    assert findings.validate_file(path) == []
+    for _ in range(2):  # and the second time over what the first one wrote
+        _new(root, force=True)
+        text = path.read_text(encoding="utf-8")
+        assert findings.parse_finding(text)[0]["cve"] == value
+        assert f"\ncve: {written}\n" in text  # no trailing space for an editor to strip
+    findings.resolve_finding(root, path.stem, "fixed", "done")
+    assert findings.parse_finding(findings.show_finding(root, path.stem))[0]["cve"] == value
+
+
+def test_new_force_takes_a_date_that_it_is_given(tmp_path):
+    root, path = _open_with_foreign_key(tmp_path)
+    _new(root, found="2026-03-04", force=True)
+    assert findings.parse_finding(path.read_text(encoding="utf-8"))[0]["found"] == "2026-03-04"
+
+
+def test_new_force_repairs_a_finding_that_cannot_be_kept(tmp_path):
+    root, path = _open_with_foreign_key(tmp_path, found="last week")
+    _new(root, found=None, force=True)
+    assert findings.validate_file(path) == []  # a date that is none is not carried on
+    path.write_bytes(b"---\nid: \xff\n---\n")
+    _new(root, found=None, force=True)
+    assert findings.validate_file(path) == []
 
 
 def test_new_refuses_overwrite_of_resolved_finding(tmp_path):

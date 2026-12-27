@@ -4,6 +4,9 @@ paths:
   - "skills/nitpicker/scripts/findings*.py"
   - "skills/nitpicker/commands/_findings-store.md"
   - "tests/test_findings*.py"
+  - "skills/nitpicker/scripts/ledger.py"
+  - "skills/nitpicker/commands/_verification.md"
+  - "tests/test_ledger.py"
 ---
 
 # Findings Store
@@ -47,6 +50,18 @@ The fingerprint covers the cited line range, so an unrelated edit *above* it
 reads as `changed`. That is the safe direction: it costs a re-check rather than
 a missed change. `location` is deliberately outside the content-hashed id.
 
+`new --verification verified|unverified` (default `unverified`) records whether
+the claim was verified, and a repeatable `--ref path:START-END` adds further
+anchors, each fingerprinted like `location`. `verified` is refused unless the
+location or a ref was fingerprinted, and `recheck` follows every anchor. Both
+keys sit outside the id, and a resolved record keeps them under `extra`.
+
+The run ledger is separate from the store: one append-only
+`docs/audit/runs/<run-id>.jsonl` per run, written by `ledger.py` (MCP:
+`np_ledger_append`, `np_ledger_query`). It holds the intent entries, candidates
+and verdicts `commands/_verification.md` records, refutations and open
+hypotheses included, which the store never sees.
+
 ## Enforcement
 
 Partly gated. The PostToolUse hook `validate-audit-findings-hook.py` validates
@@ -54,4 +69,6 @@ edited open findings and the ledger and regenerates the index;
 `findings.py validate` runs in pre-commit and as `mise run audit-consistency`, and
 `mise run index-check` fails an index that regeneration would change. A hand edit
 that leaves the store valid and the index current passes all of them, so the
-no-hand-edit rule in `AGENTS.md` stays agent discipline.
+no-hand-edit rule in `AGENTS.md` stays agent discipline. The run ledger's
+checks run inside `ledger.py`, on every append and over every stored line it
+reads; no hook, pre-commit step or CI job validates `docs/audit/runs/`.

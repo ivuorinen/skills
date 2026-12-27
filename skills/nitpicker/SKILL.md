@@ -42,17 +42,16 @@ Execution order, always:
 3. Execute it with the extra instructions applied.
 
 These protocols are **not** loaded at step 1. Each binds some commands and not
-others, so each is loaded when its trigger fires — the same
-progressive-disclosure split `references/tools/<tool>.md` uses for scanners, and
-for the same reason: a `triage` run that files nothing and commits nothing
-should not pay for the protocols governing filing and committing.
+others, so each is loaded when its trigger fires, as `references/tools/<tool>.md`
+is for scanners: a `triage` run that files and commits nothing should not pay
+for the filing and committing protocols.
 `_conventions.md` names the trigger for every protocol except `_teach-formats`,
-which binds `teach` alone, and all of them are named here so every one stays
-reachable one level from this file:
+which binds `teach` alone, and all are named here, one level from this file:
 
 | Reference | Loaded when |
 | --- | --- |
 | [commands/_findings-store.md](commands/_findings-store.md) | before the first findings-store operation |
+| [commands/_verification.md](commands/_verification.md) | before the first candidate is recorded |
 | [commands/_committing.md](commands/_committing.md) | before creating any commit |
 | [commands/_documentation.md](commands/_documentation.md) | before applying a fix, or filing a `docs` finding |
 | [commands/_audit-coverage.md](commands/_audit-coverage.md) | `audit` only, at run start |
