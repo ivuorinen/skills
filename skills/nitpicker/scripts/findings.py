@@ -1843,24 +1843,38 @@ def _over_open(path: Path, fm: dict[str, str], found: str | None) -> dict[str, s
     return fm | kept
 
 
+def _refuse_replaced(path: Path, filed: str) -> None:
+    """Refuse the finding at `path` unless its file is the text `filed`: the id is of the
+    title and the area, so another session's claim on them is at the same path."""
+    if not path.exists() or path.read_text(encoding="utf-8") != filed:
+        raise FindingError(
+            f"finding {path.stem} is not what was filed: it was changed, replaced or resolved since"
+        )
+
+
+@contextlib.contextmanager
+def unchanged(root: Path, path: Path, filed: str):
+    """Hold the store while the finding at `path` is the text `filed`, for a caller that
+    records elsewhere that it is there; refused where it is not."""
+    with store_lock(root):
+        _refuse_symlink(root, path)
+        _refuse_replaced(path, filed)
+        yield
+
+
 def verify(root: Path, path: Path, filed: str) -> None:
     """Mark the finding at `path` verified, unless it is open no more: a file that a
     resolution could not remove after its record was written is not open either.
 
     For a filing that is only complete once something else is written: it files the
     finding unverified and calls this last, so one that stops part-way claims too little.
-    `filed` is the text it wrote. A file that holds another is refused: the id is of the
-    title and the area, so another session's claim on them is at the same path.
+    `filed` is the text it wrote, and a file that holds another is refused.
     """
     with store_lock(root):
         _refuse_symlink(root, path)
         if path.exists() and path.stem not in resolved_records(root):
-            text = path.read_text(encoding="utf-8")
-            if text != filed:
-                raise FindingError(
-                    f"finding {path.stem} is not what was filed: it was changed or replaced since"
-                )
-            fm, title, body = parse_finding(text)
+            _refuse_replaced(path, filed)
+            fm, title, body = parse_finding(filed)
             fm = fm | {"verification": "verified"}
             _refuse_unanchored(fm)
             _atomic_write(path, render_finding(fm, title, body))
@@ -1937,7 +1951,8 @@ def new_finding(
     from the disk once the lock is released, it could be another session's.
 
     `if_sha256` replaces the open finding whose file has this SHA-256, and is refused for
-    any other: `force` also takes one that another session has filed or resolved since.
+    any other: `force` also takes one that another session has filed or resolved since. A
+    blank `body` keeps the one that is there.
     """
     _check_auditor(auditor)
     # Redact and strip before hashing: the id is derived from title+area, so
@@ -1949,7 +1964,7 @@ def new_finding(
     area = redact(area).strip()
     _check_not_blank(title=title, area=area)
     fid = finding_id(auditor, area, title)
-    if not body.strip():
+    if not body.strip() and if_sha256 is None:
         body = "\n\n".join(f"## {s}\n" for s in OPEN_SECTIONS)
     body = redact(body)
     fm = _open_frontmatter(
@@ -1971,6 +1986,8 @@ def new_finding(
                     f"finding {fid} is not open: it was resolved since, or never filed"
                 )
             _refuse_unread(path, if_sha256)
+            if not body.strip():
+                body = redact(parse_finding(path.read_text(encoding="utf-8"))[2])
         elif not force:
             _refuse_refiled(path, title, area, ledger)
         if force and fid in ledger:
@@ -3016,7 +3033,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     over.add_argument(
         "--if-sha256",
         metavar="SUM",
-        help="as --force, and only over an open finding whose file has this SHA-256",
+        help="as --force, and only over an open finding whose file has this SHA-256; "
+        "without --body its text stays",
     )
     p_new.add_argument("title", help="one-line finding title; part of the content-hashed id")
 

@@ -68,6 +68,7 @@ import stat
 import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -478,15 +479,18 @@ def _new_entries(entry: object, base: Path) -> list[dict[str, Any]]:
     return [candidate, *_new_entries(verdict | {"cid": candidate["cid"]}, base)]
 
 
-def append(root: Path, run_id: str, entry: object) -> dict[str, Any]:
+def append(
+    root: Path, run_id: str, entry: object, during: AbstractContextManager[None] | None = None
+) -> dict[str, Any]:
     """Check `entry` against the run so far, append it, and return it as stored.
 
     A candidate that a verdict brings along is stored where the run does not have it at
-    that tier yet, and neither of the two is where the other is refused.
+    that tier yet, and neither of the two is where the other is refused. `during` is held
+    for as long as the run is, and nothing is stored where it refuses.
     """
     path = ledger_file(root, run_id)
     built = _new_entries(entry, findings.project_of(root))
-    with findings.store_lock(root):
+    with findings.store_lock(root), during or nullcontext():
         held = _read(root, path)
         tiers = _tiers(held)
         if len(built) > 1 and tiers.get(built[0]["cid"]) == built[0]["tier"]:
@@ -572,9 +576,9 @@ def file_finding(
     ledger takes the verdict before the store takes the finding, with the id that it is going
     to have, and once more after it, with the id that it has. A run that stops in between
     knows what it was about, and does not take another finding with that id for its own. The
-    second append is refused when the source or the verdict has changed. The finding is filed
-    unverified and marked verified last: a refusal, a full disk or an interruption before
-    that leaves a claim that is too small.
+    second append is refused when the source, the verdict or the finding has changed. The
+    finding is filed unverified and marked verified last: a refusal, a full disk or an
+    interruption before that leaves a claim that is too small.
     """
     verdict = {
         "kind": "verdict",
@@ -598,7 +602,8 @@ def file_finding(
             f"the verdict is recorded (cid {stored['cid']}), and nothing is filed: {e}"
         ) from e
     try:
-        stored = append(root, run_id, verdict | {"finding_id": path.stem})
+        link = verdict | {"finding_id": path.stem}
+        stored = append(root, run_id, link, findings.unchanged(store, path, written[0]))
         if filing["verification"] == "verified":
             _label(root, run_id, stored, lambda: findings.verify(store, path, written[0]))
     except (findings.FindingError, OSError) as e:
@@ -697,19 +702,20 @@ def _standing(entries: list[dict[str, Any]]) -> tuple[_Entries, _Entries]:
 
 def _filings(
     entries: Sequence[Mapping[str, Any]], labels: Mapping[str, str]
-) -> tuple[dict[str, str], dict[str, list[str]]]:
-    """By candidate, the finding that was filed on it last, and the ids of those that were to
-    be filed and are not known to have been. One from before a filing that was completed
-    counts only while it is open: otherwise nothing came of it."""
-    filed: dict[str, str] = {}
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """By candidate, the findings that its verdicts name, the last one last, and the ids of
+    those that were to be filed and are not known to have been. One from before a filing that
+    was completed counts only while it is open: otherwise nothing came of it."""
+    filed: dict[str, list[str]] = {}
     begun: dict[str, list[str]] = {}
     for e in entries:
         if "finding_id" in e:
-            filed[e["cid"]] = e["finding_id"]
+            named = e["finding_id"]
+            filed[e["cid"]] = [fid for fid in filed.get(e["cid"], []) if fid != named] + [named]
             begun[e["cid"]] = [
                 fid
                 for fid in begun.get(e["cid"], [])
-                if fid != e["finding_id"] and labels.get(fid, "resolved") != "resolved"
+                if fid != named and labels.get(fid, "resolved") != "resolved"
             ]
         elif "filing" in e and e["filing"] not in begun.setdefault(e["cid"], []):
             begun[e["cid"]].append(e["filing"])
@@ -717,18 +723,30 @@ def _filings(
 
 
 def _settled(
-    status: str, finding: str | None, begun: Sequence[str], labels: Mapping[str, str]
+    status: str, filed: Sequence[str], begun: Sequence[str], labels: Mapping[str, str]
 ) -> bool:
-    """Whether the candidate's finding says what its verdict does. `labels` holds that of each
+    """Whether the candidate's findings say what its verdict does. `labels` holds that of each
     open finding, and `resolved` for one that is not open any more."""
-    label = labels.get(finding or "")
+    gone = bool(filed) and filed[-1] not in labels
+    held = {labels.get(fid) for fid in (*filed, *begun)} - {None, "resolved"}
     if status == "refuted":
-        return {label, *map(labels.get, begun)} <= {None, "resolved"}
-    if begun:
+        return not held
+    if begun or gone:
         return False
     if status == "verified":
-        return label in ("verified", "resolved")
-    return finding is None or label not in (None, "verified")
+        return bool(filed) and held <= {"verified"}
+    return "verified" not in held
+
+
+def _unsettled(
+    cid: str, status: str, filed: Sequence[str], begun: Sequence[str], labels: Mapping[str, str]
+) -> dict[str, Any]:
+    """The candidate's row: the finding that its last verdict names, and, where there are
+    any, the ones of earlier verdicts that are open and the filings that did not finish."""
+    earlier = [fid for fid in filed[:-1] if labels.get(fid, "resolved") != "resolved"]
+    row = {"cid": cid, "status": status, "finding_id": filed[-1] if filed else None}
+    more = {"earlier": earlier, "filing": list(begun)}
+    return row | {key: ids for key, ids in more.items() if ids}
 
 
 def summary(root: Path, run_id: str) -> dict[str, Any]:
@@ -776,10 +794,9 @@ def summary(root: Path, run_id: str) -> dict[str, Any]:
             if state != "unchanged"
         ],
         "unsettled": [
-            {"cid": cid, "status": s, "finding_id": filed.get(cid)}
-            | ({"filing": begun[cid]} if begun.get(cid) else {})
+            _unsettled(cid, s, filed.get(cid, []), begun.get(cid, []), labels)
             for cid, s in latest.items()
-            if not _settled(s, filed.get(cid), begun.get(cid, []), labels)
+            if not _settled(s, filed.get(cid, []), begun.get(cid, []), labels)
         ],
     }
 

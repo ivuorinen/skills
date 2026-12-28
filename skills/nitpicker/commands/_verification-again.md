@@ -17,12 +17,16 @@ it still stands.
   refutation again on an anchor that the tool can read, or report the candidate
   as open.
 - **`unsettled` in the summary.** The finding does not say what the verdict does. The
-  verdict stands, unless it is in `stale` too. `filing` has the ids of findings that
-  were about to be filed and are not known to be: look for each before anything else.
+  verdict stands, unless it is in `stale` too. `earlier` has the open findings that
+  former verdicts named: steps 1, 2 and 4 for each whose label is not that of the
+  verdict. `filing` has the ids of findings that were about to be filed and are not
+  known to be: look for each of these before anything else.
   - One that is there, or that a refusal names, has this title: read it. Where it
     makes another claim, leave it, and name both in the summary. Where it makes the
     same one, append the verdict with that `finding_id`, then do steps 1, 2 and 4
     below unless its label is that of the verdict.
+  - Of several with the same claim, link one, and resolve each other one as a
+    duplicate by steps 1, 2 and 4, with the id of the one that stays in `--notes`.
   - A refuted candidate is never filed again: steps 1, 2 and 4 close what is open.
   - Where there is no finding (`finding_id` is null, or of none that is open or
     resolved), file it. Otherwise its label is another: steps 1, 2 and 4.
@@ -33,8 +37,10 @@ it still stands.
   again; until then it is an open hypothesis. A verdict refused for its tier
   means that the candidate was raised meanwhile: do the same, and never only
   change the `tier` in the entry.
-- **A run taken up after a stop.** Name its `run_id` in each call, up to and with the
-  first write. Read the source of its last verdict again before anything else.
+- **A run taken up after a stop, or a call that gave no answer.** Name the `run_id` in
+  each call, up to and with the first write. Before anything else, read the source of
+  each verdict whose answer you do not have, not only of the last one: several are
+  recorded at a time, and nobody has compared their `cited`.
 
 These checks see source that changed, not source that changed and changed back.
 
@@ -44,21 +50,23 @@ These checks see source that changed, not source that changed and changed back.
    not as this run left it, another session has judged it since: leave it as it is,
    and name it in the summary with both verdicts. So it is with one that `unsettled`
    named and that is settled by now.
-2. Set `verification: unverified` in its file and refresh the index, when an append
-   that names it is refused or fails, and before you judge a candidate again or
-   raise its tier while a finding that any of its verdicts names, not only the last,
-   is open. An answer that holds `unverified` says that the tool has left it so. Then
-   take the `sha256sum` of the file, and read the file after that, not before: where
-   it is not what you looked at, begin again at 1.
+2. Set `verification: unverified` in its file and refresh the index, when it reads
+   `verified` and the verdict that stands does not, when an append that names it is
+   refused or fails, and before you judge a candidate again or raise its tier while a
+   finding that any of its verdicts names, not only the last, is open. An answer that
+   holds `unverified` says that the tool has left it so. Then take the `sha256sum` of
+   the file, and read the file after that, not before: where it is not what you looked
+   at, begin again at 1.
 3. Judge again, with that `finding_id` in the verdict.
 4. Act on the file that you read and on no other: `--if-sha256 <sum>` is refused where
    it was changed since. Where a step here is refused or fails, or `cited` is not what
    you judged, begin again at 1.
    - `verified`: `findings.py new --if-sha256 <sum> --verification verified` with the
-     same auditor, area and title, then append the verdict once more. That takes the
-     new anchors, which a label changed back by hand does not.
-   - `refuted`: `findings.py resolve --if-sha256 <sum>`, as `fixed` when the defect was
-     there and is gone, as `invalid` when it never was.
+     same auditor, area and title and the anchors that you judged, then append the
+     verdict once more. A label changed back by hand would keep the old anchors. The
+     text stays: give a `--body` where it no longer says what you found.
+   - `refuted`, or a duplicate: `findings.py resolve --if-sha256 <sum>`, as `fixed` when
+     the defect was there and is gone, as `invalid` when it never was or is filed twice.
    - `unverified`: nothing is left to do after 2.
 
    Without a shell, leave the finding `unverified` and name it in the summary.

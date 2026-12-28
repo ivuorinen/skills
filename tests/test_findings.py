@@ -879,6 +879,24 @@ def test_new_if_sha256_replaces_only_the_finding_that_was_read(tmp_path, capsys,
         refile("--if-sha256", read, "--force")
 
 
+def test_new_if_sha256_keeps_the_text_unless_it_is_given_another(tmp_path):
+    """Whoever judged the finding again has read its text, and may have nothing to add."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    path = _filed(store, location="src/auth.py:2-3")
+    where = ["--root", str(store), "--area", "src/auth.py", "--location", "src/auth.py:4"]
+    filing = ["--auditor", "security", "--severity", "high", "--category", "security", "Bad"]
+    text = findings.parse_finding(path.read_text(encoding="utf-8"))[2]
+    assert "Token compared with" in text
+    assert findings.main(["new", *where, "--if-sha256", _sha256(path), *filing]) == 0
+    assert _fm(path)["location"] == "src/auth.py:4"
+    assert findings.parse_finding(path.read_text(encoding="utf-8"))[2] == text
+    other = ["--body", "## Problem\nThe comparison leaks its timing."]
+    assert findings.main(["new", *where, "--if-sha256", _sha256(path), *other, *filing]) == 0
+    now = findings.parse_finding(path.read_text(encoding="utf-8"))[2]
+    assert "leaks its timing" in now
+    assert "Token compared with" not in now
+
+
 def test_a_file_left_behind_by_a_resolution_is_not_filed_or_verified_again(tmp_path, monkeypatch):
     """The record is written first and the open file removed after it. Where that fails, the
     finding is resolved all the same."""
