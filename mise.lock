@@ -5,7 +5,7 @@ lockfile_version = 3
 [[tools."github:opengrep/opengrep"]]
 version = "2.2.0"
 backend = "github:opengrep/opengrep"
-specifiers = ["v2.2.0"]
+specifiers = ["2.2.0"]
 
 [tools."github:opengrep/opengrep"."platforms.linux-x64"]
 checksum = "sha256:c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74"
