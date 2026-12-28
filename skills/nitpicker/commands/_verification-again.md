@@ -22,8 +22,9 @@ it still stands.
   verdict. `filing` has the ids of findings that were about to be filed and are not
   known to be: look for each of these before anything else.
   - One that is there, or that a refusal names, has this title: read it. Where it
-    makes another claim, leave it, and name both in the summary. Where it makes the
-    same one, append the verdict with that `finding_id`, then do steps 1, 2 and 4
+    makes another claim, leave it, and name both in your report. Where it makes the
+    same one, append the verdict with that `finding_id` and read it once more: only
+    then is it known that the link is to what you read. Then do steps 1, 2 and 4
     below unless its label is that of the verdict.
   - Of several with the same claim, link one, and resolve each other one as a
     duplicate by steps 1, 2 and 4, with the id of the one that stays in `--notes`.
@@ -43,12 +44,14 @@ it still stands.
   recorded at a time, and nobody has compared their `cited`.
 
 These checks see source that changed, not source that changed and changed back.
+`unsettled` compares labels, not claims: a finding that another session replaces
+later, under the same title and with the same label, still counts as this one.
 
 ## A filed finding follows its verdict
 
 1. Look at the finding now. When it is no longer open, whatever its label says, or is
    not as this run left it, another session has judged it since: leave it as it is,
-   and name it in the summary with both verdicts. So it is with one that `unsettled`
+   and name it in your report with both verdicts. So it is with one that `unsettled`
    named and that is settled by now.
 2. Set `verification: unverified` in its file and refresh the index, when it reads
    `verified` and the verdict that stands does not, when an append that names it is
@@ -69,4 +72,7 @@ These checks see source that changed, not source that changed and changed back.
      the defect was there and is gone, as `invalid` when it never was or is filed twice.
    - `unverified`: nothing is left to do after 2.
 
-   Without a shell, leave the finding `unverified` and name it in the summary.
+   Without a shell, 4 is for somebody who has one: leave the finding `unverified` and
+   name it in your report. Where you cannot edit its file either and it still reads
+   `verified`, say there that its source is not confirmed: `unsettled` lists it only
+   when the verdict is another.
