@@ -445,7 +445,8 @@ def _read_command(args: dict) -> str:
 @tool(
     "np_read_reference",
     "Return a shared nitpicker reference file: _conventions, _findings-store, "
-    "_verification, _committing, _documentation, _audit-coverage or _teach-formats, or a "
+    "_verification, _verification-again, _committing, _documentation, "
+    "_task-list, _formatting, _audit-coverage or _teach-formats, or a "
     "scanner reference from references/tools/ by reference "
     "name (semgrep, codeql, grype, trivy, gitleaks, checkov, gosec, snyk, "
     "npm-audit). The reference name is the file stem, not the detected binary: "
@@ -1280,6 +1281,72 @@ def _assemble_body(args: dict) -> str:
     )
 
 
+# The run that a ledger call is about where it names none: the one that a write named or began
+# last. A read decides only where there is none yet, since a run that is taken up is read first;
+# later on, it can be of any earlier run. One per project, this process's own.
+_RUNS: dict[Path, str] = {}
+# The projects whose last ledger call was a write with `new`. The next such write is of the
+# same message and goes to the same run, so none of them has to be the first to arrive.
+# np_task_list ends that: a command reads the list before anything else, and one that was
+# stopped has not sent the summary that would have ended it.
+_BEGINNING: set[Path] = set()
+_RUN_ID_PROP = {"run_id": {"type": "string"}}
+_STEPS_PROP = {
+    "steps": {
+        "type": "object",
+        "properties": {step: {"type": "string"} for step in ledger.STEPS},
+        "additionalProperties": False,
+    }
+}
+
+
+def _run_for_write(args: dict, root: Path) -> str:
+    """The run that a write goes to, which later calls then need not name.
+
+    It is kept before the ledger has judged the entry: one that is refused is sent again,
+    corrected, and belongs to the same run.
+    """
+    given = args.get("run_id")
+    begins = given == ledger.NEW_RUN
+    if given and not begins:
+        ledger.ledger_file(root, given)  # refuses an id that is none
+        _RUNS[root] = given
+    elif root not in _RUNS or (begins and root not in _BEGINNING):
+        _RUNS[root] = ledger.new_run_id()
+    (_BEGINNING.add if begins else _BEGINNING.discard)(root)
+    return _RUNS[root]
+
+
+def _recorded(root: Path, run_id: str, stored: dict) -> dict:
+    """What a ledger write answers: the run, and the source that its anchors stand for."""
+    shown = ledger.cited(root, stored.get("evidence", []))
+    return {"run_id": run_id} | ({"cited": _repo_fenced(_compact(shown))} if shown else {})
+
+
+def _index_after(store: Path) -> dict:
+    """Write the index after a change to the store: what the answer says where that fails.
+
+    The change is on the disk by then, and an error in place of its answer would hide it.
+    """
+    try:
+        findings.write_index(store)
+    except (findings.FindingError, OSError) as e:
+        return {"index_not_written": _error_fenced(_scrub(e))}
+    return {}
+
+
+def _judgement(args: dict) -> dict | None:
+    """The verdict that a filing carries, or None; one that is given in part is an error."""
+    if "tier" not in args:
+        if given := [key for key in ("class", "steps", "run_id") if key in args]:
+            verb = "are" if len(given) > 1 else "is"
+            raise ValueError(f"{', '.join(given)} {verb} recorded with a tier: give it as well")
+        return None
+    if missing := [key for key in ("class", "location") if not args.get(key)]:
+        raise ValueError(f"tier also needs {', '.join(missing)}")
+    return {"cls": args["class"], "tier": args["tier"], "steps": args.get("steps", {})}
+
+
 @tool(
     "np_new_finding",
     "Create an open finding. Body is assembled from problem/evidence/impact/fix. "
@@ -1288,8 +1355,10 @@ def _assemble_body(args: dict) -> str:
     "reverify skips the finding cheaply for as long as it matches. `refs` are further "
     "anchors in the same form (another entry point, the guard a claim rests on), each "
     "fingerprinted. `verification` defaults to 'unverified'; 'verified' is refused "
-    "unless the location or a ref could be fingerprinted. The result carries "
-    "`warnings` when an open finding overlaps this one.",
+    "unless the location or a ref could be fingerprinted. With `tier`, `class` and "
+    "`steps` (as np_ledger_append takes them) the run ledger gets the candidate, its verdict "
+    "and the finding's id in this call, and refuses first; `cited` is the source that was "
+    "fingerprinted. The result carries `warnings` when an open finding overlaps this one.",
     {
         "type": "object",
         "properties": {
@@ -1306,6 +1375,10 @@ def _assemble_body(args: dict) -> str:
             "location": {"type": "string"},
             "refs": {"type": "array", "items": {"type": "string"}},
             "verification": {"type": "string", "enum": list(findings.VERIFICATION)},
+            **_RUN_ID_PROP,
+            "class": {"type": "string"},
+            "tier": {"type": "string", "enum": list(ledger.TIERS)},
+            **_STEPS_PROP,
         },
         "required": ["auditor", "severity", "category", "area", "title"],
         "additionalProperties": False,
@@ -1322,20 +1395,29 @@ def _new_finding(args: dict) -> str:
     # refusal a blank one was written and failed validate_store.
     root = _project_root(args)
     store = root / findings.DEFAULT_ROOT
-    path = findings.new_finding(
-        store,
-        auditor=args["auditor"],
-        severity=args["severity"],
-        category=args["category"],
-        area=args["area"],
-        title=args["title"],
-        body=_assemble_body(args),
-        location=args.get("location", ""),
-        verification=args.get("verification", "unverified"),
-        refs=args.get("refs", []),
-    )
-    findings.write_index(store)
-    result = {"id": path.stem, "path": path.relative_to(root).as_posix()}
+    judged = _judgement(args)
+    filing = {
+        "auditor": args["auditor"],
+        "severity": args["severity"],
+        "category": args["category"],
+        "area": args["area"],
+        "title": args["title"],
+        "body": _assemble_body(args),
+        "location": args.get("location", ""),
+        "verification": args.get("verification", "unverified"),
+        "refs": args.get("refs", []),
+    }
+    recorded: dict[str, Any] = {}
+    if judged is None:
+        path = findings.new_finding(store, **filing)
+    else:
+        runs, run_id = root / ledger.DEFAULT_ROOT, _run_for_write(args, root)
+        path, stored, refused = ledger.file_finding(runs, run_id, store, judged, filing)
+        recorded = {"cid": stored["cid"]} | _recorded(root, run_id, stored)
+        if refused:
+            recorded["unverified"] = _error_fenced(_scrub(refused))
+    result = {"id": path.stem, "path": path.relative_to(root).as_posix()} | recorded
+    result |= _index_after(store)
     # The CLI prints these to stderr; a tool caller has no stderr, so before this
     # an MCP filing never saw the overlap (B3). Fenced, because each line quotes
     # the title of a finding another run wrote.
@@ -1372,16 +1454,12 @@ def _new_finding(args: dict) -> str:
 def _resolve_finding(args: dict) -> str:
     store = _store(args)
     findings.resolve_finding(store, args["id"], args["status"], args["notes"])
-    findings.write_index(store)
     return _code_warning(_project_root(args)) + _compact(
-        {"id": args["id"], "status": args["status"]}
+        {"id": args["id"], "status": args["status"]} | _index_after(store)
     )
 
 
 # ── run ledger (project-scoped; `ledger.py` holds the format and the checks) ──
-_RUN_ID_PROP = {"run_id": {"type": "string"}}
-
-
 def _ledger_fenced(payload: str) -> str:
     """Wrap ledger entries, which quote whatever the run's lenses read."""
     return _envelope(
@@ -1397,12 +1475,14 @@ def _ledger_fenced(payload: str) -> str:
     "Append one entry to a run's ledger (docs/audit/runs/<run_id>.jsonl): an `intent` "
     "(location, scope), a `candidate` (lens, location, class, est_severity, tier; the "
     "result carries its derived `cid`) or a `verdict` (cid, status, tier, and optionally "
-    "steps, evidence, finding_id, reason). Anchors are path:START-END and are "
-    "fingerprinted. Refused: a candidate's tier below the one it already holds; a "
-    "verdict at another tier than its candidate's current one, or one sent again as it "
-    "was after a later verdict replaced it or its source changed; 'verified' without a "
-    "fingerprinted evidence anchor; a V3 'refuted' without one, or without step 4 "
-    "recorded as 'pass' or 'infeasible: <reason>'.",
+    "steps, evidence, finding_id, reason). A verdict with the candidate's lens, location, "
+    "class and est_severity in place of `cid` records both. `run_id`: 'new' begins a run, one "
+    "for all such writes in a row; none goes on with this session's. Anchors are "
+    "path:START-END and are fingerprinted; `cited` is the source read. Refused: a "
+    "candidate's tier below the one it already holds; a verdict at another tier than its "
+    "candidate's current one, or one sent again as it was after a later verdict replaced "
+    "it or its source changed; 'verified' without a fingerprinted evidence anchor; a V3 "
+    "'refuted' without one, or without step 4 recorded as 'pass' or 'infeasible: <reason>'.",
     {
         "type": "object",
         "properties": {
@@ -1417,16 +1497,12 @@ def _ledger_fenced(payload: str) -> str:
             "tier": {"type": "string", "enum": list(ledger.TIERS)},
             "cid": {"type": "string"},
             "status": {"type": "string", "enum": list(ledger.STATUSES)},
-            "steps": {
-                "type": "object",
-                "properties": {step: {"type": "string"} for step in ledger.STEPS},
-                "additionalProperties": False,
-            },
+            **_STEPS_PROP,
             "evidence": {"type": "array", "items": {"type": "string"}},
             "finding_id": {"type": "string"},
             "reason": {"type": "string"},
         },
-        "required": ["run_id", "kind"],
+        "required": ["kind"],
         "additionalProperties": False,
     },
     # Not destructive: an append removes nothing. Not idempotent: a repeated
@@ -1436,17 +1512,20 @@ def _ledger_fenced(payload: str) -> str:
 def _ledger_append(args: dict) -> str:
     root = _project_root(args)
     entry = {k: v for k, v in args.items() if k not in ("project_dir", "run_id")}
-    stored = ledger.append(root / ledger.DEFAULT_ROOT, args["run_id"], entry)
+    run_id = _run_for_write(args, root)
+    stored = ledger.append(root / ledger.DEFAULT_ROOT, run_id, entry)
     # The caller's own entry, redacted and with its anchors' fingerprints, so it
     # sees the cid and which anchors could not be read.
-    return _code_warning(root) + _compact(stored)
+    return _code_warning(root) + _compact(stored | _recorded(root, run_id, stored))
 
 
 @tool(
     "np_ledger_query",
     "Read a run's ledger. With `summary: true`: counts by kind, by tier (each "
     "candidate's highest) and by status (each candidate's latest verdict at that tier), the "
-    "candidates with no such verdict (open hypotheses), and the cid of every V3 refutation. "
+    "candidates with no such verdict (open hypotheses), the cid of every V3 refutation, "
+    "the verdicts whose source is no longer what was judged (`stale`), and the candidates "
+    "whose finding is missing or does not say what the verdict does (`unsettled`). "
     "Otherwise the entries, filtered by `kind`, `status` and `overlapping` "
     "('path:A-B', any anchor in that range), each with `anchor_state`: 'unchanged' "
     "only when every anchor was read and still matches, which is what licenses "
@@ -1464,7 +1543,6 @@ def _ledger_append(args: dict) -> str:
             "limit": {"type": "integer", "minimum": 1},
             "offset": {"type": "integer", "minimum": 0},
         },
-        "required": ["run_id"],
         "additionalProperties": False,
     },
     {**_READ_ONLY, "title": "Query the run ledger"},
@@ -1472,6 +1550,9 @@ def _ledger_append(args: dict) -> str:
 def _ledger_query(args: dict) -> str:
     root = _project_root(args)
     runs = root / ledger.DEFAULT_ROOT
+    run_id = args.get("run_id") or _RUNS.get(root)
+    if run_id is None:
+        raise ValueError("no run yet in this session: name one with run_id")
     names = ("kind", "status", "overlapping", "limit", "offset")
     filters = {k: args[k] for k in names if k in args}
     if args.get("summary"):
@@ -1480,8 +1561,12 @@ def _ledger_query(args: dict) -> str:
                 f"summary counts the whole run and takes no filter; drop {', '.join(given)} "
                 "or leave summary unset"
             )
-        return _ledger_fenced(_compact(ledger.summary(runs, args["run_id"])))
-    return _ledger_fenced(_compact(ledger.query(runs, args["run_id"], **filters)))
+        answer = ledger.summary(runs, run_id)
+    else:
+        answer = ledger.query(runs, run_id, **filters)
+    _RUNS.setdefault(root, run_id)
+    _BEGINNING.discard(root)
+    return _ledger_fenced(_compact(answer))
 
 
 # ── task tracking (one list per git dir; `task_store.py` holds the state) ────
@@ -1744,6 +1829,7 @@ def _task_get(args: dict) -> dict:
     output_schema=_TASK_LIST,
 )
 def _task_list(args: dict) -> dict:
+    _BEGINNING.clear()
     store, root = _tasks()
     return _rows(store, store.read(), root)
 
@@ -1958,8 +2044,11 @@ def _todo_write(args: dict) -> dict:
     return _rows(store, state, root)
 
 
-def _scrub(exc: Exception) -> str:
+def _scrub(exc: Exception | str) -> str:
     """An exception message with the server's absolute root replaced by `<project>`.
+
+    A tool that answers in spite of an error, and names it in its result, sends the
+    message through here itself: the dispatch boundary sees only what is raised.
 
     The git dir becomes `<git dir>`: the task list and its lock are in it, and a
     linked worktree's is outside the root. Only a task call can raise an error that

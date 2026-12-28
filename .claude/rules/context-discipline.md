@@ -13,9 +13,12 @@ paths:
 
 `_conventions.md` carries only what binds every command. The shared protocols load on a
 trigger instead — `_findings-store` before the first store operation,
-`_verification` before the first candidate is recorded, `_committing` before a
-commit, `_documentation` before a fix or a `docs` finding,
-`_audit-coverage` for `audit`. Each trigger is stated in `_conventions.md` and in
+`_verification` before the first candidate is recorded, `_verification-again`
+when a verdict no longer stands, `_committing` before a commit, `_documentation`
+before a fix or a `docs` finding, `_task-list` when the tree already holds a step's
+work, an entry is to be deleted, or the task list holds another run's open entry,
+does not take a change, or answers as another list, `_formatting` after a run writes
+files, `_audit-coverage` for `audit`. Each trigger is stated in `_conventions.md` and in
 SKILL.md's execution order, and both are binding: a protocol not loaded is a
 protocol not followed. Rules that hold in *every* run — the finding contract,
 redaction, the migration consent gate, the run protocol's shape — stay in the
@@ -34,6 +37,12 @@ known-positive controls, because a retriever returning nothing is otherwise
 indistinguishable from a repository containing nothing.
 
 ## Measuring the budget
+
+What a run costs is its context times its requests, since each request sends the
+whole context again. So a rare case belongs in a file of its own that loads on a
+trigger, and a step that a tool can take inside another call belongs in that call.
+`scripts/bench-recall.py` measures both (`benchmarks/README.md`): a protocol that
+added two and a half requests to a run raised its tokens by half.
 
 `skills/nitpicker/scripts/check-context-tokens.py` reports the size of the set
 loaded on every turn and of one invocation. It is CLI-only and **cannot fail a

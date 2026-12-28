@@ -1006,6 +1006,12 @@ def resolved_records(root: Path) -> dict[str, dict]:
     return by_id
 
 
+def filed_id(auditor: str, area: str, title: str) -> str:
+    """The id that `new_finding` is going to give: it is of the text as it is stored."""
+    _check_auditor(auditor)
+    return finding_id(auditor, redact(area).strip(), redact(title).strip())
+
+
 def _ledger_summary(root: Path) -> dict[str, tuple[str, str]]:
     """id -> (auditor, status), streamed a line at a time.
 
@@ -1552,27 +1558,9 @@ def _source_file(repo_root: Path, path: str) -> Path | None:
     return target if target.is_relative_to(repo_root.resolve()) else None
 
 
-def location_fingerprint(repo_root: Path, spec: str) -> str | None:
-    """A short digest of the source at `spec` (`path:12` or `path:12-40`), or None.
-
-    `reverify` costs a full model pass per open finding, and most of that spend
-    is provably wasted: the code the finding cites usually has not moved. A
-    fingerprint recorded at filing time lets that command answer "did the
-    evidence change?" by reading a few lines instead of re-reasoning over the
-    whole finding.
-
-    Returns None rather than raising for every input it cannot fingerprint — an
-    `area` naming a directory, a subsystem, or a file that is gone. Provenance
-    is an optimization; refusing to file a finding because its location could
-    not be hashed would trade a real defect for a missing cache key.
-
-    ponytail: the digest is over the cited line range, so an unrelated edit
-    *above* it shifts the lines and invalidates the fingerprint even though the
-    evidence text is unchanged. That direction is the safe one — it costs a
-    re-check, never a missed change. Anchoring to the enclosing symbol
-    (`context_pack.symbols_of`) would survive line drift, if the wasted
-    re-checks ever measure.
-    """
+def location_in_file(repo_root: Path, spec: str) -> tuple[str, str] | None:
+    """The source at `spec` (`path:12` or `path:12-40`) and the whole file it is in, of one
+    read, or None where it cannot be read."""
     match = _LOCATION_SPEC.match(spec.strip())
     if not match:
         return None
@@ -1596,8 +1584,43 @@ def location_fingerprint(repo_root: Path, spec: str) -> str | None:
     # lines than the finding cites.
     if start < 1 or end < start or end > len(lines):
         return None
-    excerpt = "\n".join(lines[start - 1 : end])
-    return hashlib.sha256(excerpt.encode("utf-8")).hexdigest()[:16]
+    return "\n".join(lines[start - 1 : end]), "\n".join(lines)
+
+
+def location_text(repo_root: Path, spec: str) -> str | None:
+    """The source at `spec`, as `location_in_file` reads it, or None."""
+    found = location_in_file(repo_root, spec)
+    return found[0] if found else None
+
+
+def text_digest(text: str) -> str:
+    """The fingerprint of source that `location_text` read."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def location_fingerprint(repo_root: Path, spec: str) -> str | None:
+    """A short digest of the source at `spec` (`path:12` or `path:12-40`), or None.
+
+    `reverify` costs a full model pass per open finding, and most of that spend
+    is provably wasted: the code the finding cites usually has not moved. A
+    fingerprint recorded at filing time lets that command answer "did the
+    evidence change?" by reading a few lines instead of re-reasoning over the
+    whole finding.
+
+    Returns None rather than raising for every input it cannot fingerprint — an
+    `area` naming a directory, a subsystem, or a file that is gone. Provenance
+    is an optimization; refusing to file a finding because its location could
+    not be hashed would trade a real defect for a missing cache key.
+
+    ponytail: the digest is over the cited line range, so an unrelated edit
+    *above* it shifts the lines and invalidates the fingerprint even though the
+    evidence text is unchanged. That direction is the safe one — it costs a
+    re-check, never a missed change. Anchoring to the enclosing symbol
+    (`context_pack.symbols_of`) would survive line drift, if the wasted
+    re-checks ever measure.
+    """
+    text = location_text(repo_root, spec)
+    return None if text is None else text_digest(text)
 
 
 # A stored ref: the coordinate, then `@` and its fingerprint when one was taken.
@@ -1791,12 +1814,17 @@ def _open_frontmatter(
     fm["verification"] = verification
     if refs:
         fm["refs"] = json.dumps(anchor_refs(repo, refs))
-    if verification == "verified" and not has_fingerprinted_anchor(fm):
+    _refuse_unanchored(fm)
+    return fm
+
+
+def _refuse_unanchored(fm: dict[str, str]) -> None:
+    """Refuse a `verified` that no source the tool read stands behind."""
+    if fm["verification"] == "verified" and not has_fingerprinted_anchor(fm):
         raise FindingError(
             "verification 'verified' needs a fingerprinted anchor: a location or ref "
             "whose source the tool could read. File it 'unverified' instead."
         )
-    return fm
 
 
 def _over_open(path: Path, fm: dict[str, str], found: str | None) -> dict[str, str]:
@@ -1815,6 +1843,69 @@ def _over_open(path: Path, fm: dict[str, str], found: str | None) -> dict[str, s
     return fm | kept
 
 
+def _refuse_replaced(path: Path, filed: str) -> None:
+    """Refuse the finding at `path` unless its file is the text `filed`: the id is of the
+    title and the area, so another session's claim on them is at the same path."""
+    if not path.exists() or path.read_text(encoding="utf-8") != filed:
+        raise FindingError(
+            f"finding {path.stem} is not what was filed: it was changed, replaced or resolved since"
+        )
+
+
+@contextlib.contextmanager
+def unchanged(root: Path, path: Path, filed: str):
+    """Hold the store while the finding at `path` is the text `filed`, for a caller that
+    records elsewhere that it is there; refused where it is not."""
+    with store_lock(root):
+        _refuse_symlink(root, path)
+        _refuse_replaced(path, filed)
+        yield
+
+
+def verify(root: Path, path: Path, filed: str) -> None:
+    """Mark the finding at `path` verified, unless it is open no more: a file that a
+    resolution could not remove after its record was written is not open either.
+
+    For a filing that is only complete once something else is written: it files the
+    finding unverified and calls this last, so one that stops part-way claims too little.
+    `filed` is the text it wrote, and a file that holds another is refused.
+    """
+    with store_lock(root):
+        _refuse_symlink(root, path)
+        if path.exists() and path.stem not in resolved_records(root):
+            _refuse_replaced(path, filed)
+            fm, title, body = parse_finding(filed)
+            fm = fm | {"verification": "verified"}
+            _refuse_unanchored(fm)
+            _atomic_write(path, render_finding(fm, title, body))
+
+
+def _refuse_refiled(path: Path, title: str, area: str, ledger: dict[str, dict]) -> None:
+    """Refuse a finding that is open at `path` already, or is in the ledger as resolved."""
+    if path.exists():
+        try:
+            fm, held, _ = parse_finding(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            fm, held = {}, ""
+        if (held, fm.get("area", "")) != (title, area):
+            raise FindingError(f"id collision with different finding ({held!r}) at {path}")
+        raise FindingError(
+            f"finding {path.stem} already exists at {path}; use --force to overwrite"
+        )
+    if path.stem in ledger:
+        raise FindingError(
+            f"finding {path.stem} already exists (resolved) in the ledger; use --force to re-open"
+        )
+
+
+def _refuse_unread(path: Path, sha256: str) -> None:
+    """Refuse the finding at `path` unless its file is the one that `sha256` was taken of."""
+    if hashlib.sha256(path.read_bytes()).hexdigest() != sha256:
+        raise FindingError(
+            f"finding {path.stem} is not the one that was read: it was changed or replaced since"
+        )
+
+
 def new_finding(
     root: Path,
     auditor: str,
@@ -1828,6 +1919,8 @@ def new_finding(
     location: str = "",
     verification: str = "unverified",
     refs: Sequence[str] = (),
+    written: list[str] | None = None,
+    if_sha256: str | None = None,
 ) -> Path:
     """File a new open finding and return the path written.
 
@@ -1853,6 +1946,13 @@ def new_finding(
     its own fingerprint. `verification` says whether the claim was checked
     against source; `verified` needs at least one fingerprinted anchor among the
     location and the refs, so a bare assertion cannot be filed as proven.
+
+    `written` takes the text of the file, for a caller that calls `verify` later: read
+    from the disk once the lock is released, it could be another session's.
+
+    `if_sha256` replaces the open finding whose file has this SHA-256, and is refused for
+    any other: `force` also takes one that another session has filed or resolved since. A
+    blank `body` keeps the one that is there.
     """
     _check_auditor(auditor)
     # Redact and strip before hashing: the id is derived from title+area, so
@@ -1864,7 +1964,7 @@ def new_finding(
     area = redact(area).strip()
     _check_not_blank(title=title, area=area)
     fid = finding_id(auditor, area, title)
-    if not body.strip():
+    if not body.strip() and if_sha256 is None:
         body = "\n\n".join(f"## {s}\n" for s in OPEN_SECTIONS)
     body = redact(body)
     fm = _open_frontmatter(
@@ -1880,23 +1980,16 @@ def new_finding(
         # for the rewrite below both wastes the work and widens the race window.
         records = read_ledger(root)
         ledger = {r["id"]: r for r in records if r.get("id")}
-        if not force:
-            if path.exists():
-                try:
-                    efm, etitle, _ = parse_finding(path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeDecodeError):
-                    efm, etitle = {}, ""
-                if (etitle, efm.get("area", "")) != (title, area):
-                    raise FindingError(
-                        f"id collision with different finding ({etitle!r}) at {path}"
-                    )
+        if if_sha256 is not None:
+            if fid in ledger or not path.exists():
                 raise FindingError(
-                    f"finding {fid} already exists at {path}; use --force to overwrite"
+                    f"finding {fid} is not open: it was resolved since, or never filed"
                 )
-            if fid in ledger:
-                raise FindingError(
-                    f"finding {fid} already exists (resolved) in the ledger; use --force to re-open"
-                )
+            _refuse_unread(path, if_sha256)
+            if not body.strip():
+                body = redact(parse_finding(path.read_text(encoding="utf-8"))[2])
+        elif not force:
+            _refuse_refiled(path, title, area, ledger)
         if force and fid in ledger:
             # write_ledger below refuses to run if the ledger has an unparseable
             # line; check that BEFORE materializing the open file, so a corrupt
@@ -1913,7 +2006,10 @@ def new_finding(
         path.parent.mkdir(parents=True, exist_ok=True)
         # Durable before the ledger rewrite below drops the record, so a crash
         # cannot lose a re-opened finding from both halves (reliability-ce1b17bb).
-        _atomic_write(path, render_finding(_over_open(path, fm, found), title, body))
+        text = render_finding(_over_open(path, fm, found), title, body)
+        _atomic_write(path, text)
+        if written is not None:
+            written.append(text)
         if force and fid in ledger:
             # Re-opening a resolved finding: drop its ledger record only AFTER the
             # open file exists, so a crash leaves it open+ledger (which validate
@@ -1941,6 +2037,7 @@ def resolve_finding(
     notes: str,
     date: str | None = None,
     force: bool = False,
+    if_sha256: str | None = None,
 ) -> Path:
     """Move an open finding into the append-only ledger and delete the open file.
 
@@ -1951,6 +2048,9 @@ def resolve_finding(
 
     An open file reached through a symlink is refused before it is read or
     deleted (security-3fbe26a3), and so is a symlinked ledger or store.
+
+    `if_sha256` refuses a finding whose file has another SHA-256: whoever judged it has
+    read that file, and another session can have put its own finding there since.
     """
     if status not in ("fixed", "invalid"):
         raise FindingError(f"resolve status must be fixed|invalid, got {status!r}")
@@ -1985,6 +2085,8 @@ def resolve_finding(
             raise FindingError(f"no open finding with id {fid} under {root}")
 
         path = matches[0]
+        if if_sha256 is not None:
+            _refuse_unread(path, if_sha256)
         fm, title, body = parse_finding(path.read_text(encoding="utf-8"))
         if "auditor" not in fm:
             fm["auditor"] = path.parent.parent.name
@@ -2921,11 +3023,18 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         help="'verified' needs a fingerprinted --location or --ref (default: unverified)",
     )
     # docs-318027e3: the one route that removes a ledger record said only "overwrite".
-    p_new.add_argument(
+    over = p_new.add_mutually_exclusive_group()
+    over.add_argument(
         "--force",
         action="store_true",
         help="overwrite an existing open finding, which keeps its date and any key added by "
         "hand, or re-open a resolved one (removes its resolved.jsonl record)",
+    )
+    over.add_argument(
+        "--if-sha256",
+        metavar="SUM",
+        help="as --force, and only over an open finding whose file has this SHA-256; "
+        "without --body its text stays",
     )
     p_new.add_argument("title", help="one-line finding title; part of the content-hashed id")
 
@@ -2940,8 +3049,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     )
     p_res.add_argument("--notes", required=True, help="what changed, or why it was invalid")
     p_res.add_argument("--date", default=None, help="ISO date to record instead of today")
-    p_res.add_argument(
-        "--force", action="store_true", help="re-resolve an already-resolved finding"
+    over = p_res.add_mutually_exclusive_group()
+    over.add_argument("--force", action="store_true", help="re-resolve an already-resolved finding")
+    over.add_argument(
+        "--if-sha256",
+        metavar="SUM",
+        help="refuse a finding whose file has another SHA-256: it is not the one that was read",
     )
 
     p_list = sub.add_parser("list", help="list findings")
@@ -3068,6 +3181,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 args.title,
                 body,
                 force=args.force,
+                if_sha256=args.if_sha256,
                 location=args.location,
                 verification=args.verification,
                 refs=args.ref,
@@ -3077,25 +3191,32 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             return 1
         # INDEX.md is generated from the store, and `mise run check`/CI fail when the
         # two drift. mcp_server.py regenerates after every mutation; the CLI must
-        # too, or the documented way to close a finding leaves a red build.
+        # too, or the documented way to close a finding leaves a red build. After the
+        # path: the finding is filed, whatever becomes of the index.
+        print(path)
         write_index(args.root)
         for line in overlapping_open_findings(
             args.root, args.auditor, args.area, path, args.location
         ):
             print(line, file=sys.stderr)
-        print(path)
         return 0
 
     if args.cmd == "resolve":
         try:
             path = resolve_finding(
-                args.root, args.id, args.status, args.notes, args.date, force=args.force
+                args.root,
+                args.id,
+                args.status,
+                args.notes,
+                args.date,
+                force=args.force,
+                if_sha256=args.if_sha256,
             )
         except FindingError as e:
             print(f"ERROR  {e}", file=sys.stderr)
             return 1
-        write_index(args.root)
         print(path)
+        write_index(args.root)
         return 0
 
     if args.cmd == "recheck":

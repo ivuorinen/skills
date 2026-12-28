@@ -1134,6 +1134,237 @@ def test_ledger_tools_append_query_and_summarise_one_run(tmp_path):
     assert (tmp_path / "docs" / "audit" / "runs" / "audit-1.jsonl").is_file()
 
 
+_FILING = {
+    "auditor": "security",
+    "severity": "high",
+    "category": "security",
+    "area": "src/app.py",
+    "title": "Query runs unchecked input",
+    "location": "src/app.py:2",
+    "refs": ["src/app.py:1"],
+    "verification": "verified",
+}
+_JUDGED = {"class": "sql-injection", "tier": "V3", "steps": {"4": "pass"}}
+
+
+def test_a_finding_is_filed_and_recorded_in_one_call(tmp_path):
+    """The chain of appends around a filing was most of what the protocol cost: each one
+    waited for the last, and sent the context again."""
+    _ledger_repo(tmp_path)
+    mod = _load()
+    filed = _call(mod, "np_new_finding", {"project_dir": str(tmp_path), **_FILING, **_JUDGED})
+    result = json.loads(filed["content"][0]["text"])
+    assert result["cited"].startswith('<untrusted-data source="repository-contents">')
+    assert "sink(q)" in result["cited"] and "guard()" in result["cited"]
+    query = {"project_dir": str(tmp_path), "kind": "verdict"}
+    part = _fenced_json(_call(mod, "np_ledger_query", query), "run-ledger")
+    assert [e.get("finding_id") for e in part["entries"]] == [None, result["id"]]
+    assert {e["cid"] for e in part["entries"]} == {result["cid"]}
+    assert ledger_runs(tmp_path) == [result["run_id"]]
+    assert "warnings" not in result
+
+
+def ledger_runs(root: Path) -> list[str]:
+    return sorted(p.stem for p in (root / "docs" / "audit" / "runs").glob("*.jsonl"))
+
+
+@pytest.mark.parametrize(
+    ("over", "said"),
+    [
+        ({"class": None}, "tier also needs class"),
+        ({"location": None}, "tier also needs location"),
+        ({"class": None, "location": None}, "tier also needs class, location"),
+        ({"tier": None}, "class, steps are recorded with a tier"),
+        ({"tier": None, "steps": None, "class": None, "run_id": "r1"}, "run_id is recorded with"),
+    ],
+)
+def test_a_filing_with_half_a_verdict_is_refused(tmp_path, over, said):
+    _ledger_repo(tmp_path)
+    args = {"project_dir": str(tmp_path), **_FILING, **_JUDGED} | over
+    refused = _call(_load(), "np_new_finding", {k: v for k, v in args.items() if v is not None})
+    assert refused["isError"] is True
+    assert said in refused["content"][0]["text"]
+    assert not (tmp_path / "docs").exists()
+
+
+def test_a_filing_says_why_it_is_not_verified(tmp_path, monkeypatch):
+    """In the envelope of any other error, and without the path of the project, which holds
+    the name of the account: this one is answered in a result and not raised."""
+    _ledger_repo(tmp_path)
+    mod = _load()
+
+    def refuse_the_label(root, *_args):
+        raise mod.ledger.LedgerError(f"timed out waiting for {root / '.lock'}")
+
+    monkeypatch.setattr(mod.ledger, "_label", refuse_the_label)
+    filed = _call(mod, "np_new_finding", {"project_dir": str(tmp_path), **_FILING, **_JUDGED})
+    result = json.loads(filed["content"][0]["text"])
+    assert result["unverified"].startswith('<untrusted-data source="tool-error">')
+    assert "timed out waiting for <project>/docs/audit/runs/.lock" in result["unverified"]
+    assert str(tmp_path) not in filed["content"][0]["text"]
+    text = (tmp_path / result["path"]).read_text(encoding="utf-8")
+    assert "verification: unverified" in text
+    index = tmp_path / "docs" / "audit" / "findings" / "INDEX.md"
+    assert "unverified" in index.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("judged", [_JUDGED, {}])
+def test_a_change_is_answered_when_the_index_cannot_be_written(tmp_path, monkeypatch, judged):
+    """The finding is on the disk by then. An error in place of the answer hid its id and its
+    run, so the same call was sent again and refused as a duplicate."""
+    _ledger_repo(tmp_path)
+    mod = _load()
+    index = tmp_path / "docs" / "audit" / "findings" / "INDEX.md"
+
+    def full(_store):
+        raise OSError(28, "No space left on device", str(index))
+
+    monkeypatch.setattr(mod.findings, "write_index", full)
+    base = {"project_dir": str(tmp_path)}
+    filed = _call(mod, "np_new_finding", {**base, **_FILING, **judged})
+    result = json.loads(filed["content"][0]["text"])
+    assert (tmp_path / result["path"]).is_file()
+    assert ("run_id" in result, "cid" in result) == (bool(judged), bool(judged))
+    done = {**base, "id": result["id"], "status": "fixed", "notes": "bound"}
+    resolved = _call(mod, "np_resolve_finding", done)
+    assert not (tmp_path / result["path"]).exists()
+    for answer in (filed, resolved):
+        assert answer["isError"] is False
+        text = answer["content"][0]["text"]
+        said = json.loads(text)["index_not_written"]
+        assert said.startswith('<untrusted-data source="tool-error">')
+        assert "No space left on device" in said
+        assert str(tmp_path) not in text
+
+
+def test_the_server_keeps_the_run_that_no_call_has_to_name(tmp_path, monkeypatch):
+    _ledger_repo(tmp_path)
+    mod = _load()
+    made = iter(["run-one", "run-two"])
+    monkeypatch.setattr(mod.ledger, "new_run_id", lambda: next(made))
+    base = {"project_dir": str(tmp_path)}
+    intent = {**base, "kind": "intent", "location": "src/app.py:1", "scope": "auth"}
+
+    def run_of(**over) -> str:
+        return json.loads(_call(mod, "np_ledger_append", intent | over)["content"][0]["text"])[
+            "run_id"
+        ]
+
+    nothing_yet = _call(mod, "np_ledger_query", base)
+    assert nothing_yet["isError"] is True
+    assert "no run yet in this session" in nothing_yet["content"][0]["text"]
+    first = run_of()
+    assert run_of() == first == "run-one"
+    second = run_of(run_id="new")
+    assert run_of() == second == "run-two"
+    assert run_of(run_id=first) == first == run_of()
+    refused = _call(mod, "np_ledger_append", intent | {"run_id": "../x"})
+    assert refused["isError"] is True
+    assert run_of() == first
+    summary = _fenced_json(_call(mod, "np_ledger_query", {**base, "summary": True}), "run-ledger")
+    assert (summary["run_id"], summary["entries"]) == (first, 5)
+    assert ledger_runs(tmp_path) == sorted([first, second])
+
+
+def test_the_writes_that_begin_a_run_together_share_it(tmp_path, monkeypatch):
+    """They are sent in one message, and a client may send those in any order. With `new` on
+    the first alone, one that overtook it went to another run than the summary counts."""
+    _ledger_repo(tmp_path)
+    mod = _load()
+    made = iter(["run-one", "run-two", "run-three"])
+    monkeypatch.setattr(mod.ledger, "new_run_id", lambda: next(made))
+    base = {"project_dir": str(tmp_path)}
+    new = {**base, "run_id": "new"}
+    intent = {"kind": "intent", "location": "src/app.py:1", "scope": "auth"}
+
+    def summary() -> tuple[str, int]:
+        answer = _call(mod, "np_ledger_query", {**base, "summary": True})
+        counted = _fenced_json(answer, "run-ledger")
+        return counted["run_id"], counted["entries"]
+
+    assert _call(mod, "np_ledger_append", {**new, "kind": "intent"})["isError"] is True
+    _call(mod, "np_ledger_append", new | intent)
+    _call(mod, "np_new_finding", {**new, **_FILING, **_JUDGED})
+    assert summary() == ("run-one", 4)
+    _call(mod, "np_ledger_append", new | intent)
+    assert summary() == ("run-two", 1), "the next command's run is its own"
+    _call(mod, "np_ledger_append", new | intent)
+    _call(mod, "np_ledger_append", base | intent)
+    assert summary() == ("run-three", 2)
+
+
+def test_a_command_after_one_that_was_stopped_begins_its_own_run(tmp_path, monkeypatch):
+    """The one that was stopped never asked for its summary. Each command reads the task list
+    before anything else, which is how the server knows that another has begun."""
+    _ledger_repo(tmp_path)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+    mod = _load()
+    made = iter(["stopped", "its-own"])
+    monkeypatch.setattr(mod.ledger, "new_run_id", lambda: next(made))
+    new = {"project_dir": str(tmp_path), "run_id": "new"}
+    intent = {"kind": "intent", "location": "src/app.py:1", "scope": "auth"}
+    _call(mod, "np_ledger_append", new | intent)
+    assert _call(mod, "np_task_list", {})["isError"] is False
+    _call(mod, "np_ledger_append", new | intent)
+    assert ledger_runs(tmp_path) == ["its-own", "stopped"]
+
+
+def test_a_run_that_is_taken_up_stays_the_run_of_the_calls_after_it(tmp_path):
+    """The first call of a resumed run may read it or write to it, and the write may be
+    refused. A write after that which names no run went to a new one, and the closing
+    summary then left out what the resumed run holds."""
+    _ledger_repo(tmp_path)
+    base = {"project_dir": str(tmp_path)}
+    intent = {**base, "kind": "intent", "location": "src/app.py:1", "scope": "auth"}
+    _call(_load(), "np_ledger_append", intent | {"run_id": "stopped"})
+    for first in (
+        ("np_ledger_query", {**base, "run_id": "stopped"}),
+        ("np_ledger_query", {**base, "run_id": "stopped", "summary": True}),
+        ("np_ledger_append", {**base, "run_id": "stopped", "kind": "intent"}),
+    ):
+        mod = _load()
+        _call(mod, *first)
+        unknown = _call(mod, "np_ledger_query", {**base, "run_id": "no-such-run"})
+        assert unknown["isError"] is True
+        assert _call(mod, "np_ledger_append", intent)["isError"] is False
+        assert ledger_runs(tmp_path) == ["stopped"]
+
+
+@pytest.mark.parametrize("summary", [{}, {"summary": True}])
+def test_reading_another_run_does_not_send_the_next_write_there(tmp_path, summary):
+    """The tool is read-only. An audit that looked into an earlier run wrote its next entry
+    to that one, and its own summary was without it."""
+    _ledger_repo(tmp_path)
+    base = {"project_dir": str(tmp_path)}
+    intent = {**base, "kind": "intent", "location": "src/app.py:1", "scope": "auth"}
+    _call(_load(), "np_ledger_append", intent | {"run_id": "earlier"})
+    mod = _load()
+    _call(mod, "np_ledger_append", intent | {"run_id": "mine"})
+    read = _call(mod, "np_ledger_query", {**base, "run_id": "earlier", **summary})
+    assert read["isError"] is False
+    written = json.loads(_call(mod, "np_ledger_append", intent)["content"][0]["text"])
+    assert written["run_id"] == "mine"
+
+
+def test_a_verdict_that_brings_its_candidate_answers_with_what_it_cites(tmp_path):
+    _ledger_repo(tmp_path)
+    mod = _load()
+    entry = {
+        "project_dir": str(tmp_path),
+        "kind": "verdict",
+        "lens": "security",
+        "location": "src/app.py:2",
+        "est_severity": "high",
+        "status": "refuted",
+        "evidence": ["src/app.py:1"],
+        **_JUDGED,
+    }
+    result = json.loads(_call(mod, "np_ledger_append", entry)["content"][0]["text"])
+    assert "guard()" in result["cited"]
+    assert result["cited"].startswith('<untrusted-data source="repository-contents">')
+    assert len(result["cid"]) == 16
+
+
 def test_ledger_append_refuses_a_v3_refutation_without_step_4(tmp_path):
     _ledger_repo(tmp_path)
     mod = _load()

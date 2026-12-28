@@ -48,8 +48,8 @@ results are wrapped in an `<untrusted-data source="pull-request">` envelope — 
 bodies are written by anyone who can comment on the PR. They are not the only
 enveloped tools: `np_context_pack` and the findings readers carry their own
 `source` tags, since repository paths and stored finding bodies are written by
-whoever wrote the audited tree. SKILL.md's **Untrusted results** paragraph is
-the full list.
+whoever wrote the audited tree. The **Untrusted results** paragraph of
+`skills/nitpicker/references/server.md` is the full list.
 
 ## Enforcement
 

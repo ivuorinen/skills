@@ -1,6 +1,7 @@
 """Tests for skills/nitpicker/scripts/findings.py — the per-finding audit store CLI."""
 
 import errno
+import hashlib
 import json
 import os
 import re
@@ -676,7 +677,14 @@ def test_cli_new_accepts_a_location(tmp_path, capsys):
 
 def _filed(store, **kw):
     return findings.new_finding(
-        store, "security", "high", "security", kw.pop("area", "src/auth.py"), "Bad", BODY, **kw
+        store,
+        "security",
+        "high",
+        "security",
+        kw.pop("area", "src/auth.py"),
+        "Bad",
+        kw.pop("body", BODY),
+        **kw,
     )
 
 
@@ -806,6 +814,131 @@ def test_verified_rests_on_a_fingerprinted_location_or_ref(tmp_path):
     sha = findings.location_fingerprint(repo, "src/auth.py:4")
     assert findings.parse_refs(by_ref["refs"]) == [("src/auth.py:4", sha)]
     assert findings.validate_store(store) == []
+
+
+def test_a_finding_is_verified_later_on_the_terms_it_is_filed_on(tmp_path):
+    """And one that was resolved meanwhile is not written back among the open ones."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    written: list[str] = []
+    anchored = _filed(store, location="src/auth.py:2-3", written=written)
+    before = _fm(anchored)
+    findings.verify(store, anchored, written[0])
+    assert _fm(anchored) == before | {"verification": "verified"}
+    bare = _filed(store, area="b", written=written)
+    with pytest.raises(findings.FindingError, match="needs a fingerprinted anchor"):
+        findings.verify(store, bare, written[1])
+    assert _fm(bare)["verification"] == "unverified"
+    findings.resolve_finding(store, anchored.stem, "fixed", "bound")
+    findings.verify(store, anchored, written[0])
+    assert not anchored.exists()
+
+
+def _sha256(path: Path) -> str:
+    """What `sha256sum` prints for it."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+# What another session can have made of a finding since it was read.
+_SINCE = {
+    "verified": {"verification": "verified"},
+    "another claim": {"body": "Another claim."},
+    "moved": {"location": "src/auth.py:4"},
+}
+
+
+@pytest.mark.parametrize("since", _SINCE)
+def test_new_if_sha256_replaces_only_the_finding_that_was_read(tmp_path, capsys, since):
+    """`--force` takes whatever is there: it wrote over what another session had filed."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+
+    def refile(*more: str) -> int:
+        filing = ["--auditor", "security", "--severity", "high", "--category", "security"]
+        where = ["--root", str(store), "--area", "src/auth.py", "--location", "src/auth.py:4"]
+        return findings.main(["new", *where, *filing, "--body", BODY, *more, "Bad"])
+
+    assert refile("--if-sha256", "0" * 64) == 1
+    assert "is not open: it was resolved since, or never filed" in capsys.readouterr().err
+    path = _filed(store, location="src/auth.py:2-3", found="2026-01-02")
+    read = _sha256(path)
+    _filed(store, **{"location": "src/auth.py:2-3"} | _SINCE[since], force=True)
+    theirs = path.read_text(encoding="utf-8")
+    for not_that in (read, ""):
+        assert refile("--if-sha256", not_that) == 1
+        assert "is not the one that was read" in capsys.readouterr().err
+    assert path.read_text(encoding="utf-8") == theirs
+    assert refile("--if-sha256", _sha256(path), "--verification", "verified") == 0
+    held = _fm(path)
+    assert (held["location"], held["verification"]) == ("src/auth.py:4", "verified")
+    assert held["found"] == "2026-01-02"
+    read = _sha256(path)
+    findings.resolve_finding(store, path.stem, "fixed", "bound")
+    assert refile("--if-sha256", read) == 1
+    assert not path.exists()
+    assert [r["id"] for r in findings.read_ledger(store)] == [path.stem]
+    with pytest.raises(SystemExit):
+        refile("--if-sha256", read, "--force")
+
+
+def test_new_if_sha256_keeps_the_text_unless_it_is_given_another(tmp_path):
+    """Whoever judged the finding again has read its text, and may have nothing to add."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    path = _filed(store, location="src/auth.py:2-3")
+    where = ["--root", str(store), "--area", "src/auth.py", "--location", "src/auth.py:4"]
+    filing = ["--auditor", "security", "--severity", "high", "--category", "security", "Bad"]
+    text = findings.parse_finding(path.read_text(encoding="utf-8"))[2]
+    assert "Token compared with" in text
+    assert findings.main(["new", *where, "--if-sha256", _sha256(path), *filing]) == 0
+    assert _fm(path)["location"] == "src/auth.py:4"
+    assert findings.parse_finding(path.read_text(encoding="utf-8"))[2] == text
+    other = ["--body", "## Problem\nThe comparison leaks its timing."]
+    assert findings.main(["new", *where, "--if-sha256", _sha256(path), *other, *filing]) == 0
+    now = findings.parse_finding(path.read_text(encoding="utf-8"))[2]
+    assert "leaks its timing" in now
+    assert "Token compared with" not in now
+
+
+def test_a_file_left_behind_by_a_resolution_is_not_filed_or_verified_again(tmp_path, monkeypatch):
+    """The record is written first and the open file removed after it. Where that fails, the
+    finding is resolved all the same."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    written: list[str] = []
+    path = _filed(store, location="src/auth.py:2-3", written=written)
+    with monkeypatch.context() as patched:
+
+        def stuck(*_args, **_kwargs):
+            raise OSError(16, "Device or resource busy")
+
+        patched.setattr(Path, "unlink", stuck)
+        with pytest.raises(OSError, match="busy"):
+            findings.resolve_finding(store, path.stem, "fixed", "bound")
+    assert path.exists()
+    findings.verify(store, path, written[0])
+    with pytest.raises(findings.FindingError, match="is not open: it was resolved since"):
+        _filed(store, location="src/auth.py:4", if_sha256=_sha256(path))
+    assert path.read_text(encoding="utf-8") == written[0]
+
+
+@pytest.mark.parametrize("since", _SINCE)
+def test_resolve_if_sha256_leaves_a_finding_that_is_not_the_one_read(tmp_path, capsys, since):
+    """Whoever refutes a finding looked at it before, and another session can have put its
+    own there in the meantime. The record cannot be taken back."""
+    _, store = _repo_with_store(tmp_path, SOURCE)
+    path = _filed(store, location="src/auth.py:2-3")
+    settle = ["resolve", "--root", str(store), path.stem, "--status", "invalid", "--notes", "no"]
+    read = _sha256(path)
+    _filed(store, **{"location": "src/auth.py:2-3"} | _SINCE[since], force=True)
+    for not_that in (read, ""):
+        assert findings.main([*settle, "--if-sha256", not_that]) == 1
+        assert "is not the one that was read" in capsys.readouterr().err
+    assert path.exists()
+    assert findings.read_ledger(store) == []
+    read = _sha256(path)
+    assert findings.main([*settle, "--if-sha256", read]) == 0
+    assert not path.exists()
+    assert findings.main([*settle, "--if-sha256", read]) == 1
+    assert "already resolved" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        findings.main([*settle, "--if-sha256", read, "--force"])
 
 
 def test_an_unknown_verification_value_is_refused(tmp_path):
@@ -2290,6 +2423,24 @@ def test_cli_mutation_leaves_index_fresh(tmp_path, mutation):
     after_mutation = (tmp_path / "INDEX.md").read_text(encoding="utf-8")
     findings.write_index(tmp_path)
     assert (tmp_path / "INDEX.md").read_text(encoding="utf-8") == after_mutation
+
+
+def test_cli_names_what_it_wrote_before_the_index_can_fail(tmp_path, monkeypatch, capsys):
+    """The change is on the disk by then, and its path is how the caller finds it."""
+
+    def full(_root):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(findings, "write_index", full)
+    root = ["--root", str(tmp_path)]
+    filing = ["--auditor", "security", "--severity", "high", "--category", "security"]
+    with pytest.raises(OSError, match="No space left"):
+        findings.main(["new", *root, *filing, "--area", "src/auth.py", "--body", BODY, "Bad"])
+    path = Path(capsys.readouterr().out.strip())
+    assert path.is_file()
+    with pytest.raises(OSError, match="No space left"):
+        findings.main(["resolve", *root, path.stem, "--status", "fixed", "--notes", "d"])
+    assert capsys.readouterr().out.strip() == str(findings.ledger_path(tmp_path))
 
 
 _TOO_DEEP = "[" * 1_000 + "]" * 1_000

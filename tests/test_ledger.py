@@ -11,6 +11,7 @@ import os
 import runpy
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -527,7 +528,7 @@ def test_anchors_are_read_in_the_project_that_holds_the_runs(tmp_path, monkeypat
         {k: v for k, v in stored.items() if k != "cid"} | {"location": "src/app.py:4"}
     )
     code, out, _ = _cli(capsys, "append", "r1", "--entry", entry)
-    assert (code, json.loads(out)) == (0, stored)
+    assert (code, json.loads(out)) == (0, {"run_id": "r1"} | stored)
     (again,) = _found(ledger.DEFAULT_ROOT, overlapping="src/app.py:4")[1:]
     assert again["anchor_state"] == "unchanged"
 
@@ -541,7 +542,7 @@ def test_anchors_are_read_in_the_project_that_holds_the_runs(tmp_path, monkeypat
     [
         (["not", "an", "object"], "must be a JSON object"),
         ({"kind": "rumour"}, "kind must be one of intent, candidate, verdict"),
-        ({"kind": "intent", "location": "src/app.py:1"}, "missing scope"),
+        ({"kind": "intent", "location": "src/app.py:1"}, "^an intent entry needs .*missing scope"),
         (
             {"kind": "intent", "location": "src/app.py:1", "scope": "x", "tier": "V1"},
             "unknown tier",
@@ -868,6 +869,686 @@ def test_a_verdict_is_linked_to_its_finding_only_while_it_stands(tmp_path):
     assert ledger.summary(runs, "r1")["by_status"]["unverified"] == 1
 
 
+# ── a verdict that brings its candidate, and the filing on it ───────────────
+def _judged(runs: Path, run: str = "r1", **over) -> dict:
+    """A verdict sent with its candidate's own fields in place of a `cid`."""
+    entry = {
+        "kind": "verdict",
+        "lens": "security",
+        "location": "src/app.py:4",
+        "class": "sql-injection",
+        "est_severity": "high",
+        "tier": "V3",
+        "status": "refuted",
+        "steps": {"4": "pass"},
+        "evidence": ["src/app.py:2"],
+    }
+    return ledger.append(runs, run, {k: v for k, v in (entry | over).items() if v is not None})
+
+
+def test_a_step_that_does_not_apply_may_say_why(tmp_path):
+    """Its reason is kept, and stands for step 4 of a V3 refutation no more than `n/a` does."""
+    _, runs = _repo(tmp_path)
+    steps = {"0": "n/a: no document states an intent", "4": "pass"}
+    assert _judged(runs, steps=steps)["steps"] == steps
+    with pytest.raises(ledger.LedgerError, match="step 0 must be pass, fail, n/a"):
+        _judged(runs, steps={"0": "n/a: ", "4": "pass"})
+    with pytest.raises(ledger.LedgerError, match="step 4 recorded as"):
+        _judged(runs, steps={"4": "n/a: nothing to run"})
+
+
+def test_a_verdict_can_bring_its_candidate_along(tmp_path):
+    """Two appends that wait for each other cost a round trip each, and every round trip
+    sends the whole context again."""
+    repo, runs = _repo(tmp_path)
+    stored = _judged(runs)
+    assert stored["cid"] == ledger.candidate_id("security", "src/app.py:4", "sql-injection", repo)
+    candidate, verdict = ledger.read(runs, "r1")
+    assert (candidate["kind"], candidate["cid"], candidate["tier"]) == (
+        "candidate",
+        stored["cid"],
+        "V3",
+    )
+    assert verdict == stored
+    assert ledger.summary(runs, "r1")["v3_refutations"] == [stored["cid"]]
+
+
+def test_a_candidate_that_comes_along_is_recorded_once_per_tier(tmp_path):
+    _, runs = _repo(tmp_path)
+    _judged(runs, tier="V1")
+    _judged(runs, tier="V1", reason="read again")
+    _judged(runs, tier="V3")
+    kinds = [(e["kind"], e["tier"]) for e in ledger.read(runs, "r1")]
+    assert kinds == [
+        ("candidate", "V1"),
+        ("verdict", "V1"),
+        ("verdict", "V1"),
+        ("candidate", "V3"),
+        ("verdict", "V3"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("over", "said"),
+    [
+        ({"steps": None}, "step 4"),
+        ({"tier": "V2"}, "is already V3"),
+        ({"class": None}, "a candidate entry needs .*missing class"),
+        ({"tier": None}, "missing tier"),
+        ({"status": None}, "a verdict entry needs .*missing status"),
+        ({"cid": "0123456789abcdef"}, "unknown class, est_severity, lens, location"),
+    ],
+)
+def test_a_refused_verdict_leaves_no_candidate_behind(tmp_path, over, said):
+    _, runs = _repo(tmp_path)
+    _candidate(runs)
+    held = (runs / "r1.jsonl").read_bytes()
+    with pytest.raises(ledger.LedgerError, match=said):
+        _judged(runs, **over)
+    assert (runs / "r1.jsonl").read_bytes() == held
+
+
+def test_room_is_asked_for_a_candidate_and_its_verdict_together(tmp_path, monkeypatch):
+    _, runs = _repo(tmp_path)
+    _judged(runs, run="size")
+    first, both = (len(b"".join(lines)) for lines in (_lines(runs)[:1], _lines(runs)))
+    monkeypatch.setattr(ledger, "_MAX_BYTES", first + (both - first) // 2)
+    with pytest.raises(ledger.LedgerError, match="no room for this entry"):
+        _judged(runs)
+    assert not (runs / "r1.jsonl").exists()
+    monkeypatch.setattr(ledger, "_MAX_BYTES", both)
+    _judged(runs)
+
+
+def _lines(runs: Path, run: str = "size") -> list[bytes]:
+    return (runs / f"{run}.jsonl").read_bytes().splitlines(keepends=True)
+
+
+def test_a_new_run_id_is_valid_and_tells_two_of_one_minute_apart(tmp_path, monkeypatch):
+    class Clock:
+        """Stands still, so that only the random part differs."""
+
+        @staticmethod
+        def now(tz):
+            return datetime(2026, 12, 27, 9, 5, 30, tzinfo=tz)
+
+    parts = iter(["00ff00ff", "a1b2c3d4"])
+    monkeypatch.setattr(ledger, "datetime", Clock)
+    monkeypatch.setattr(ledger.secrets, "token_hex", lambda size: next(parts)[: 2 * size])
+    ids = [ledger.new_run_id(), ledger.new_run_id()]
+    assert ids == ["run-20261227-0905-00ff00ff", "run-20261227-0905-a1b2c3d4"]
+    assert all(ledger.ledger_file(tmp_path, run_id) for run_id in ids)
+
+
+def test_cited_is_the_text_that_was_fingerprinted(tmp_path):
+    """The reader compares it with what they judged, instead of reading the source again."""
+    repo, runs = _repo(tmp_path)
+    refs = _judged(runs, evidence=["src/app.py:2-3", "src/gone.py:1"])["evidence"]
+    assert ledger.cited(repo, refs) == {
+        "src/app.py:2-3": "    if not allowed(q):\n        return None"
+    }
+    (repo / "src" / "app.py").write_text(SOURCE.replace("allowed(q)", "ok(q)"), "utf-8")
+    assert ledger.cited(repo, refs) == {"src/app.py:2-3": "changed since: read it again"}
+    (repo / "src" / "blank.py").write_text("\n", "utf-8")
+    blank = ledger.findings.anchor_refs(repo, ["src/blank.py:1"])
+    assert ledger.cited(repo, blank) == {"src/blank.py:1": ""}
+    (repo / "src" / "blank.py").unlink()
+    assert ledger.cited(repo, blank) == {"src/blank.py:1": "changed since: read it again"}
+
+
+def test_cited_masks_a_credential_and_names_a_long_range_only(tmp_path):
+    repo, _ = _repo(tmp_path)
+    key = "AKIA" + "ABCDEFGHIJKLMNOP"
+    (repo / "src" / "long.py").write_text(f"k = '{key}'\n" + "x = 1\n" * 99, "utf-8")
+    refs = ledger.findings.anchor_refs(repo, ["src/long.py:1", "src/long.py:1-100"])
+    shown = ledger.cited(repo, refs)
+    assert key not in shown["src/long.py:1"]
+    assert shown["src/long.py:1-100"] == "100 lines: read them again"
+
+
+def test_cited_withholds_a_part_of_what_is_masked_as_a_whole(tmp_path):
+    """The lines within a private key do not say what they are; those around them do."""
+    repo, _ = _repo(tmp_path)
+    edge, body = "-" * 5, "QUJD" * 16
+    begin, end = (f"{edge}{word} {'PRIVATE'} KEY{edge}" for word in ("BEGIN", "END"))
+    key = f"{begin}\n{body}\n{body}\n{end}\n"
+    (repo / "src" / "key.py").write_text(f'KEY = """\n{key}"""\nx = 1\n', "utf-8")
+    specs = ["src/key.py:3-4", "src/key.py:1-6", "src/key.py:7"]
+    assert ledger.cited(repo, ledger.findings.anchor_refs(repo, specs)) == {
+        specs[0]: "part of a credential: not shown",
+        specs[1]: 'KEY = """\n[REDACTED PRIVATE KEY]\n"""',
+        specs[2]: "x = 1",
+    }
+
+
+def test_cited_is_bounded_in_bytes_as_well(tmp_path):
+    """A minified file is one line, whatever its size, and a harness cuts a long answer.
+    The limit is on the whole answer, counted as it is sent, where a control character is
+    six bytes; what fits after a range that does not is still shown."""
+    repo, _ = _repo(tmp_path)
+    limit = ledger._CITED_BYTES
+    lines = ["x" * limit, "\x01" * (limit // 6 + 1), "a" * (limit // 2), "b" * (limit // 2), "c"]
+    (repo / "src" / "min.js").write_text("\n".join(lines), "utf-8")
+    specs = [f"src/min.js:{n}" for n in range(1, 6)]
+    shown = ledger.cited(repo, ledger.findings.anchor_refs(repo, specs))
+    assert shown == {
+        specs[0]: f"{limit + 2} bytes: read them again",
+        specs[1]: f"{(limit // 6 + 1) * 6 + 2} bytes: read them again",
+        specs[2]: lines[2],
+        specs[3]: f"{limit // 2 + 2} bytes: read them again",
+        specs[4]: "c",
+    }
+    assert len(json.dumps(shown)) <= limit
+
+
+def test_cited_counts_the_ranges_that_find_no_room_at_all(tmp_path):
+    """A verdict can name any number of ranges, and each has its coordinate in the answer,
+    with a notice where it is not shown."""
+    repo, _ = _repo(tmp_path)
+    limit = ledger._CITED_BYTES
+    (repo / "src" / "many.py").write_text("x = 1\n" * 1000, "utf-8")
+    refs = ledger.findings.anchor_refs(repo, [f"src/many.py:{n}" for n in range(1, 1001)])
+    for text, said in (("x = 1\n", "x = 1"), ("y = 2\n", "changed since: read it again")):
+        (repo / "src" / "many.py").write_text(text * 1000, "utf-8")
+        shown = ledger.cited(repo, refs)
+        assert limit - 100 < len(json.dumps(shown)) <= limit
+        left_out = shown.pop("more")
+        assert set(shown.values()) == {said}
+        assert left_out == f"{1000 - len(shown)} more ranges: read them again"
+
+
+def test_cited_reads_nothing_once_the_answer_is_full(tmp_path, monkeypatch):
+    """Each range is a read of its whole file, and it was only counted by then."""
+    repo, _ = _repo(tmp_path)
+    (repo / "src" / "many.py").write_text("x = 1\n" * 1000, "utf-8")
+    refs = ledger.findings.anchor_refs(repo, [f"src/many.py:{n}" for n in range(1, 1001)])
+    read, look = [], ledger.findings.location_in_file
+
+    def counted(repo, spec):
+        read.append(spec)
+        return look(repo, spec)
+
+    monkeypatch.setattr(ledger.findings, "location_in_file", counted)
+    shown = ledger.cited(repo, refs)
+    assert len(read) == len(shown), "those shown, and the one that found no room"
+
+
+def _filing(**over) -> dict:
+    return {
+        "auditor": "security",
+        "severity": "high",
+        "category": "security",
+        "area": "src/app.py",
+        "title": "Query runs unchecked input",
+        "location": "src/app.py:4",
+        "refs": ["src/app.py:2"],
+        "verification": "verified",
+    } | over
+
+
+def _file(repo: Path, runs: Path, **over) -> tuple[Path, dict, str]:
+    judged = {"cls": "sql-injection", "tier": "V3", "steps": {"4": "pass"}}
+    return ledger.file_finding(runs, "r1", repo / "docs/audit/findings", judged, _filing(**over))
+
+
+def _frontmatter(path: Path) -> dict:
+    return ledger.findings.parse_finding(path.read_text(encoding="utf-8"))[0]
+
+
+def test_filing_records_what_is_to_be_filed_and_then_that_it_was(tmp_path):
+    """The id is of the text as it is stored, so the ledger has it before there is a file."""
+    repo, runs = _repo(tmp_path)
+    path, stored, refused = _file(repo, runs, title=" Query runs unchecked input ")
+    assert refused == ""
+    candidate, verdict, link = ledger.read(runs, "r1")
+    assert (candidate["est_severity"], candidate["lens"]) == ("high", "security")
+    assert "finding_id" not in verdict
+    filing = verdict.pop("filing")
+    assert filing == path.stem
+    assert link == stored == verdict | {"finding_id": path.stem}
+    fm = _frontmatter(path)
+    assert fm["verification"] == "verified"
+    assert [fm["location_sha"]] == [link["evidence"][0].rpartition("@")[2]]
+
+
+def test_nothing_is_filed_on_a_verdict_the_ledger_refuses(tmp_path):
+    repo, runs = _repo(tmp_path)
+    with pytest.raises(ledger.LedgerError, match="'verified' needs an evidence anchor"):
+        _file(repo, runs, location="src/gone.py:4", refs=[])
+    assert not (repo / "docs/audit/findings").exists()
+    assert not (runs / "r1.jsonl").exists()
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+def test_a_finding_whose_source_changes_once_filed_is_not_labelled(tmp_path, monkeypatch, resolved):
+    """The label comes last. One that somebody has resolved by then stays as they left it."""
+    repo, runs = _repo(tmp_path)
+    store = repo / "docs/audit/findings"
+    file = ledger.findings.new_finding
+
+    def then_change(*args, **kwargs):
+        path = file(*args, **kwargs)
+        (repo / "src/app.py").write_text(SOURCE.replace("run(q)", "run(ok(q))"), "utf-8")
+        if resolved:
+            ledger.findings.resolve_finding(store, path.stem, "fixed", "ok() binds it")
+        return path
+
+    monkeypatch.setattr(ledger.findings, "new_finding", then_change)
+    path, _, refused = _file(repo, runs)
+    assert ("is not what was filed" if resolved else "its source has changed since") in refused
+    assert path.exists() is not resolved
+    if not resolved:
+        assert _frontmatter(path)["verification"] == "unverified"
+
+
+def _full(*_args, **_kwargs):
+    raise OSError(28, "No space left on device")
+
+
+def test_a_filing_that_stops_before_its_label_leaves_no_verified_finding(tmp_path, monkeypatch):
+    """A disk that is full fails every write from then on, so a label that has to be taken
+    back is not: the finding is verified only by the last write of all."""
+    repo, runs = _repo(tmp_path)
+    file = ledger.findings.new_finding
+
+    def then_fill_up(*args, **kwargs):
+        path = file(*args, **kwargs)
+        monkeypatch.setattr(ledger.findings, "_atomic_write", _full)
+        return path
+
+    monkeypatch.setattr(ledger.findings, "new_finding", then_fill_up)
+    path, stored, refused = _file(repo, runs)
+    assert "No space left on device" in refused
+    assert _frontmatter(path)["verification"] == "unverified"
+    assert _unsettled(runs) == [(stored["cid"], "verified", path.stem)]
+
+
+def _begun(repo: Path, runs: Path, **over) -> tuple[str, str]:
+    """A filing whose file could not be written: its candidate, and the id it was to have."""
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(ledger.findings, "new_finding", _full)
+        with pytest.raises(ledger.LedgerError, match=r"and nothing is filed: .*No space left"):
+            _file(repo, runs, **over)
+    (row,) = ledger.summary(runs, "r1")["unsettled"]
+    assert row["finding_id"] is None
+    (filing,) = row["filing"]
+    return row["cid"], filing
+
+
+@pytest.mark.parametrize("status", ["verified", "unverified"])
+def test_a_filing_that_stops_before_its_file_is_named_in_the_summary(tmp_path, status):
+    """An unverified verdict can be meant for the ledger alone. One with a filing is not: its
+    owner was to get a check to run."""
+    repo, runs = _repo(tmp_path)
+    cid, filing = _begun(repo, runs, verification=status)
+    path, stored, refused = _file(repo, runs, verification=status)
+    assert (stored["cid"], path.stem, refused) == (cid, filing, "")
+    assert _unsettled(runs) == []
+
+
+@pytest.mark.parametrize("status", ["verified", "unverified"])
+def test_a_filing_that_stopped_is_not_completed_by_another_finding(tmp_path, status):
+    """It has the same title, which does not make it the same claim: somebody has to read it
+    before a verdict names it."""
+    repo, runs = _repo(tmp_path)
+    cid, filing = _begun(repo, runs, verification=status)
+    store = repo / "docs/audit/findings"
+    theirs = _filing(body="Another claim.", verification=status)
+    path = ledger.findings.new_finding(store, **theirs)
+    assert path.stem == filing
+    assert _unsettled(runs) == [(cid, status, None)]
+    with pytest.raises(ledger.LedgerError, match="already exists"):
+        _file(repo, runs, verification=status)
+    assert _unsettled(runs) == [(cid, status, None)]
+    held = ledger.read(runs, "r1")[-1]
+    read = {k: held[k] for k in ("kind", "cid", "status", "tier", "steps")}
+    ledger.append(runs, "r1", read | {"evidence": ["src/app.py:4"], "finding_id": path.stem})
+    assert _unsettled(runs) == []
+
+
+def _unlinked(repo: Path, runs: Path, **over) -> tuple[Path, dict]:
+    """A filing that stopped after its file: the finding, and the verdict without its id."""
+    file = ledger.findings.new_finding
+    with pytest.MonkeyPatch.context() as patched:
+
+        def then_fill_up(*args, **kwargs):
+            path = file(*args, **kwargs)
+            patched.setattr(ledger.findings, "append_jsonl", _full)
+            return path
+
+        patched.setattr(ledger.findings, "new_finding", then_fill_up)
+        path, stored, refused = _file(repo, runs, **over)
+    assert "No space left on device" in refused
+    assert _frontmatter(path)["verification"] == "unverified"
+    return path, stored
+
+
+def test_a_refuted_candidate_whose_filing_stopped_after_its_file(tmp_path):
+    """The finding is open, and only the filing says which one it is."""
+    repo, runs = _repo(tmp_path)
+    path, stored = _unlinked(repo, runs)
+    again = {k: stored[k] for k in ("kind", "cid", "tier", "steps")}
+    ledger.append(runs, "r1", again | {"status": "refuted", "evidence": ["src/app.py:1"]})
+    assert _unsettled(runs) == [(stored["cid"], "refuted", None)]
+    ledger.findings.resolve_finding(repo / "docs/audit/findings", path.stem, "invalid", "held")
+    assert _unsettled(runs) == []
+
+
+def test_a_filing_that_stopped_is_still_named_after_another_of_its_candidate(tmp_path):
+    """Whoever took the run up gave the finding another title. The first one is open, and
+    nothing else says so."""
+    repo, runs = _repo(tmp_path)
+    first, stored = _unlinked(repo, runs)
+    second, _, refused = _file(repo, runs, title="The query is not bound")
+    assert refused == ""
+    (row,) = ledger.summary(runs, "r1")["unsettled"]
+    assert row == {
+        "cid": stored["cid"],
+        "status": "verified",
+        "finding_id": second.stem,
+        "filing": [first.stem],
+    }
+    ledger.findings.resolve_finding(repo / "docs/audit/findings", first.stem, "invalid", "twice")
+    assert _unsettled(runs) == []
+
+
+def test_every_filing_that_stopped_is_named_once(tmp_path):
+    repo, runs = _repo(tmp_path)
+    first, stored = _unlinked(repo, runs)
+    second, _ = _unlinked(repo, runs, title="The query is not bound")
+    with pytest.raises(ledger.LedgerError, match="already exists"):
+        _file(repo, runs)
+    (row,) = ledger.summary(runs, "r1")["unsettled"]
+    assert (row["cid"], row["filing"]) == (stored["cid"], [first.stem, second.stem])
+
+
+def test_a_filing_of_which_nothing_came_is_done_with_the_next_one(tmp_path):
+    """There is no finding to look for, and the candidate has its own by now."""
+    repo, runs = _repo(tmp_path)
+    _begun(repo, runs)
+    _file(repo, runs, title="The query is not bound")
+    assert _unsettled(runs) == []
+
+
+@pytest.mark.parametrize("status", ["verified", "unverified"])
+@pytest.mark.parametrize("resolved", [False, True])
+def test_an_earlier_finding_does_not_stand_in_for_a_new_filing(tmp_path, resolved, status):
+    """The candidate has a finding with this id already. What was to be filed now can be
+    another claim, and whoever missed the refusal has only the summary."""
+    repo, runs = _repo(tmp_path)
+    path, stored, _ = _file(repo, runs)
+    if resolved:
+        store = repo / "docs/audit/findings"
+        ledger.findings.resolve_finding(store, path.stem, "fixed", "bound")
+    assert _unsettled(runs) == []
+    with pytest.raises(ledger.LedgerError, match="already exists"):
+        _file(repo, runs, verification=status, refs=["src/app.py:1"])
+    (row,) = ledger.summary(runs, "r1")["unsettled"]
+    assert (row["cid"], row["status"], row["filing"]) == (stored["cid"], status, [path.stem])
+
+
+def test_a_ref_that_becomes_readable_as_the_finding_is_filed(tmp_path, monkeypatch):
+    """The finding then has a fingerprint that the verdict has not, and would be taken for
+    unchanged on source that nobody judged."""
+    repo, runs = _repo(tmp_path)
+    file = ledger.findings.new_finding
+
+    def appears_before(*args, **kwargs):
+        (repo / "src/late.py").write_text("x = 1\n", "utf-8")
+        return file(*args, **kwargs)
+
+    monkeypatch.setattr(ledger.findings, "new_finding", appears_before)
+    path, _, refused = _file(repo, runs, refs=["src/late.py:1"])
+    assert "its source has changed since" in refused
+    assert _frontmatter(path)["verification"] == "unverified"
+
+
+@pytest.mark.parametrize("status", ["verified", "unverified"])
+@pytest.mark.parametrize("over", [{"body": "Another claim."}, {"location": "src/app.py:2"}])
+def test_a_finding_that_was_replaced_before_its_link_is_not_linked(
+    tmp_path, monkeypatch, over, status
+):
+    """It is at the same path, since its id is, but the verdict was on what this call filed.
+    Whoever misses the refusal has only the summary, which takes a link for granted."""
+    repo, runs = _repo(tmp_path)
+    file = ledger.findings.new_finding
+    theirs = _filing(**over, verification=status)
+
+    def then_replaced(store, **kwargs):
+        file(store, **kwargs)
+        return file(store, **theirs, force=True)
+
+    monkeypatch.setattr(ledger.findings, "new_finding", then_replaced)
+    path, stored, refused = _file(repo, runs, verification=status)
+    assert f"finding {path.stem} is not what was filed" in refused
+    assert "finding_id" not in stored
+    assert _frontmatter(path)["verification"] == status
+    (row,) = ledger.summary(runs, "r1")["unsettled"]
+    assert (row["cid"], row["finding_id"], row["filing"]) == (stored["cid"], None, [path.stem])
+
+
+def test_a_finding_that_was_replaced_after_its_link_is_not_labelled(tmp_path, monkeypatch):
+    repo, runs = _repo(tmp_path)
+    verify = ledger.findings.verify
+    theirs = _filing(body="Another claim.", verification="unverified")
+
+    def replaced_before(store, path, filed):
+        ledger.findings.new_finding(store, **theirs, force=True)
+        verify(store, path, filed)
+
+    monkeypatch.setattr(ledger.findings, "verify", replaced_before)
+    path, stored, refused = _file(repo, runs)
+    assert f"finding {path.stem} is not what was filed" in refused
+    assert _frontmatter(path)["verification"] == "unverified"
+    assert _unsettled(runs) == [(stored["cid"], "verified", path.stem)]
+
+
+def test_a_filing_that_is_refused_says_that_its_verdict_is_recorded(tmp_path):
+    """It is an error, since nothing is filed, and the verdict is in the run all the same."""
+    repo, runs = _repo(tmp_path)
+    _, stored, _ = _file(repo, runs)
+    with pytest.raises(ledger.LedgerError) as refused:
+        _file(repo, runs)
+    said = str(refused.value)
+    assert f"the verdict is recorded (cid {stored['cid']}), and nothing is filed" in said
+    assert "already exists" in said
+
+
+@pytest.mark.parametrize("since", ["refuted", "raised"])
+def test_a_finding_whose_verdict_no_longer_stands_is_not_labelled(tmp_path, monkeypatch, since):
+    """Its text is as it was filed, so only the ledger knows. The label is written while no
+    other append can come between it and that check."""
+    repo, runs = _repo(tmp_path)
+    append = ledger.append
+
+    def judged_again_after(root, run_id, entry, *during):
+        stored = append(root, run_id, entry, *during)
+        if "finding_id" in entry and since == "refuted":
+            again = {k: stored[k] for k in ("kind", "cid", "tier", "steps")}
+            append(root, run_id, again | {"status": "refuted", "evidence": ["src/app.py:1"]})
+        elif "finding_id" in entry:
+            own = {k: entry[k] for k in ("lens", "location", "class", "est_severity")}
+            append(root, run_id, {"kind": "candidate", "tier": "V3"} | own)
+        return stored
+
+    monkeypatch.setattr(ledger, "append", judged_again_after)
+    judged = {"cls": "sql-injection", "tier": "V3" if since == "refuted" else "V2"}
+    store = repo / "docs/audit/findings"
+    path, stored, refused = ledger.file_finding(
+        runs, "r1", store, judged | {"steps": {"4": "pass"}}, _filing()
+    )
+    assert f"the verdict on candidate {stored['cid']} no longer stands" in refused
+    assert _frontmatter(path)["verification"] == "unverified"
+
+
+@pytest.mark.parametrize("now", [SOURCE.replace("allowed(q)", "ok(q)"), None])
+def test_a_finding_whose_source_changes_as_it_is_filed_is_not_labelled(tmp_path, monkeypatch, now):
+    """The last append took the fingerprints, and the label comes after it."""
+    repo, runs = _repo(tmp_path)
+    source, link = repo / "src/app.py", ledger.findings.append_jsonl
+
+    def edited_after(root, path, entry):
+        link(root, path, entry)
+        if "finding_id" in entry:
+            source.unlink() if now is None else source.write_text(now, "utf-8")
+
+    monkeypatch.setattr(ledger.findings, "append_jsonl", edited_after)
+    path, stored, refused = _file(repo, runs, location="src/app.py:2-3")
+    state = "missing" if now is None else "changed"
+    assert f"the source of the verdict on candidate {stored['cid']} is {state}" in refused
+    assert _frontmatter(path)["verification"] == "unverified"
+
+
+def test_a_ref_that_has_no_fingerprint_does_not_keep_the_label_away(tmp_path):
+    """Nothing says that it changed, and the verdict rests on the ref that has one."""
+    repo, runs = _repo(tmp_path)
+    path, stored, refused = _file(repo, runs, refs=["src/gone.py:1"])
+    assert stored["evidence"][-1] == "src/gone.py:1"
+    assert refused == ""
+    assert _frontmatter(path)["verification"] == "verified"
+
+
+def test_an_unverified_filing_is_recorded_as_one(tmp_path):
+    repo, runs = _repo(tmp_path)
+    path, stored, refused = _file(repo, runs, verification="unverified")
+    assert (stored["status"], refused) == ("unverified", "")
+    assert _frontmatter(path)["verification"] == "unverified"
+
+
+def test_summary_names_a_verdict_whose_source_has_moved_on(tmp_path):
+    """So one call answers what a query over every verdict was needed for."""
+    repo, runs = _repo(tmp_path)
+    gone = _judged(runs)["cid"]
+    kept = _judged(runs, location="src/app.py:1", evidence=["src/app.py:1"])["cid"]
+    _judged(runs, location="src/app.py:3", status="unverified", evidence=[], steps={})
+    assert ledger.summary(runs, "r1")["stale"] == []
+    (repo / "src/app.py").write_text(SOURCE.replace("allowed(q)", "ok(q)"), "utf-8")
+    assert ledger.summary(runs, "r1")["stale"] == [
+        {"cid": gone, "status": "refuted", "anchor_state": "changed"}
+    ]
+    (repo / "src/app.py").unlink()
+    assert ledger.summary(runs, "r1")["stale"] == [
+        {"cid": gone, "status": "refuted", "anchor_state": "missing"},
+        {"cid": kept, "status": "refuted", "anchor_state": "missing"},
+    ]
+
+
+def _unsettled(runs: Path) -> list[tuple]:
+    listed = ledger.summary(runs, "r1")["unsettled"]
+    return [(e["cid"], e["status"], e["finding_id"]) for e in listed]
+
+
+def test_summary_names_a_verified_candidate_whose_filing_is_not_complete(tmp_path):
+    """The ledger says verified and the finding does not, or there is none. Whoever got the
+    answer knows; a run that is taken up has only the ledger to learn it from."""
+    repo, runs = _repo(tmp_path)
+    store = repo / "docs/audit/findings"
+    _file(repo, runs)
+    _judged(runs, location="src/app.py:1", evidence=["src/app.py:1"])
+    _judged(runs, location="src/app.py:1-2", status="unverified", evidence=[], steps={})
+    _file(repo, runs, title="Open", location="src/app.py:3", verification="unverified")
+    assert _unsettled(runs) == []
+    on = {"location": "src/app.py:2", "evidence": ["src/app.py:2"], "status": "verified"}
+    stored = _judged(runs, **on)
+    assert _unsettled(runs) == [(stored["cid"], "verified", None)]
+    second = _filing(title="Second", location="src/app.py:2")
+    path = ledger.findings.new_finding(store, **second | {"verification": "unverified"})
+    link = {k: stored[k] for k in ("kind", "cid", "status", "tier", "steps")}
+    ledger.append(runs, "r1", link | {"evidence": ["src/app.py:2"], "finding_id": path.stem})
+    assert _unsettled(runs) == [(stored["cid"], "verified", path.stem)], "it reads unverified"
+    ledger.findings.new_finding(store, **second, force=True)
+    assert _unsettled(runs) == []
+
+
+@pytest.mark.parametrize("status", ["refuted", "unverified"])
+def test_summary_names_a_finding_that_says_more_than_the_verdict_after_it(tmp_path, status):
+    """A run that is stopped between the two, or that skips the step, leaves it so."""
+    repo, runs = _repo(tmp_path)
+    store = repo / "docs/audit/findings"
+    path, stored, _ = _file(repo, runs)
+    again = {k: stored[k] for k in ("kind", "cid", "tier", "steps", "finding_id")}
+    ledger.append(runs, "r1", again | {"status": status, "evidence": ["src/app.py:1"]})
+    assert _unsettled(runs) == [(stored["cid"], status, path.stem)]
+    path.write_text(path.read_text("utf-8").replace(": verified", ": unverified"), "utf-8")
+    still_open = [(stored["cid"], status, path.stem)] if status == "refuted" else []
+    assert _unsettled(runs) == still_open
+    ledger.findings.resolve_finding(store, path.stem, "invalid", "the guard holds")
+    assert _unsettled(runs) == []
+
+
+@pytest.mark.parametrize(
+    ("status", "label"),
+    [("refuted", "unverified"), ("verified", "unverified"), ("unverified", "verified")],
+)
+def test_summary_names_an_earlier_finding_that_does_not_say_what_the_verdict_does(
+    tmp_path, status, label
+):
+    """The last verdict names another finding of the candidate, and that one is in order."""
+    repo, runs = _repo(tmp_path)
+    store = repo / "docs/audit/findings"
+    first, stored, _ = _file(repo, runs)
+    second, _, _ = _file(repo, runs, title="The query is not bound")
+    assert _unsettled(runs) == []
+    again = {k: stored[k] for k in ("kind", "cid", "tier", "steps")}
+    again |= {"status": status, "evidence": ["src/app.py:1"], "finding_id": second.stem}
+    ledger.append(runs, "r1", again)
+    ledger.findings.new_finding(store, **_filing(verification=label), force=True)
+    if status == "refuted":
+        ledger.findings.resolve_finding(store, second.stem, "invalid", "the guard holds")
+    else:
+        held = _filing(title="The query is not bound", verification=status)
+        ledger.findings.new_finding(store, **held, force=True)
+    (row,) = ledger.summary(runs, "r1")["unsettled"]
+    assert row == {
+        "cid": stored["cid"],
+        "status": status,
+        "finding_id": second.stem,
+        "earlier": [first.stem],
+    }
+    ledger.findings.resolve_finding(store, first.stem, "invalid", "the guard holds")
+    assert _unsettled(runs) == []
+
+
+def test_summary_names_a_verified_candidate_whose_finding_is_gone(tmp_path):
+    """Neither open nor resolved: somebody removed the file, or the id was never filed."""
+    repo, runs = _repo(tmp_path)
+    path, stored, _ = _file(repo, runs)
+    path.unlink()
+    assert _unsettled(runs) == [(stored["cid"], "verified", path.stem)]
+    again = {k: stored[k] for k in ("kind", "cid", "tier", "steps", "finding_id")}
+    ledger.append(runs, "r1", again | {"status": "refuted", "evidence": ["src/app.py:1"]})
+    assert _unsettled(runs) == [], "nothing claims what was refuted"
+
+
+@pytest.mark.parametrize("status", ["verified", "refuted"])
+def test_a_file_that_a_resolution_left_behind_is_no_open_finding(tmp_path, status):
+    """The record says what became of it, whatever the file still reads."""
+    repo, runs = _repo(tmp_path)
+    path, stored, _ = _file(repo, runs)
+    left = path.read_text("utf-8").replace(": verified", ": unverified")
+    ledger.findings.resolve_finding(repo / "docs/audit/findings", path.stem, "fixed", "bound")
+    path.write_text(left, "utf-8")
+    again = {k: stored[k] for k in ("kind", "cid", "tier", "steps", "finding_id")}
+    evidence = {"status": status, "evidence": ["src/app.py:1"], "reason": "read again"}
+    ledger.append(runs, "r1", again | evidence)
+    assert _unsettled(runs) == []
+
+
+def test_a_finding_that_was_resolved_is_no_open_filing(tmp_path, monkeypatch):
+    """The label is the last write, so a filing can stop with its link already there."""
+    repo, runs = _repo(tmp_path)
+
+    def stop(*_args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ledger.findings, "verify", stop)
+    path, stored, _ = _file(repo, runs)
+    assert stored["finding_id"] == path.stem
+    assert _unsettled(runs) == [(stored["cid"], "verified", path.stem)]
+    ledger.findings.resolve_finding(repo / "docs/audit/findings", path.stem, "fixed", "bound")
+    assert _unsettled(runs) == []
+
+
 # ── query and summary ────────────────────────────────────────────────────────
 def test_query_filters_by_kind_status_and_overlapping_range(tmp_path):
     _, runs = _repo(tmp_path)
@@ -993,6 +1674,44 @@ def test_the_cli_appends_queries_and_summarises(tmp_path, capsys, monkeypatch):
     code, out, _ = _cli(capsys, "summary", "r1", "--root", str(runs))
     assert code == 0
     assert json.loads(out)["by_status"]["unverified"] == 1
+
+
+def test_the_cli_makes_the_id_of_a_new_run(tmp_path, capsys, monkeypatch):
+    """The command that made one was refused wherever its caller may run the tools only."""
+    _, runs = _repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    entry = json.dumps({"kind": "intent", "location": "src/app.py:1", "scope": "auth"})
+    assert ledger.main(["append", "new", "--entry", entry]) == 0
+    run_id = json.loads(capsys.readouterr().out)["run_id"]
+    assert ledger.main(["append", run_id, "--entry", entry]) == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == run_id
+    assert ledger.runs(runs) == [run_id]
+    assert ledger.main(["summary", "new"]) == 1
+    assert "no run ledger 'new'" in capsys.readouterr().err
+
+
+def test_the_cli_answers_with_the_source_that_it_fingerprinted(tmp_path, capsys):
+    """A refutation is never filed, so no later read of its range would show that the source
+    had changed between the judgement and the append."""
+    repo, runs = _repo(tmp_path)
+    entry = {
+        "kind": "verdict",
+        "lens": "security",
+        "location": "src/app.py:4",
+        "class": "sql-injection",
+        "est_severity": "high",
+        "tier": "V3",
+        "status": "refuted",
+        "steps": {"4": "pass"},
+        "evidence": ["src/app.py:2"],
+    }
+    (repo / "src/app.py").write_text(SOURCE.replace("not allowed(q)", "False"), "utf-8")
+    code, out, _ = _cli(capsys, "append", "r1", "--entry", json.dumps(entry), "--root", str(runs))
+    assert (code, json.loads(out)["cited"]) == (0, {"src/app.py:2": "    if False:"})
+    bare = json.dumps({"kind": "intent", "location": "src/app.py:1", "scope": "auth"})
+    assert "cited" not in json.loads(
+        _cli(capsys, "append", "r1", "--entry", bare, "--root", str(runs))[1]
+    )
 
 
 @pytest.mark.parametrize(
