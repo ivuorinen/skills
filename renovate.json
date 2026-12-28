@@ -51,6 +51,12 @@
       "matchPackageNames": ["bandit", "PyCQA/bandit"],
       "groupName": "bandit",
       "semanticCommitType": "chore"
+    },
+    {
+      "description": "A mise `github:` tool is versioned by its release tag. Renovate strips the tag's leading `v` for mise's aqua tools but not for `github:` ones, so opengrep's first bump after it moved off aqua turned the pin `2.1.0` into `v2.2.0` (#228). This applies the aqua pattern here too, so a bump keeps the form mise.toml uses for every tool.",
+      "matchManagers": ["mise"],
+      "matchDepNames": ["github:*/*"],
+      "extractVersion": "^v?(?<version>.+)"
     }
   ]
 }

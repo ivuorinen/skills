@@ -440,11 +440,13 @@ def test_opengrep_is_pinned_by_mise_and_locked():
     mise installs the version mise.toml names and verifies it against the
     checksum in mise.lock, so the workflow keeps no second copy of either — and
     neither does this test: it asserts the lock agrees with the pin, never the
-    number, which Renovate moves (#175 failed on a copy)."""
+    number, which Renovate moves (#175 failed on a copy). Either may carry the
+    tag's leading `v` (#228)."""
     tools = tomllib.loads((REPO_ROOT / "mise.toml").read_text(encoding="utf-8"))["tools"]
     lock = tomllib.loads((REPO_ROOT / "mise.lock").read_text(encoding="utf-8"))
     entry = lock["tools"]["github:opengrep/opengrep"][0]
-    assert entry["version"] == tools["github:opengrep/opengrep"]
+    pin = tools["github:opengrep/opengrep"]
+    assert entry["version"].removeprefix("v") == pin.removeprefix("v")
     assert entry["platforms.linux-x64"]["checksum"].startswith("sha256:")
     workflow = (REPO_ROOT / ".github/workflows/validate-skills.yml").read_text(encoding="utf-8")
     assert "OPENGREP_VERSION" not in workflow
