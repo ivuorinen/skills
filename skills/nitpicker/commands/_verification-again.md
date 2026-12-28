@@ -39,9 +39,10 @@ it still stands.
   means that the candidate was raised meanwhile: do the same, and never only
   change the `tier` in the entry.
 - **A run taken up after a stop, or a call that gave no answer.** Name the `run_id` in
-  each call, up to and with the first write. Before anything else, read the source of
-  each verdict whose answer you do not have, and the finding that it names, not only of
-  the last one: several are recorded at a time, and nobody has compared them.
+  each call, up to and with the first write. Before anything else, read the source and
+  the finding of each verdict that was not compared after it was recorded: one whose
+  answer you do not have, and one that you linked by hand and did not read again.
+  Several are recorded at a time, so it is not only the last.
 
 These checks see source that changed, not source that changed and changed back.
 `unsettled` compares labels, not claims: a finding that another session replaces
