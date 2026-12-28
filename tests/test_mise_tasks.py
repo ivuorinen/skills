@@ -53,8 +53,9 @@ FORMER_TARGETS = {
 # them, and a copy here failed every tool bump (#174, #175, #177, #178).
 TOOLS = {"node", "uv", "ruff", "npm:pyright", "prek", "github:opengrep/opengrep"}
 # An exact release, never a range, `latest` or a bare major: CI installs with
-# MISE_LOCKED=1 whatever this resolves to.
-EXACT_VERSION = re.compile(r"\d+(\.\d+)+")
+# MISE_LOCKED=1 whatever this resolves to. The `v` is optional: a `github:` tool
+# may be pinned by its tag (`v2.2.0`), and mise installs the same release (#228).
+EXACT_VERSION = re.compile(r"v?\d+(\.\d+)+")
 PLATFORMS = {"linux-x64", "macos-arm64", "macos-x64"}
 
 _IN_CI = os.environ.get("CI", "").lower() in ("1", "true", "yes")
@@ -129,6 +130,22 @@ def test_check_exits_0_when_every_gate_passes(tmp_path):
     assert r.returncode == 0
 
 
+@pytest.mark.parametrize(
+    ("version", "exact"),
+    [
+        ("2.2.0", True),
+        ("v2.2.0", True),
+        ("vv2.2.0", False),
+        ("v2", False),
+        ("2", False),
+        ("^2.2.0", False),
+        ("latest", False),
+    ],
+)
+def test_an_exact_version_may_carry_a_leading_v(version, exact):
+    assert bool(EXACT_VERSION.fullmatch(version)) is exact
+
+
 def test_mise_toml_pins_exactly_the_spec_tools():
     """Tools only: `[env]`, `[settings]` or `[tasks]` would make the file need `mise trust`.
 
@@ -149,13 +166,15 @@ def test_mise_lock_carries_a_checksum_for_every_binary_tool_on_every_platform():
     `.mise/locks/`, which has to be committed beside `mise.lock`.
 
     Each entry must carry the version mise.toml pins: the lock is generated from
-    it, so a disagreement means `mise lock` was not re-run after a bump.
+    it, so a disagreement means `mise lock` was not re-run after a bump. A
+    leading `v` is no disagreement: mise locks `v2.2.0` as `2.2.0`.
     """
     pins = tomllib.loads((ROOT / "mise.toml").read_text(encoding="utf-8"))["tools"]
     lock = tomllib.loads((ROOT / "mise.lock").read_text(encoding="utf-8"))
     for name, version in pins.items():
         entries = lock["tools"][name]
-        assert [e["version"] for e in entries] == [version], name
+        locked = [e["version"].removeprefix("v") for e in entries]
+        assert locked == [version.removeprefix("v")], name
         entry = entries[0]
         if name.startswith("npm:"):
             assert entry["aube"]["digest"].startswith("sha256:"), name
