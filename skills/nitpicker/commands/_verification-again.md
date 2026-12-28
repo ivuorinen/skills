@@ -40,8 +40,8 @@ it still stands.
   change the `tier` in the entry.
 - **A run taken up after a stop, or a call that gave no answer.** Name the `run_id` in
   each call, up to and with the first write. Before anything else, read the source of
-  each verdict whose answer you do not have, not only of the last one: several are
-  recorded at a time, and nobody has compared their `cited`.
+  each verdict whose answer you do not have, and the finding that it names, not only of
+  the last one: several are recorded at a time, and nobody has compared them.
 
 These checks see source that changed, not source that changed and changed back.
 `unsettled` compares labels, not claims: a finding that another session replaces
@@ -74,5 +74,4 @@ later, under the same title and with the same label, still counts as this one.
 
    Without a shell, 4 is for somebody who has one: leave the finding `unverified` and
    name it in your report. Where you cannot edit its file either and it still reads
-   `verified`, say there that its source is not confirmed: `unsettled` lists it only
-   when the verdict is another.
+   `verified`, say there that its source is not confirmed: `unsettled` need not list it.
