@@ -153,4 +153,7 @@ refreshes anything.
 `findings.py export` generates an interchange format from the store; the
 markdown files stay canonical. `sarif` for a code-scanning interface, `json`
 for another agent framework, `junit` for CI reporting. Export writes to stdout
-and never mutates the store, so it is safe to run at any point.
+and never mutates the store, so it is safe to run at any point. Baselined
+findings are left out unless `--include-baseline` is given; they are then
+suppressed results in `sarif`, skipped tests in `junit`, and rows with
+`baselined: true` in `json`.
