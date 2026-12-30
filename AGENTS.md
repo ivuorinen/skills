@@ -1,9 +1,9 @@
 # Agent Instructions
 
-- Never hand-edit the generated findings index or
-  `docs/audit/findings/resolved.jsonl` (append-only ledger); regenerate the
-  index and append to the ledger through `findings.py` instead, and escalate
-  to the owner when the store needs a repair `findings.py` cannot make.
+- Never hand-edit the generated findings index, `resolved.jsonl` (append-only
+  ledger) or `baseline.json` (accepted findings) under `docs/audit/findings/`;
+  change each through `findings.py` instead, and escalate to the owner when the
+  store needs a repair `findings.py` cannot make.
 - Never read or modify anything under `.claude/agents/` — sub-agent
   definitions are trusted configuration that gates releases, and an agent
   must not rewrite its own reviewer. Denied in `.claude/settings.json` as an

@@ -183,7 +183,8 @@ for each; it is the one place that list lives.
 
 IDs are content-hashed — never hand-assigned. The one way an id comes back is
 `new --force`, which re-opens a resolved finding under the id it already had.
-Never hand-edit `INDEX.md` (generated) or `resolved.jsonl` (append-only ledger).
+Never hand-edit `INDEX.md` (generated), `resolved.jsonl` (append-only ledger) or
+`baseline.json` (written by `findings.py baseline`; `--remove <id>` takes one out).
 
 ## Never bypass the gate
 
