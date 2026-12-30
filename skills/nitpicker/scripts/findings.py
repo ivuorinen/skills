@@ -1311,6 +1311,32 @@ def clear_baseline(root: Path) -> bool:
     return True
 
 
+def _drop_from_baseline(root: Path, fid: str) -> bool:
+    """Take `fid` out of the baseline, or return False when it is not in there.
+
+    The caller holds the store lock, which cannot be taken twice. A damaged baseline
+    holds no id, so it stays as it is for whoever repairs it.
+    """
+    p = baseline_path(root)
+    if fid not in read_baseline(root):
+        return False
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["ids"] = [i for i in data["ids"] if str(i) != fid]
+    _atomic_write(p, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    return True
+
+
+def remove_from_baseline(root: Path, fid: str) -> bool:
+    """Stop waiving one finding, or return False when the baseline does not have it.
+
+    Like `clear_baseline`, it creates no store where there is nothing to remove.
+    """
+    if not baseline_path(root).exists():
+        return False
+    with store_lock(root):
+        return _drop_from_baseline(root, fid)
+
+
 # ── review-hygiene: keep the store out of PR review noise ─────────────────────
 
 
@@ -2003,6 +2029,9 @@ def new_finding(
                     "ledger line(s) would block the required ledger rewrite:\n"
                     + "\n".join(ledger_errors)
                 )
+            # The debt that was accepted is paid: what comes back is a regression, under
+            # an id the gate would still waive. First, so a crash leaves the gate stricter.
+            _drop_from_baseline(root, fid)
         path.parent.mkdir(parents=True, exist_ok=True)
         # Durable before the ledger rewrite below drops the record, so a crash
         # cannot lose a re-opened finding from both halves (reliability-ce1b17bb).
@@ -2431,6 +2460,7 @@ def build_index(root: Path) -> str:
         # the account's home path into a committed file. Ceiling: outside any
         # repository `_store_rel` falls back to the default store path.
         store = _store_rel(root)
+        accepted = read_baseline(root)
         for _rank, fid, fm, title, path in sorted(open_findings, key=lambda x: (x[0], x[1])):
             rel = f"{store}/{path.relative_to(root).as_posix()}"
             # `—` for a finding filed before verification was recorded.
@@ -2438,6 +2468,7 @@ def build_index(root: Path) -> str:
             lines.append(
                 f"- **{fm.get('severity', '?')}** [{fid}] {_md_text(title)} — "
                 f"`{fm.get('area', '?')}` ({rel}) · {_md_text(verification)}"
+                f"{' · baselined' if fid in accepted else ''}"
             )
     else:
         lines.append("(none)")
@@ -2898,20 +2929,34 @@ def migrate_v1(src: Path, root: Path, dry_run: bool = False) -> int:  # noqa: C9
     return len(to_write_files) + len(to_append)
 
 
+def baselined_line(count: int, shown: bool, option: str) -> str:
+    """What a listing says of its baselined findings; `option` is how its reader asks for them."""
+    if shown:
+        return f"{count} baselined finding(s); each one listed is marked"
+    return f"{count} baselined finding(s) not shown ({option} lists them)"
+
+
 def gather_findings(
     root: Path,
     *,
     auditor: str = "",
     status: str = "",
     severity: str = "",
-    exclude_baseline: bool = False,
+    include_baseline: bool = False,
     limit: int | None = None,
+    baselined: list[str] | None = None,
 ) -> list[dict]:
     """Open findings + resolved ledger as normalized rows, filtered.
 
     The single listing primitive behind both the CLI ``list`` command and the MCP
     ``np_list_findings`` tool, so the two cannot drift on which filters exist or
     how they behave.
+
+    An open finding in the release-gate baseline is left out, or with
+    `include_baseline` is a row with a true `baselined`, a key no other row has. A
+    resolved one is history rather than waived debt, so it is listed whether or not
+    its id is still in the baseline. `baselined` takes the ids of the baselined
+    findings that match the filters, for a caller that says how many there are.
 
     Read paths take no store lock. During a concurrent ``resolve``'s brief
     append-then-unlink window a finding can appear as both an open file and a
@@ -2921,10 +2966,12 @@ def gather_findings(
     """
     rows: list[dict] = []
     if status in ("", "open"):
+        accepted = read_baseline(root)
         for path, fm, title in iter_open(root):
+            fid = fm.get("id", path.stem)
             rows.append(
                 {
-                    "id": fm.get("id", path.stem),
+                    "id": fid,
                     "status": "open",
                     "auditor": fm.get("auditor", ""),
                     "severity": fm.get("severity", ""),
@@ -2939,6 +2986,7 @@ def gather_findings(
                     # "" for a finding filed before the key existed, never a guess.
                     "verification": fm.get("verification", ""),
                     "title": title,
+                    **({"baselined": True} if fid in accepted else {}),
                 }
             )
     if status in ("", "fixed", "invalid"):
@@ -2964,13 +3012,11 @@ def gather_findings(
                     "title": rec.get("title", ""),
                 }
             )
-    if auditor:
-        rows = [r for r in rows if r["auditor"] == auditor]
-    if severity:
-        rows = [r for r in rows if r["severity"] == severity]
-    if exclude_baseline:
-        baselined = read_baseline(root)
-        rows = [r for r in rows if r["id"] not in baselined]
+    rows = [r for r in rows if auditor in ("", r["auditor"]) and severity in ("", r["severity"])]
+    if baselined is not None:
+        baselined.extend(r["id"] for r in rows if "baselined" in r)
+    if not include_baseline:
+        rows = [r for r in rows if "baselined" not in r]
     if limit is not None:
         rows = rows[: max(0, int(limit))]
     return rows
@@ -3028,7 +3074,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         "--force",
         action="store_true",
         help="overwrite an existing open finding, which keeps its date and any key added by "
-        "hand, or re-open a resolved one (removes its resolved.jsonl record)",
+        "hand, or re-open a resolved one (removes its resolved.jsonl record) and take it "
+        "out of the baseline",
     )
     over.add_argument(
         "--if-sha256",
@@ -3070,9 +3117,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         "--severity", default=None, choices=SEVERITIES, help="only findings of this severity"
     )
     p_list.add_argument(
-        "--exclude-baseline",
+        "--include-baseline",
         action="store_true",
-        help="omit findings whose id is in the release-gate baseline",
+        help="also give the open findings in the release-gate baseline, each marked "
+        "(default: left out)",
     )
 
     p_exp = sub.add_parser("export", help="render the store as SARIF, JSON or JUnit XML")
@@ -3091,9 +3139,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         "--severity", default=None, choices=SEVERITIES, help="only findings of this severity"
     )
     p_exp.add_argument(
-        "--exclude-baseline",
+        "--include-baseline",
         action="store_true",
-        help="omit findings whose id is in the release-gate baseline",
+        help="also give the open findings in the release-gate baseline, each marked "
+        "(default: left out)",
     )
 
     p_rc = sub.add_parser("recheck", help="re-fingerprint every open finding's recorded location")
@@ -3121,6 +3170,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     p_base.add_argument(
         "--force", action="store_true", help="overwrite an existing baseline (review the diff)"
     )
+    p_base.add_argument(
+        "--remove", metavar="ID", help="take one finding out of the baseline; the others stay"
+    )
 
     # --dry-run on both: these are the only bulk store rewrites, and one of them
     # deletes its sources, so the first run must not also be the only run.
@@ -3139,12 +3191,16 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
 
     args = parser.parse_args(argv)
 
-    if args.cmd in ("show", "resolve"):
+    if args.cmd == "baseline" and args.remove is not None and (args.clear or args.force):
+        p_base.error("--remove cannot be combined with --clear or --force")
+
+    given_id = args.id if args.cmd in ("show", "resolve") else getattr(args, "remove", None)
+    if given_id is not None:
         # contract-c3333311: a malformed id is a wrong invocation, which the
         # docstring's exit contract answers with 2 — retrying with corrected
         # arguments is the right move, and exit 1 told the caller it was not.
         try:
-            _check_id(args.id)
+            _check_id(given_id)
         except FindingError as e:
             print(f"ERROR  {e}", file=sys.stderr)
             return 2
@@ -3237,7 +3293,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             args.root,
             auditor=args.auditor or "",
             severity=args.severity or "",
-            exclude_baseline=args.exclude_baseline,
+            include_baseline=args.include_baseline,
         )
         # Imported here, not at module scope and not at parser-build time. This
         # module is the store's read/write core — `mcp_server` imports it as a
@@ -3262,15 +3318,29 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         return 0
 
     if args.cmd == "list":
+        baselined: list[str] = []
         rows = gather_findings(
             args.root,
             auditor=args.auditor or "",
             status=args.status or "",
             severity=args.severity or "",
-            exclude_baseline=args.exclude_baseline,
+            include_baseline=args.include_baseline,
+            baselined=baselined,
         )
+
+        def show(r: dict) -> None:
+            # A column of its own, ahead of the title: a title could imitate a mark beside it.
+            mark = f"{'baselined' if 'baselined' in r else '-':9} " if args.include_baseline else ""
+            print(f"{r['id']:24} {r['status']:8} {r['severity'] or '-':9} {mark}{r['title']}")
+
         for r in rows:
-            print(f"{r['id']:24} {r['status']:8} {r['severity'] or '-':9} {r['title']}")
+            if r["status"] == "open":
+                show(r)
+        if baselined:
+            print(baselined_line(len(baselined), args.include_baseline, "--include-baseline"))
+        for r in rows:
+            if r["status"] != "open":
+                show(r)
         return 0
 
     if args.cmd == "show":
@@ -3319,6 +3389,23 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 print(f"ERROR  {e}", file=sys.stderr)
                 return 1
             print("baseline cleared" if cleared else "no baseline to clear")
+            if cleared:
+                write_index(args.root)
+            return 0
+        if args.remove is not None:
+            try:
+                removed = remove_from_baseline(args.root, args.remove)
+            except FindingError as e:
+                print(f"ERROR  {e}", file=sys.stderr)
+                return 1
+            if not removed:
+                print(
+                    f"ERROR  {args.remove} is not in {baseline_path(args.root)}; nothing changed",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"{baseline_path(args.root)}: {args.remove} is no longer baselined")
+            write_index(args.root)
             return 0
         if baseline_path(args.root).exists() and not args.force:
             print(
@@ -3330,6 +3417,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         open_ids = sorted(fm.get("id", path.stem) for path, fm, _ in iter_open(args.root))
         out = write_baseline(args.root, open_ids, _today())
         print(f"{out}: baselined {len(open_ids)} open finding(s)")
+        write_index(args.root)
         return 0
 
     if args.cmd == "migrate":

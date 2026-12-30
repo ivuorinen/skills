@@ -1384,20 +1384,251 @@ def test_baseline_write_read_roundtrip_and_clear(tmp_path):
     assert findings.clear_baseline(tmp_path) is False
 
 
-def test_cli_baseline_then_list_excludes_baselined_but_shows_new(tmp_path, capsys):
-    """release-gate ratchet: a pre-existing finding is baselined away, a NEW one is not."""
-    old = _new(tmp_path)
-    assert findings.main(["baseline", "--root", str(tmp_path)]) == 0
-    capsys.readouterr()
+def _baselined_and_new(root, capsys):
+    """The ids of a finding that is in the baseline and of one filed after it."""
+    old = _new(root)
+    assert findings.main(["baseline", "--root", str(root)]) == 0
     # a genuinely new finding filed after the baseline gets a new content-hash id
-    new = _new(tmp_path, auditor="docs", title="Stale README", area="README.md", category="docs")
-    assert (
-        findings.main(["list", "--root", str(tmp_path), "--status", "open", "--exclude-baseline"])
-        == 0
+    new = _new(root, auditor="docs", title="Stale README", area="README.md", category="docs")
+    capsys.readouterr()
+    return old.stem, new.stem
+
+
+def _list(root, capsys, *args):
+    """What `list` prints on stdout, by line, once it has succeeded in silence on stderr."""
+    assert findings.main(["list", "--root", str(root), *args]) == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    return out.splitlines()
+
+
+def test_cli_list_hides_a_baselined_finding_and_counts_it(tmp_path, capsys):
+    """release-gate ratchet: a pre-existing finding is baselined away, a NEW one is not."""
+    _old, new = _baselined_and_new(tmp_path, capsys)
+    assert _list(tmp_path, capsys, "--status", "open") == [
+        f"{new:24} open     high      Stale README",
+        "1 baselined finding(s) not shown (--include-baseline lists them)",
+    ]
+
+
+def test_cli_list_marks_a_baselined_finding_when_asked_for_it(tmp_path, capsys):
+    old, new = _baselined_and_new(tmp_path, capsys)
+    assert _list(tmp_path, capsys, "--status", "open", "--include-baseline") == [
+        f"{new:24} open     high      -         Stale README",
+        f"{old:24} open     high      baselined Token compared with ==",
+        "1 baselined finding(s); each one listed is marked",
+    ]
+
+
+def test_cli_list_mark_is_not_one_a_title_can_imitate(tmp_path, capsys):
+    """The mark waives a finding, so it has a column of its own ahead of the title."""
+    _new(tmp_path, title="baselined [baselined]")
+    (row,) = _list(tmp_path, capsys, "--include-baseline")
+    assert row.split()[3] == "-"
+    (plain,) = findings.gather_findings(tmp_path, include_baseline=True)
+    assert "baselined" not in plain
+
+
+def test_cli_list_without_a_baseline_prints_the_rows_alone(tmp_path, capsys):
+    path = _new(tmp_path)
+    row = f"{path.stem:24} open     high      Token compared with =="
+    assert _list(tmp_path, capsys) == [row]
+    findings.write_baseline(tmp_path, [], "2026-07-10")
+    assert _list(tmp_path, capsys) == [row]
+
+
+def test_cli_list_count_follows_the_filters(tmp_path, capsys):
+    _baselined_and_new(tmp_path, capsys)
+    count = "1 baselined finding(s) not shown (--include-baseline lists them)"
+    assert _list(tmp_path, capsys, "--auditor", "security") == [count]
+    assert _list(tmp_path, capsys, "--severity", "high")[-1] == count
+    assert _list(tmp_path, capsys, "--severity", "low") == []
+    assert count not in _list(tmp_path, capsys, "--auditor", "docs")
+
+
+def test_cli_list_shows_a_fixed_finding_whose_id_is_still_in_the_baseline(tmp_path, capsys):
+    """The baseline waives open debt. Paid down, a finding is history and stays listed."""
+    old, new = _baselined_and_new(tmp_path, capsys)
+    other = _new(tmp_path, title="Another", area="src/b.py").stem
+    findings.write_baseline(tmp_path, [old, other], "2026-07-10")
+    findings.resolve_finding(tmp_path, old, "fixed", "done", date="2026-07-11")
+    fixed = f"{old:24} fixed    high      "
+    title = "Token compared with =="
+    assert _list(tmp_path, capsys, "--status", "fixed") == [fixed + title]
+    assert _list(tmp_path, capsys, "--status", "fixed", "--include-baseline") == [
+        f"{fixed}-         {title}"
+    ]
+    # The count stands right after the open findings, ahead of the resolved ones.
+    assert _list(tmp_path, capsys) == [
+        f"{new:24} open     high      Stale README",
+        "1 baselined finding(s) not shown (--include-baseline lists them)",
+        fixed + title,
+    ]
+
+
+def test_gather_findings_limits_what_is_left_after_the_baseline(tmp_path, capsys):
+    old, new = _baselined_and_new(tmp_path, capsys)
+    findings.write_baseline(tmp_path, [new], "2026-07-10")  # `docs` is listed ahead of `security`
+    seen: list[str] = []
+    (row,) = findings.gather_findings(tmp_path, limit=1, baselined=seen)
+    assert (row["id"], seen) == (old, [new])
+
+
+def test_cli_list_hides_nothing_over_a_damaged_baseline(tmp_path, capsys):
+    old, new = _baselined_and_new(tmp_path, capsys)
+    findings.baseline_path(tmp_path).write_text("{not json", encoding="utf-8")
+    assert findings.main(["list", "--root", str(tmp_path)]) == 0
+    out, err = capsys.readouterr()
+    assert [line.split()[0] for line in out.splitlines()] == [new, old]
+    assert err.count("unreadable baseline") == 1
+
+
+def test_cli_export_hides_a_baselined_finding_unless_asked_for_it(tmp_path, capsys):
+    old, new = _baselined_and_new(tmp_path, capsys)
+    export = ["export", "--root", str(tmp_path), "--format", "json"]
+    assert findings.main(export) == 0
+    assert [r["id"] for r in json.loads(capsys.readouterr().out)["findings"]] == [new]
+    assert findings.main([*export, "--include-baseline"]) == 0
+    rows = json.loads(capsys.readouterr().out)["findings"]
+    assert [(r["id"], r.get("baselined")) for r in rows] == [(new, None), (old, True)]
+
+
+@pytest.mark.parametrize("command", [["list"], ["export", "--format", "json"]])
+def test_cli_refuses_the_flag_that_the_default_replaced(tmp_path, capsys, command):
+    with pytest.raises(SystemExit) as exit_info:
+        findings.main([*command, "--root", str(tmp_path), "--exclude-baseline"])
+    assert exit_info.value.code == 2
+    assert "--exclude-baseline" in capsys.readouterr().err
+
+
+def test_the_index_marks_a_baselined_finding(tmp_path, capsys):
+    """INDEX.md lists all open findings, so it says which of them the gate waives."""
+    old, new = _baselined_and_new(tmp_path, capsys)
+    lines = {
+        fid: next(
+            line for line in findings.build_index(tmp_path).splitlines() if f"[{fid}]" in line
+        )
+        for fid in (old, new)
+    }
+    assert lines[old].endswith(" · unverified · baselined")
+    assert lines[new].endswith(" · unverified")
+
+
+def test_cli_baseline_rewrites_the_index_whenever_it_changes_a_mark(tmp_path):
+    """A stale committed index fails `index-check`, so no `baseline` call may leave one."""
+    root = ["--root", str(tmp_path)]
+    index = tmp_path / "INDEX.md"
+    _new(tmp_path)
+    unmarked = findings.build_index(tmp_path)
+    assert findings.main(["baseline", *root]) == 0
+    assert index.read_text(encoding="utf-8").count("· baselined\n") == 1
+    _new(tmp_path, title="Second", area="src/b.py")
+    assert findings.main(["baseline", *root, "--force"]) == 0
+    assert index.read_text(encoding="utf-8").count("· baselined\n") == 2
+    findings.resolve_finding(
+        tmp_path, findings.finding_id("security", "src/b.py", "Second"), "invalid", "no"
     )
-    out = capsys.readouterr().out
-    assert new.stem in out  # new finding blocks the gate
-    assert old.stem not in out  # baselined finding is waived
+    assert findings.main(["baseline", *root, "--clear"]) == 0
+    text = index.read_text(encoding="utf-8")
+    assert "baselined" not in text
+    assert text.split("## Open findings")[1] == unmarked.split("## Open findings")[1]
+
+
+def test_cli_baseline_remove_stops_waiving_one_finding(tmp_path, capsys):
+    kept, removed = _new(tmp_path).stem, _new(tmp_path, title="Second", area="src/b.py").stem
+    findings.write_baseline(tmp_path, [kept, removed], "2026-07-10")
+    remove = ["baseline", "--root", str(tmp_path), "--remove"]
+    assert findings.main([*remove, removed]) == 0
+    assert "no longer baselined" in capsys.readouterr().out
+    assert json.loads(findings.baseline_path(tmp_path).read_text(encoding="utf-8")) == {
+        "created": "2026-07-10",
+        "ids": [kept],
+    }
+    assert _list(tmp_path, capsys) == [
+        f"{removed:24} open     high      Second",
+        "1 baselined finding(s) not shown (--include-baseline lists them)",
+    ]
+    index = (tmp_path / "INDEX.md").read_text(encoding="utf-8")
+    assert index == findings.build_index(tmp_path) and index.count("· baselined\n") == 1
+
+    # A fixed finding's id can go too, and the last one leaves a baseline that accepts nothing.
+    findings.resolve_finding(tmp_path, kept, "fixed", "done")
+    assert findings.main([*remove, kept]) == 0
+    assert findings.read_baseline(tmp_path) == set()
+    capsys.readouterr()
+    assert findings.main(["baseline", "--root", str(tmp_path)]) == 1
+    assert "already exists" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text", [None, "{not json", '{"ids": ["docs-00000000"]}'])
+def test_cli_baseline_remove_refuses_an_id_it_does_not_find(tmp_path, capsys, text):
+    store = tmp_path / "store"
+    baseline = findings.baseline_path(store)
+    if text is not None:
+        store.mkdir()
+        baseline.write_text(text, encoding="utf-8")
+    fid = "security-7e8ff7c9"
+    assert findings.main(["baseline", "--root", str(store), "--remove", fid]) == 1
+    assert f"{fid} is not in {baseline}" in capsys.readouterr().err
+    if text is None:
+        assert not store.exists()
+    else:
+        assert baseline.read_text(encoding="utf-8") == text
+
+
+def test_cli_baseline_remove_refuses_a_linked_baseline(tmp_path, capsys):
+    fid = _new(tmp_path / "store").stem
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"ids": [fid]}), encoding="utf-8")
+    findings.baseline_path(tmp_path / "store").symlink_to(outside)
+    assert findings.main(["baseline", "--root", str(tmp_path / "store"), "--remove", fid]) == 1
+    assert "symlink" in capsys.readouterr().err
+    assert json.loads(outside.read_text(encoding="utf-8")) == {"ids": [fid]}
+
+
+@pytest.mark.parametrize("extra", [["--clear"], ["--force"]])
+def test_cli_baseline_remove_goes_with_no_other_option(tmp_path, capsys, extra):
+    fid = _new(tmp_path).stem
+    findings.write_baseline(tmp_path, [fid], "2026-07-10")
+    with pytest.raises(SystemExit) as exit_info:
+        findings.main(["baseline", "--root", str(tmp_path), "--remove", fid, *extra])
+    assert exit_info.value.code == 2
+    assert "--remove cannot be combined" in capsys.readouterr().err
+    assert findings.read_baseline(tmp_path) == {fid}
+
+
+def test_cli_baseline_remove_answers_a_malformed_id_as_a_usage_error(tmp_path, capsys):
+    assert findings.main(["baseline", "--root", str(tmp_path), "--remove", "../x"]) == 2
+    assert "malformed finding id" in capsys.readouterr().err
+
+
+def test_reopening_a_finding_takes_it_out_of_the_baseline(tmp_path, capsys):
+    """A regression comes back under the id it had, which the gate would still waive."""
+    old, other = _new(tmp_path).stem, _new(tmp_path, title="Second", area="src/b.py").stem
+    findings.write_baseline(tmp_path, [old, other], "2026-07-10")
+    findings.resolve_finding(tmp_path, old, "fixed", "done")
+    _new(tmp_path, force=True)
+    assert findings.read_baseline(tmp_path) == {other}
+    assert _list(tmp_path, capsys, "--status", "open")[0].startswith(old)
+
+    # One that never closed is the same accepted debt, whatever is rewritten in it.
+    _new(tmp_path, title="Second", area="src/b.py", severity="low", force=True)
+    assert findings.read_baseline(tmp_path) == {other}
+
+
+def test_reopening_a_finding_leaves_a_damaged_baseline_as_it_is(tmp_path):
+    fid = _new(tmp_path).stem
+    findings.resolve_finding(tmp_path, fid, "fixed", "done")
+    baseline = findings.baseline_path(tmp_path)
+    baseline.write_text(f'["{fid}"', encoding="utf-8")
+    assert _new(tmp_path, force=True).exists()
+    assert baseline.read_text(encoding="utf-8") == f'["{fid}"'
+
+
+def test_cli_baseline_clear_with_nothing_to_clear_creates_no_store(tmp_path):
+    store = tmp_path / "store"
+    assert findings.main(["baseline", "--root", str(store), "--clear"]) == 0
+    assert not store.exists()
 
 
 def test_read_baseline_survives_malformed_file(tmp_path):

@@ -789,7 +789,9 @@ _LIST_STATUSES = findings.STATUSES
 # ── findings read tools (project-scoped) ─────────────────────────────────────
 @tool(
     "np_list_findings",
-    "List findings (open files + resolved ledger), filtered and capped.",
+    "List findings (open files + resolved ledger), filtered and capped. Open findings in "
+    "the release-gate baseline are left out and counted below the list; "
+    "`include_baseline` lists them too, each with `baselined: true`.",
     {
         "type": "object",
         "properties": {
@@ -797,9 +799,7 @@ _LIST_STATUSES = findings.STATUSES
             "auditor": {"type": "string"},
             "severity": {"type": "string", "enum": list(findings.SEVERITIES)},
             "status": {"type": "string", "enum": list(_LIST_STATUSES)},
-            # The baseline-aware listing `release-gate` runs on. Without it that
-            # gate had no tool that could express its waiver and was CLI-only.
-            "exclude_baseline": {"type": "boolean"},
+            "include_baseline": {"type": "boolean"},
             # `minimum: 1`: a limit of 0 or below sliced a non-empty store to
             # `[]` and reported it as a success — an empty result from a bad
             # argument, read as a clean store (audit-547836b3).
@@ -812,16 +812,24 @@ _LIST_STATUSES = findings.STATUSES
 def _list_findings(args: dict) -> str:
     # Shared listing primitive with the CLI `list` command — see
     # findings.gather_findings — so the two interfaces cannot drift on filtering.
+    baselined: list[str] = []
+    # A real bool by the time it is read here — `_validate` rejected "false".
+    shown = args.get("include_baseline", False)
     rows = findings.gather_findings(
         _store(args),
         auditor=args.get("auditor") or "",
         status=args.get("status") or "",
         severity=args.get("severity") or "",
-        # A real bool by the time it gets here — `_validate` rejected "false".
-        exclude_baseline=args.get("exclude_baseline", False),
+        include_baseline=shown,
         limit=args.get("limit"),
+        baselined=baselined,
     )
-    return _fenced(_compact(rows))
+    listing = _fenced(_compact(rows))
+    if not baselined:
+        return listing
+    # Below the envelope: this server counted them, and the rows stay one JSON array.
+    line = findings.baselined_line(len(baselined), shown, "include_baseline: true")
+    return f"{listing}\n{line}"
 
 
 @tool(

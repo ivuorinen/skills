@@ -50,8 +50,9 @@ If no artifacts exist at all, run `/nitpicker arch-profile` first — it is the 
    - Find every root instruction file in the project (root + any subdirectory), per the Harness scope table.
    - If no rules directory exists, or every one found is empty, record this as a finding and continue.
    - Collect every available artifact from the Prerequisite Artifacts table
-     (`np_list_findings` with `auditor: <name>`, else
-     `python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" list --auditor <name>`, for store-backed artifacts).
+     (`np_list_findings` with `auditor: <name>` and `include_baseline: true`, else
+     `python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" list --auditor <name> --include-baseline`,
+     for store-backed artifacts).
    - Claude Code only: read `.claude/settings.json`, `.claude/settings.local.json`
      and `~/.claude/settings.json` for `claudeMdExcludes` patterns. Any rule file
      whose absolute path matches an exclusion glob is flagged Advisory: "Rule

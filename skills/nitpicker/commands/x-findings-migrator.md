@@ -52,7 +52,8 @@ agent — that decision rule holds even when the working tree is clean.
      np_validate_store, else python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" validate
      Compare each v1 file's Summary counts (Total/Open/Fixed/Invalid)
      against the migrated per-file count the tool printed and the store
-     (np_list_findings, else python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" list). Any mismatch: report it, do
+     (np_list_findings with include_baseline: true, else
+     python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" list --include-baseline). Any mismatch: report it, do
      not delete anything. Each `NOTE … skipped section` line on stderr names
      a section whose content was not migrated: list it in the run summary.
 5. Ask separately: "Remove the migrated v1 files? (y/n)" — deletion is its
