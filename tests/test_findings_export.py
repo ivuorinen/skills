@@ -175,7 +175,25 @@ def test_sarif_drops_an_empty_auditor_from_tags():
     assert rule["name"] == "nitpicker"
 
 
+def test_sarif_suppresses_a_baselined_result_and_says_the_others_are_not():
+    """SARIF 3.27.23: every result of a run carries `suppressions`, or none does."""
+    rows = [_row(), _row(id="b", baselined=True)]
+    results = json.loads(fx.to_sarif(rows))["runs"][0]["results"]
+    assert [r["suppressions"] for r in results] == [
+        [],
+        [{"kind": "external", "status": "accepted"}],
+    ]
+    (plain,) = json.loads(fx.to_sarif([_row()]))["runs"][0]["results"]
+    assert "suppressions" not in plain
+
+
 # ── JSON ─────────────────────────────────────────────────────────────────────
+
+
+def test_json_carries_the_baseline_mark_and_counts_the_finding_as_open():
+    data = json.loads(fx.to_json([_row(), _row(id="b", baselined=True)]))
+    assert [r.get("baselined") for r in data["findings"]] == [None, True]
+    assert data["summary"]["open"] == 2
 
 
 def test_json_summary_counts_only_open_findings_by_severity():
@@ -203,6 +221,18 @@ def test_junit_fails_on_open_and_passes_on_resolved():
     assert tree.get("failures") == "1"
     cases = tree.findall(".//testcase")
     assert len(cases[0].findall("failure")) + len(cases[1].findall("failure")) == 1
+
+
+def test_junit_skips_a_baselined_finding():
+    """Accepted debt stays in the panel and fails nothing, as it does in the release gate."""
+    tree = ET.fromstring(fx.to_junit([_row(), _row(id="b", baselined=True)]))
+    assert (tree.get("tests"), tree.get("failures")) == ("2", "1")
+    (suite,) = tree.findall("testsuite")
+    assert (suite.get("tests"), suite.get("failures"), suite.get("skipped")) == ("2", "1", "1")
+    plain, baselined = suite.findall("testcase")
+    assert [child.tag for child in plain] == ["failure"]
+    assert [(child.tag, child.get("message")) for child in baselined] == [("skipped", "baselined")]
+    assert "skipped" not in fx.to_junit([_row()])
 
 
 def test_junit_groups_one_suite_per_auditor():

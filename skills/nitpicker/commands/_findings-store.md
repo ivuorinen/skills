@@ -14,6 +14,11 @@ finding appends a record to the append-only `docs/audit/findings/resolved.jsonl`
 ledger and deletes the open file, so the tree never accumulates resolved files
 and PR review stays readable.
 
+`docs/audit/findings/baseline.json` holds the ids of the open findings that
+`/nitpicker baseline` accepted. Never edit it by hand, neither to add an id nor to
+take one out: `findings.py baseline` writes it, and `baseline --remove <id>` takes
+out one finding.
+
 ## Two interfaces
 
 Per the tool preference in `_conventions.md`, the MCP tools are the default and
@@ -51,8 +56,8 @@ records "fixed" via the code path it just fixed and is not running.
 | --- | --- | --- |
 | File a finding | `np_new_finding` | `findings.py new` |
 | Resolve a finding | `np_resolve_finding` | `findings.py resolve` |
-| List findings | `np_list_findings` | `findings.py list` |
-| List, waiving baselined ids | `np_list_findings` with `exclude_baseline: true` | `findings.py list --exclude-baseline` |
+| List findings, the baselined ones only counted | `np_list_findings` | `findings.py list` |
+| List the baselined ones too, each marked | `np_list_findings` with `include_baseline: true` | `findings.py list --include-baseline` |
 | Show one finding | `np_show_finding` | `findings.py show` |
 | Validate the store | `np_validate_store` | `findings.py validate` |
 | Render `INDEX.md` content (does **not** write) | `np_findings_index` | — |
@@ -135,16 +140,20 @@ repeatable `--ref path:START-END` (`refs`) adds an anchor, fingerprinted like
 
 ## Index refresh
 
-`INDEX.md` is refreshed for you when findings are filed or resolved through
-`np_new_finding` / `np_resolve_finding` / the CLI — each writes the index
-itself. Refresh it explicitly (`np_write_index`, else `findings.py index`)
-only after changing the store some other way (a hand-edited or repaired
-finding file). `np_findings_index` renders the content and does not write, so
-it never refreshes anything.
+`INDEX.md` is refreshed for you when findings are filed, resolved or baselined
+through `np_new_finding` / `np_resolve_finding` / the CLI — each writes the index
+itself. It lists every open finding and marks the baselined ones. Refresh it
+explicitly (`np_write_index`, else `findings.py index`) only after changing the
+store some other way (a hand-edited or repaired finding file).
+`np_findings_index` renders the content and does not write, so it never
+refreshes anything.
 
 ## Export
 
 `findings.py export` generates an interchange format from the store; the
 markdown files stay canonical. `sarif` for a code-scanning interface, `json`
 for another agent framework, `junit` for CI reporting. Export writes to stdout
-and never mutates the store, so it is safe to run at any point.
+and never mutates the store, so it is safe to run at any point. Baselined
+findings are left out unless `--include-baseline` is given; they are then
+suppressed results in `sarif`, skipped tests in `junit`, and rows with
+`baselined: true` in `json`.

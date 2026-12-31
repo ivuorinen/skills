@@ -81,9 +81,11 @@ Evidence, never by the stale line number — and assign exactly one:
 
 ## Process
 
-1. **List every open finding** (`status: open`; all auditors — narrow by
-   `auditor` or area only if the extra instructions scope it). Copy the list
-   into the task tracker, one entry per finding.
+1. **List every open finding** (`status: open` with `include_baseline: true`, CLI:
+   `--status open --include-baseline`; all auditors — narrow by `auditor` or area
+   only if the extra instructions scope it). The plain listing leaves baselined
+   findings out, and they are open findings like the rest. Copy the list into the
+   task tracker, one entry per finding.
 2. **Screen out the unmoved ones first.** A finding's anchors are its
    `location` and every `refs` entry: each records where evidence was read, and
    a fingerprint of the source there when one could be taken. Re-check every

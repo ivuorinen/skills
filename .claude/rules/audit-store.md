@@ -30,7 +30,14 @@ than keeping a second list here. `python3 skills/nitpicker/scripts/findings.py
 
 IDs are content-hashed rather than hand-assigned. `new --force` re-opens a
 resolved finding under the id it already had, dropping its ledger record; that
-is the one route by which an id in the ledger comes back.
+is the one route by which an id in the ledger comes back. It takes the id out of
+the baseline too, or the gate would waive the regression.
+
+`baseline.json` holds the ids the release gate waives, and only `findings.py` writes
+it: `baseline`, `baseline --remove <id>` and the re-open above. A listing leaves
+those findings out and counts them, `--include-baseline` marks them, and `INDEX.md`
+always lists and marks them. Only an *open* finding is baselined: the id of a
+fixed one can stay in the file, and must not hide it from the history.
 
 `migrate` converts 1.x `docs/audit/*-findings.md` documents. `migrate-resolved`
 folds a legacy `<auditor>/resolved/*.md` tree into the ledger.
@@ -40,6 +47,8 @@ for another system. The Static Analysis Results Interchange Format (SARIF) —
 what a code-scanning UI ingests — omits resolved findings, since an alert on a
 fixed defect is indistinguishable from a live one. JUnit maps open to failure
 and resolved to pass, so a CI panel shows unfixed findings beside failing tests.
+With `--include-baseline`, a baselined finding is a suppressed SARIF result and a
+skipped JUnit test.
 
 `new --location path:START-END` records where the evidence was read — START (the
 first cited line) and END (the last) — plus a fingerprint of that source.
@@ -67,7 +76,8 @@ hypotheses included, which the store never sees.
 Partly gated. The PostToolUse hook `validate-audit-findings-hook.py` validates
 edited open findings and the ledger and regenerates the index;
 `findings.py validate` runs in pre-commit and as `mise run audit-consistency`, and
-`mise run index-check` fails an index that regeneration would change. A hand edit
+`mise run index-check` fails an index that regeneration would change, which
+includes one whose baseline marks no longer match `baseline.json`. A hand edit
 that leaves the store valid and the index current passes all of them, so the
 no-hand-edit rule in `AGENTS.md` stays agent discipline. The run ledger's
 checks run inside `ledger.py`, on every append and over every stored line it

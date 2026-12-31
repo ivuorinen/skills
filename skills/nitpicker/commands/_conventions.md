@@ -260,7 +260,8 @@ Run protocol:
    v2 store** — copying v1 findings in by hand is migration and needs the
    same consent. The user decides *when* migration happens; the agent
    never does.
-1. At run start: load `_findings-store`, then list this command's open findings
+1. At run start: load `_findings-store`, then list this command's open findings,
+   baselined ones included (`include_baseline: true`, CLI: `--include-baseline`),
    and re-validate each against the current code — resolve as `fixed` (issue
    gone) or `invalid` (finding was wrong, say why), leave truly open ones open.
 2. File each finding once it has been through `_verification`, as it is

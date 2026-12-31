@@ -18,6 +18,9 @@ Three formats, each for one consumer:
             are passes — which makes a CI run's finding count visible in the
             same panel as its test count.
 
+A row with `baselined` is debt the release gate waives. Each format marks it the way
+its consumer reads: suppressed in SARIF, skipped in JUnit, the row's own key in JSON.
+
 Separate from `findings.py` so the store's read/write primitives stay one
 concern and the renderers another; `findings.py export` is the entry point and
 imports this.
@@ -181,6 +184,12 @@ def to_sarif(rows: list[dict], project: str = "") -> str:
     that is gone, and a consumer has no way to tell it apart from a live one.
     """
     live = [r for r in rows if r["status"] == "open"]
+    results = [_sarif_result(r, project) for r in live]
+    if any("baselined" in r for r in live):
+        # SARIF 3.27.23: every result of a run carries `suppressions`, or none does.
+        accepted = {"kind": "external", "status": "accepted"}
+        for row, result in zip(live, results, strict=True):
+            result["suppressions"] = [accepted] if "baselined" in row else []
     return json.dumps(
         {
             "version": "2.1.0",
@@ -194,7 +203,7 @@ def to_sarif(rows: list[dict], project: str = "") -> str:
                             "rules": [_sarif_rule(r) for r in live],
                         }
                     },
-                    "results": [_sarif_result(r, project) for r in live],
+                    "results": results,
                 }
             ],
         },
@@ -246,15 +255,26 @@ def _xml_safe(text: str) -> str:
     )
 
 
+def _fails(row: dict) -> bool:
+    """Whether a finding fails its testcase: it is open, and not in the baseline."""
+    return row["status"] == "open" and "baselined" not in row
+
+
 def _junit_case(row: dict) -> str:
-    """One testcase: open findings fail, resolved findings pass.
+    """One testcase: open findings fail, baselined ones are skipped, resolved ones pass.
 
     The mapping is the point. A CI panel then shows an unfixed Critical beside
     the failing tests rather than in a report nobody opens.
     """
     name = quoteattr(_xml_safe(f"{row['id']} {row['title']}"))
     classname = quoteattr(_xml_safe(f"nitpicker.{row['auditor'] or 'unknown'}"))
-    if row["status"] != "open":
+    if "baselined" in row:
+        return (
+            f"    <testcase classname={classname} name={name}>\n"
+            f'      <skipped message="baselined" />\n'
+            f"    </testcase>"
+        )
+    if not _fails(row):
         return f"    <testcase classname={classname} name={name} />"
     message = quoteattr(_xml_safe(f"{row['severity']}: {row['title']}"))
     kind = quoteattr(_xml_safe(row["severity"] or "unknown"))
@@ -273,14 +293,16 @@ def to_junit(rows: list[dict]) -> str:
         by_auditor.setdefault(row["auditor"] or "unknown", []).append(row)
     suites = []
     for auditor, group in sorted(by_auditor.items()):
-        failures = sum(1 for r in group if r["status"] == "open")
+        counts = f'tests="{len(group)}" failures="{sum(1 for r in group if _fails(r))}"'
+        skipped = sum(1 for r in group if "baselined" in r)
+        if skipped:
+            counts += f' skipped="{skipped}"'
         cases = "\n".join(_junit_case(r) for r in group)
         suites.append(
-            f'  <testsuite name={quoteattr(_xml_safe(auditor))} tests="{len(group)}" '
-            f'failures="{failures}">\n{cases}\n  </testsuite>'
+            f"  <testsuite name={quoteattr(_xml_safe(auditor))} {counts}>\n{cases}\n  </testsuite>"
         )
     total = len(rows)
-    failed = sum(1 for r in rows if r["status"] == "open")
+    failed = sum(1 for r in rows if _fails(r))
     body = "\n".join(suites)
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'

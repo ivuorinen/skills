@@ -738,12 +738,14 @@ def _owns_store(root: Path) -> bool:
     """True when `root` holds this tool's ledger or an INDEX.md this tool wrote.
 
     Ceiling: the signature is text anyone can copy into a file, so this tells a
-    store from a stray `INDEX.md`, not from a deliberate forgery.
+    store from a stray `INDEX.md`, not from a deliberate forgery. A linked INDEX.md
+    is not read, as this tool never writes one.
     """
     if (root / "resolved.jsonl").exists():
         return True
+    index = root / "INDEX.md"
     try:
-        return _INDEX_SIGNATURE in (root / "INDEX.md").read_text(encoding="utf-8")
+        return not index.is_symlink() and _INDEX_SIGNATURE in index.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
 
@@ -1266,8 +1268,16 @@ def read_baseline(root: Path, errors: list[str] | None = None) -> set[str]:
     an empty one unless it is reported: the operator sees every waived finding
     resurface as new, re-runs `baseline` to re-accept them, and overwrites the
     damaged file — erasing the record of what was originally waived. Report it.
+
+    One reached through a symlink is reported and waives nothing either
+    (security-3fbe26a3): every listing reads this file, and a committed link to a
+    device that never ends would hang it.
     """
     p = baseline_path(root)
+    link = _symlink_in_store(root, p)
+    if link is not None:
+        _note(errors, f"{link}: {_SYMLINK_REFUSED}")
+        return set()
     if not p.exists():
         return set()
     try:
@@ -1309,6 +1319,32 @@ def clear_baseline(root: Path) -> bool:
     with store_lock(root):
         p.unlink(missing_ok=True)
     return True
+
+
+def _drop_from_baseline(root: Path, fid: str) -> bool:
+    """Take `fid` out of the baseline, or return False when it is not in there.
+
+    The caller holds the store lock, which cannot be taken twice. A damaged baseline
+    holds no id, so it stays as it is for whoever repairs it.
+    """
+    p = baseline_path(root)
+    if fid not in read_baseline(root):
+        return False
+    data = json.loads(p.read_text(encoding="utf-8"))
+    data["ids"] = [i for i in data["ids"] if str(i) != fid]
+    _atomic_write(p, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    return True
+
+
+def remove_from_baseline(root: Path, fid: str) -> bool:
+    """Stop waiving one finding, or return False when the baseline does not have it.
+
+    Like `clear_baseline`, it creates no store where there is nothing to remove.
+    """
+    if not baseline_path(root).exists():
+        return False
+    with store_lock(root):
+        return _drop_from_baseline(root, fid)
 
 
 # ── review-hygiene: keep the store out of PR review noise ─────────────────────
@@ -1397,7 +1433,7 @@ def is_store_gitignored(root: Path) -> bool:
     the repository's own .gitignore only and ignores negations, so a rule in a
     parent directory, a global excludes file, or `.git/info/exclude` is missed.
     A false "not ignored" costs a missing warning where a false positive would
-    cost a wrong one on every run.
+    cost a wrong one on every run. A linked .gitignore is not read, as in git.
     """
     repo = find_repo_root(root)
     if repo is None:
@@ -1430,7 +1466,7 @@ def is_store_gitignored(root: Path) -> bool:
     if done is not None and done.returncode in (0, 1):
         return done.returncode == 0
     gi = repo / ".gitignore"
-    if not gi.exists():
+    if gi.is_symlink() or not gi.exists():
         return False
     try:
         lines = gi.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1446,7 +1482,11 @@ def is_store_gitignored(root: Path) -> bool:
 
 
 def store_gitattributes_present(root: Path) -> bool:
+    """True when the store has the .gitattributes this tool writes. A linked one does not
+    count: git reads none through a link, and the link can lead anywhere."""
     ga = root / _STORE_GITATTRIBUTES
+    if _symlink_in_store(root, ga) is not None:
+        return False
     try:
         return ga.exists() and _GITATTR_MARK in ga.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -1466,6 +1506,7 @@ def ensure_store_gitattributes(root: Path, body: str = _STORE_GITATTRIBUTES_BODY
     try:
         root.mkdir(parents=True, exist_ok=True)
         gitignore = root / ".gitignore"
+        _refuse_symlink(root, gitignore)
         managed = (".lock", "*.tmp")
         existing = gitignore.read_text(encoding="utf-8").splitlines() if gitignore.exists() else []
         missing = [pat for pat in managed if pat not in existing]
@@ -1488,7 +1529,7 @@ def ensure_store_gitattributes(root: Path, body: str = _STORE_GITATTRIBUTES_BODY
         # must not fail the finding that was actually being filed — the
         # .gitignore and .gitattributes entries are a convenience for review,
         # not a correctness requirement of the store. FindingError is a
-        # committed symlink `_atomic_write` refused to write through
+        # committed symlink refused before it is read or written through
         # (security-3fbe26a3); skipping leaves its target untouched. A .gitignore
         # that is not UTF-8 cannot be added to without changing what it holds.
         pass
@@ -2003,6 +2044,9 @@ def new_finding(
                     "ledger line(s) would block the required ledger rewrite:\n"
                     + "\n".join(ledger_errors)
                 )
+            # The debt that was accepted is paid: what comes back is a regression, under
+            # an id the gate would still waive. First, so a crash leaves the gate stricter.
+            _drop_from_baseline(root, fid)
         path.parent.mkdir(parents=True, exist_ok=True)
         # Durable before the ledger rewrite below drops the record, so a crash
         # cannot lose a re-opened finding from both halves (reliability-ce1b17bb).
@@ -2431,6 +2475,7 @@ def build_index(root: Path) -> str:
         # the account's home path into a committed file. Ceiling: outside any
         # repository `_store_rel` falls back to the default store path.
         store = _store_rel(root)
+        accepted = read_baseline(root)
         for _rank, fid, fm, title, path in sorted(open_findings, key=lambda x: (x[0], x[1])):
             rel = f"{store}/{path.relative_to(root).as_posix()}"
             # `—` for a finding filed before verification was recorded.
@@ -2438,6 +2483,7 @@ def build_index(root: Path) -> str:
             lines.append(
                 f"- **{fm.get('severity', '?')}** [{fid}] {_md_text(title)} — "
                 f"`{fm.get('area', '?')}` ({rel}) · {_md_text(verification)}"
+                f"{' · baselined' if fid in accepted else ''}"
             )
     else:
         lines.append("(none)")
@@ -2482,7 +2528,8 @@ def migrate_resolved(root: Path, dry_run: bool = False) -> tuple[int, int]:  # n
     (migrations-0078af5d). The ledger is append-only and this deletes its
     sources, so a record `validate` rejects — a legacy `sec_001` id — used to
     leave a store the pre-commit hook blocks, recoverable only by hand-editing
-    the ledger. It aborts instead, naming every rejection.
+    the ledger. It aborts instead, naming every rejection. So does a symlink among
+    them, whose target would go into the ledger (security-3fbe26a3).
 
     The dry-run plan is printed after the store lock is released, so a reader
     that stops draining stdout cannot hold every writer out (reliability-244ecb0f).
@@ -2495,6 +2542,7 @@ def migrate_resolved(root: Path, dry_run: bool = False) -> tuple[int, int]:  # n
         deletable: list[Path] = []
 
         for path in files:
+            _refuse_symlink(root, path)
             try:
                 fm, title, body = parse_finding(path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError) as e:
@@ -2842,6 +2890,7 @@ def migrate_v1(src: Path, root: Path, dry_run: bool = False) -> int:  # noqa: C9
                 path, content = item[2], item[3]
                 if fid in existing_resolved:
                     raise FindingError(f"duplicate id {fid} while migrating {src.name}")
+                _refuse_symlink(root, path)
                 if path.exists():
                     if path.read_text(encoding="utf-8") == content:
                         continue  # already migrated identically — re-running is a no-op
@@ -2898,20 +2947,34 @@ def migrate_v1(src: Path, root: Path, dry_run: bool = False) -> int:  # noqa: C9
     return len(to_write_files) + len(to_append)
 
 
+def baselined_line(count: int, shown: bool, option: str) -> str:
+    """What a listing says of its baselined findings; `option` is how its reader asks for them."""
+    if shown:
+        return f"{count} baselined finding(s); each one listed is marked"
+    return f"{count} baselined finding(s) not shown ({option} lists them)"
+
+
 def gather_findings(
     root: Path,
     *,
     auditor: str = "",
     status: str = "",
     severity: str = "",
-    exclude_baseline: bool = False,
+    include_baseline: bool = False,
     limit: int | None = None,
+    baselined: list[str] | None = None,
 ) -> list[dict]:
     """Open findings + resolved ledger as normalized rows, filtered.
 
     The single listing primitive behind both the CLI ``list`` command and the MCP
     ``np_list_findings`` tool, so the two cannot drift on which filters exist or
     how they behave.
+
+    An open finding in the release-gate baseline is left out, or with
+    `include_baseline` is a row with a true `baselined`, a key no other row has. A
+    resolved one is history rather than waived debt, so it is listed whether or not
+    its id is still in the baseline. `baselined` takes the ids of the baselined
+    findings that match the filters, for a caller that says how many there are.
 
     Read paths take no store lock. During a concurrent ``resolve``'s brief
     append-then-unlink window a finding can appear as both an open file and a
@@ -2921,10 +2984,12 @@ def gather_findings(
     """
     rows: list[dict] = []
     if status in ("", "open"):
+        accepted = read_baseline(root)
         for path, fm, title in iter_open(root):
+            fid = fm.get("id", path.stem)
             rows.append(
                 {
-                    "id": fm.get("id", path.stem),
+                    "id": fid,
                     "status": "open",
                     "auditor": fm.get("auditor", ""),
                     "severity": fm.get("severity", ""),
@@ -2939,6 +3004,7 @@ def gather_findings(
                     # "" for a finding filed before the key existed, never a guess.
                     "verification": fm.get("verification", ""),
                     "title": title,
+                    **({"baselined": True} if fid in accepted else {}),
                 }
             )
     if status in ("", "fixed", "invalid"):
@@ -2964,16 +3030,33 @@ def gather_findings(
                     "title": rec.get("title", ""),
                 }
             )
-    if auditor:
-        rows = [r for r in rows if r["auditor"] == auditor]
-    if severity:
-        rows = [r for r in rows if r["severity"] == severity]
-    if exclude_baseline:
-        baselined = read_baseline(root)
-        rows = [r for r in rows if r["id"] not in baselined]
+    rows = [r for r in rows if auditor in ("", r["auditor"]) and severity in ("", r["severity"])]
+    if baselined is not None:
+        baselined.extend(r["id"] for r in rows if "baselined" in r)
+    if not include_baseline:
+        rows = [r for r in rows if "baselined" not in r]
     if limit is not None:
         rows = rows[: max(0, int(limit))]
     return rows
+
+
+def _index_after(root: Path) -> int:
+    """Write the index after a change to the store: the exit code of the command that made it.
+
+    The change is on the disk by then. A traceback hides that, and a caller who repeats the
+    command changes the store twice or is refused.
+    """
+    try:
+        write_index(root)
+    except (FindingError, OSError) as e:
+        print(
+            f"ERROR  {e}\n"
+            "The change is stored, so do not repeat it. INDEX.md is out of date: repair the "
+            f"cause above, then run `findings.py index --root {root}`.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:  # noqa: C901
@@ -3028,7 +3111,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         "--force",
         action="store_true",
         help="overwrite an existing open finding, which keeps its date and any key added by "
-        "hand, or re-open a resolved one (removes its resolved.jsonl record)",
+        "hand, or re-open a resolved one (removes its resolved.jsonl record) and take it "
+        "out of the baseline",
     )
     over.add_argument(
         "--if-sha256",
@@ -3070,9 +3154,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         "--severity", default=None, choices=SEVERITIES, help="only findings of this severity"
     )
     p_list.add_argument(
-        "--exclude-baseline",
+        "--include-baseline",
         action="store_true",
-        help="omit findings whose id is in the release-gate baseline",
+        help="also give the open findings in the release-gate baseline, each marked "
+        "(default: left out)",
     )
 
     p_exp = sub.add_parser("export", help="render the store as SARIF, JSON or JUnit XML")
@@ -3091,9 +3176,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         "--severity", default=None, choices=SEVERITIES, help="only findings of this severity"
     )
     p_exp.add_argument(
-        "--exclude-baseline",
+        "--include-baseline",
         action="store_true",
-        help="omit findings whose id is in the release-gate baseline",
+        help="also give the open findings in the release-gate baseline, each marked "
+        "(default: left out)",
     )
 
     p_rc = sub.add_parser("recheck", help="re-fingerprint every open finding's recorded location")
@@ -3121,6 +3207,9 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     p_base.add_argument(
         "--force", action="store_true", help="overwrite an existing baseline (review the diff)"
     )
+    p_base.add_argument(
+        "--remove", metavar="ID", help="take one finding out of the baseline; the others stay"
+    )
 
     # --dry-run on both: these are the only bulk store rewrites, and one of them
     # deletes its sources, so the first run must not also be the only run.
@@ -3139,12 +3228,16 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
 
     args = parser.parse_args(argv)
 
-    if args.cmd in ("show", "resolve"):
+    if args.cmd == "baseline" and args.remove is not None and (args.clear or args.force):
+        p_base.error("--remove cannot be combined with --clear or --force")
+
+    given_id = args.id if args.cmd in ("show", "resolve") else getattr(args, "remove", None)
+    if given_id is not None:
         # contract-c3333311: a malformed id is a wrong invocation, which the
         # docstring's exit contract answers with 2 — retrying with corrected
         # arguments is the right move, and exit 1 told the caller it was not.
         try:
-            _check_id(args.id)
+            _check_id(given_id)
         except FindingError as e:
             print(f"ERROR  {e}", file=sys.stderr)
             return 2
@@ -3194,12 +3287,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         # too, or the documented way to close a finding leaves a red build. After the
         # path: the finding is filed, whatever becomes of the index.
         print(path)
-        write_index(args.root)
+        code = _index_after(args.root)
         for line in overlapping_open_findings(
             args.root, args.auditor, args.area, path, args.location
         ):
             print(line, file=sys.stderr)
-        return 0
+        return code
 
     if args.cmd == "resolve":
         try:
@@ -3216,8 +3309,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             print(f"ERROR  {e}", file=sys.stderr)
             return 1
         print(path)
-        write_index(args.root)
-        return 0
+        return _index_after(args.root)
 
     if args.cmd == "recheck":
         rows = recheck_locations(args.root)
@@ -3237,7 +3329,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             args.root,
             auditor=args.auditor or "",
             severity=args.severity or "",
-            exclude_baseline=args.exclude_baseline,
+            include_baseline=args.include_baseline,
         )
         # Imported here, not at module scope and not at parser-build time. This
         # module is the store's read/write core — `mcp_server` imports it as a
@@ -3262,15 +3354,29 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         return 0
 
     if args.cmd == "list":
+        baselined: list[str] = []
         rows = gather_findings(
             args.root,
             auditor=args.auditor or "",
             status=args.status or "",
             severity=args.severity or "",
-            exclude_baseline=args.exclude_baseline,
+            include_baseline=args.include_baseline,
+            baselined=baselined,
         )
+
+        def show(r: dict) -> None:
+            # A column of its own, ahead of the title: a title could imitate a mark beside it.
+            mark = f"{'baselined' if 'baselined' in r else '-':9} " if args.include_baseline else ""
+            print(f"{r['id']:24} {r['status']:8} {r['severity'] or '-':9} {mark}{r['title']}")
+
         for r in rows:
-            print(f"{r['id']:24} {r['status']:8} {r['severity'] or '-':9} {r['title']}")
+            if r["status"] == "open":
+                show(r)
+        if baselined:
+            print(baselined_line(len(baselined), args.include_baseline, "--include-baseline"))
+        for r in rows:
+            if r["status"] != "open":
+                show(r)
         return 0
 
     if args.cmd == "show":
@@ -3319,7 +3425,21 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 print(f"ERROR  {e}", file=sys.stderr)
                 return 1
             print("baseline cleared" if cleared else "no baseline to clear")
-            return 0
+            return _index_after(args.root) if cleared else 0
+        if args.remove is not None:
+            try:
+                removed = remove_from_baseline(args.root, args.remove)
+            except FindingError as e:
+                print(f"ERROR  {e}", file=sys.stderr)
+                return 1
+            if not removed:
+                print(
+                    f"ERROR  {args.remove} is not in {baseline_path(args.root)}; nothing changed",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"{baseline_path(args.root)}: {args.remove} is no longer baselined")
+            return _index_after(args.root)
         if baseline_path(args.root).exists() and not args.force:
             print(
                 f"ERROR  {baseline_path(args.root)} already exists; re-baselining can absorb "
@@ -3328,9 +3448,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             )
             return 1
         open_ids = sorted(fm.get("id", path.stem) for path, fm, _ in iter_open(args.root))
-        out = write_baseline(args.root, open_ids, _today())
+        try:
+            out = write_baseline(args.root, open_ids, _today())
+        except FindingError as e:
+            print(f"ERROR  {e}", file=sys.stderr)
+            return 1
         print(f"{out}: baselined {len(open_ids)} open finding(s)")
-        return 0
+        return _index_after(args.root)
 
     if args.cmd == "migrate":
         total = 0
@@ -3345,9 +3469,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         if args.dry_run:
             print(f"dry run: would migrate {total} finding(s) in total")
             return 0
-        write_index(args.root)
         print(f"total: {total}")
-        return 0
+        return _index_after(args.root)
 
     if args.cmd == "migrate-resolved":
         try:
@@ -3358,12 +3481,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         if args.dry_run:
             print(f"dry run: would migrate {appended} finding(s), remove {total} file(s)")
             return 0
-        write_index(args.root)
         print(
             f"migrated {appended} resolved finding(s) into {ledger_path(args.root)} "
             f"({total} file(s) removed)"
         )
-        return 0
+        return _index_after(args.root)
 
     return 2  # pragma: no cover
 

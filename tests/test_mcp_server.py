@@ -963,26 +963,35 @@ def test_list_findings_open_and_filter(tmp_path):
     assert json.loads(_unfence(empty)) == []
 
 
-def test_list_findings_can_waive_baselined_ids(tmp_path):
-    """The baseline-aware listing `release-gate` gates on.
-
-    Without `exclude_baseline` the tool could not express the waiver, so that
-    command had to drop to the CLI for its one and only store read.
-    """
+@pytest.mark.parametrize("args", [{}, {"include_baseline": False}, {"status": "open", "limit": 5}])
+def test_list_findings_leaves_out_and_counts_baselined_findings(tmp_path, args):
+    """The listing `release-gate` gates on: an empty one says what it does not show."""
     store = _seed(tmp_path)
     f = _load_findings()
-    f.write_baseline(
-        store, [r["id"] for r in f.gather_findings(store, status="open")], "2026-01-01"
+    f.write_baseline(store, [r["id"] for r in f.gather_findings(store)], "2026-01-01")
+    result = _call(_load(), "np_list_findings", {"project_dir": str(tmp_path), **args})
+    assert result["isError"] is False
+    assert json.loads(_unfence(result)) == []
+    assert result["content"][0]["text"].endswith(
+        "\n1 baselined finding(s) not shown (include_baseline: true lists them)"
     )
+
+
+def test_list_findings_marks_baselined_findings_when_asked_for_them(tmp_path):
+    store = _seed(tmp_path)
+    f = _load_findings()
+    (listed,) = f.gather_findings(store)
     mod = _load()
-    unwaived = _call(mod, "np_list_findings", {"project_dir": str(tmp_path), "status": "open"})
-    assert len(json.loads(_unfence(unwaived))) == 1
-    waived = _call(
-        mod,
-        "np_list_findings",
-        {"project_dir": str(tmp_path), "status": "open", "exclude_baseline": True},
+    args = {"project_dir": str(tmp_path), "include_baseline": True}
+    without = _call(mod, "np_list_findings", args)
+    assert json.loads(_unfence(without)) == [listed]
+    assert "baselined" not in without["content"][0]["text"]
+    f.write_baseline(store, [listed["id"]], "2026-01-01")
+    result = _call(mod, "np_list_findings", args)
+    assert json.loads(_unfence(result)) == [{**listed, "baselined": True}]
+    assert result["content"][0]["text"].endswith(
+        "\n1 baselined finding(s); each one listed is marked"
     )
-    assert json.loads(_unfence(waived)) == []
 
 
 @pytest.mark.parametrize(
@@ -990,7 +999,8 @@ def test_list_findings_can_waive_baselined_ids(tmp_path):
     [
         ({"severity": "extreme"}, "severity must be one of"),
         ({"status": "resolved"}, "status must be one of"),
-        ({"exclude_baseline": "false"}, "exclude_baseline must be a boolean"),
+        ({"include_baseline": "false"}, "include_baseline must be a boolean"),
+        ({"exclude_baseline": True}, "unknown parameter(s): exclude_baseline"),
         ({"limit": "5"}, "limit must be an integer"),
         ({"limit": True}, "limit must be an integer"),
     ],
@@ -999,33 +1009,18 @@ def test_list_findings_rejects_wrongly_typed_filters(tmp_path, args, expected):
     """Each of these fails silently if coerced instead of checked.
 
     The inputSchema is advisory — this server does not validate against it — so a
-    wrong value arrives at the handler. `bool("false")` is True, which would waive
-    every baselined finding and let `release-gate` pass on the debt it exists to
-    fail on; `int(True)` is 1, silently capping the listing at one row; and an
-    out-of-vocab severity or status matches zero rows, which reads as "no
-    findings" rather than "you typed it wrong".
+    wrong value arrives at the handler. `bool("false")` is True, which would list
+    the waived debt a caller asked to leave out; `exclude_baseline` is the parameter
+    `include_baseline` replaced, and ignoring it would hide that from its callers;
+    `int(True)` is 1, silently capping the listing at one row; and an out-of-vocab
+    severity or status matches zero rows, which reads as "no findings" rather than
+    "you typed it wrong".
     """
     _seed(tmp_path)
     mod = _load()
     result = _call(mod, "np_list_findings", {"project_dir": str(tmp_path), **args})
     assert result["isError"] is True
     assert expected in result["content"][0]["text"]
-
-
-def test_list_findings_accepts_a_boolean_false_without_waiving(tmp_path):
-    """`exclude_baseline: false` is a valid explicit choice, not a rejected value."""
-    store = _seed(tmp_path)
-    f = _load_findings()
-    open_ids = [r["id"] for r in f.gather_findings(store, status="open")]
-    f.write_baseline(store, open_ids, "2026-01-01")
-    mod = _load()
-    result = _call(
-        mod,
-        "np_list_findings",
-        {"project_dir": str(tmp_path), "status": "open", "exclude_baseline": False, "limit": 5},
-    )
-    assert result["isError"] is False
-    assert len(json.loads(_unfence(result))) == 1
 
 
 def test_findings_index_and_validate(tmp_path):
@@ -2090,7 +2085,7 @@ def test_pr_tools_advertise_every_platform_in_their_schema():
     [
         # A truthy string narrowed the pack to changed files while the caller
         # asked for the whole repository — the same silent misreading
-        # `exclude_baseline: "false"` was closed for, reopened one tool over.
+        # `include_baseline: "false"` was closed for, reopened one tool over.
         (
             "np_context_pack",
             {"mode": "inventory", "changed_only": "false"},

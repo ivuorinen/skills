@@ -153,6 +153,7 @@ on a counter, and PR review is never buried under resolved-finding files:
 docs/audit/findings/
   INDEX.md                      # generated summary — never hand-edited
   resolved.jsonl                # append-only ledger of fixed/invalid findings
+  baseline.json                 # accepted finding ids — never hand-edited
   .gitattributes                # marks the store linguist-generated (self-written)
   <auditor>/open/<id>.md        # one open finding per file
 ```
@@ -173,6 +174,11 @@ python3 skills/nitpicker/scripts/findings.py export --format sarif > nitpicker.s
 interface, `json` for another agent, `junit` for a CI reporter, which maps open
 findings to failures so they show beside failing tests. The markdown stays
 canonical.
+
+`list` and `export` leave out the findings that `/nitpicker baseline` accepted, and
+`list` says how many there are. `--include-baseline` gives them too, each marked:
+`export` suppresses them in `sarif` and skips them in `junit`.
+`findings.py baseline --remove <id>` takes one finding out of the baseline.
 
 A finding filed with `--location src/auth.py:73-106` also records a fingerprint
 of the source there. `recheck` re-computes every one in a single pass, so
