@@ -15,9 +15,10 @@ Release readiness checks, CI gates, "can we ship", "run the release gate".
    Findings accepted by `/nitpicker baseline` are waived: they stay open, but
    the list leaves them out and the line below it counts them. If
    docs/audit/findings/baseline.json exists and there is no such line, check
-   that the file parses. When it does not, nothing was waived: report "baseline
-   unreadable — no findings waived" and gate on the list as it is; never
-   silently skip it.
+   that it is not a symlink, without reading through one, and then that it
+   parses and has an `ids` list. If all hold, no open finding is baselined: the
+   count is 0. If not, nothing was waived: report "baseline unreadable — no
+   findings waived" and gate on the list as it is; never silently skip it.
 2. Threshold: High, unless the extra instructions name another severity
    (e.g. "/nitpicker release-gate medium").
 3. Any open finding at or above the threshold → report each (id, severity,
