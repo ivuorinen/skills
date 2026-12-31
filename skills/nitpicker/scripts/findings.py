@@ -738,12 +738,14 @@ def _owns_store(root: Path) -> bool:
     """True when `root` holds this tool's ledger or an INDEX.md this tool wrote.
 
     Ceiling: the signature is text anyone can copy into a file, so this tells a
-    store from a stray `INDEX.md`, not from a deliberate forgery.
+    store from a stray `INDEX.md`, not from a deliberate forgery. A linked INDEX.md
+    is not read, as this tool never writes one.
     """
     if (root / "resolved.jsonl").exists():
         return True
+    index = root / "INDEX.md"
     try:
-        return _INDEX_SIGNATURE in (root / "INDEX.md").read_text(encoding="utf-8")
+        return not index.is_symlink() and _INDEX_SIGNATURE in index.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
 
@@ -1266,8 +1268,16 @@ def read_baseline(root: Path, errors: list[str] | None = None) -> set[str]:
     an empty one unless it is reported: the operator sees every waived finding
     resurface as new, re-runs `baseline` to re-accept them, and overwrites the
     damaged file — erasing the record of what was originally waived. Report it.
+
+    One reached through a symlink is reported and waives nothing either
+    (security-3fbe26a3): every listing reads this file, and a committed link to a
+    device that never ends would hang it.
     """
     p = baseline_path(root)
+    link = _symlink_in_store(root, p)
+    if link is not None:
+        _note(errors, f"{link}: {_SYMLINK_REFUSED}")
+        return set()
     if not p.exists():
         return set()
     try:
@@ -1423,7 +1433,7 @@ def is_store_gitignored(root: Path) -> bool:
     the repository's own .gitignore only and ignores negations, so a rule in a
     parent directory, a global excludes file, or `.git/info/exclude` is missed.
     A false "not ignored" costs a missing warning where a false positive would
-    cost a wrong one on every run.
+    cost a wrong one on every run. A linked .gitignore is not read, as in git.
     """
     repo = find_repo_root(root)
     if repo is None:
@@ -1456,7 +1466,7 @@ def is_store_gitignored(root: Path) -> bool:
     if done is not None and done.returncode in (0, 1):
         return done.returncode == 0
     gi = repo / ".gitignore"
-    if not gi.exists():
+    if gi.is_symlink() or not gi.exists():
         return False
     try:
         lines = gi.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1472,7 +1482,11 @@ def is_store_gitignored(root: Path) -> bool:
 
 
 def store_gitattributes_present(root: Path) -> bool:
+    """True when the store has the .gitattributes this tool writes. A linked one does not
+    count: git reads none through a link, and the link can lead anywhere."""
     ga = root / _STORE_GITATTRIBUTES
+    if _symlink_in_store(root, ga) is not None:
+        return False
     try:
         return ga.exists() and _GITATTR_MARK in ga.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -1492,6 +1506,7 @@ def ensure_store_gitattributes(root: Path, body: str = _STORE_GITATTRIBUTES_BODY
     try:
         root.mkdir(parents=True, exist_ok=True)
         gitignore = root / ".gitignore"
+        _refuse_symlink(root, gitignore)
         managed = (".lock", "*.tmp")
         existing = gitignore.read_text(encoding="utf-8").splitlines() if gitignore.exists() else []
         missing = [pat for pat in managed if pat not in existing]
@@ -1514,7 +1529,7 @@ def ensure_store_gitattributes(root: Path, body: str = _STORE_GITATTRIBUTES_BODY
         # must not fail the finding that was actually being filed — the
         # .gitignore and .gitattributes entries are a convenience for review,
         # not a correctness requirement of the store. FindingError is a
-        # committed symlink `_atomic_write` refused to write through
+        # committed symlink refused before it is read or written through
         # (security-3fbe26a3); skipping leaves its target untouched. A .gitignore
         # that is not UTF-8 cannot be added to without changing what it holds.
         pass
@@ -2513,7 +2528,8 @@ def migrate_resolved(root: Path, dry_run: bool = False) -> tuple[int, int]:  # n
     (migrations-0078af5d). The ledger is append-only and this deletes its
     sources, so a record `validate` rejects — a legacy `sec_001` id — used to
     leave a store the pre-commit hook blocks, recoverable only by hand-editing
-    the ledger. It aborts instead, naming every rejection.
+    the ledger. It aborts instead, naming every rejection. So does a symlink among
+    them, whose target would go into the ledger (security-3fbe26a3).
 
     The dry-run plan is printed after the store lock is released, so a reader
     that stops draining stdout cannot hold every writer out (reliability-244ecb0f).
@@ -2526,6 +2542,7 @@ def migrate_resolved(root: Path, dry_run: bool = False) -> tuple[int, int]:  # n
         deletable: list[Path] = []
 
         for path in files:
+            _refuse_symlink(root, path)
             try:
                 fm, title, body = parse_finding(path.read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError) as e:
@@ -2873,6 +2890,7 @@ def migrate_v1(src: Path, root: Path, dry_run: bool = False) -> int:  # noqa: C9
                 path, content = item[2], item[3]
                 if fid in existing_resolved:
                     raise FindingError(f"duplicate id {fid} while migrating {src.name}")
+                _refuse_symlink(root, path)
                 if path.exists():
                     if path.read_text(encoding="utf-8") == content:
                         continue  # already migrated identically — re-running is a no-op

@@ -1576,14 +1576,17 @@ def test_cli_baseline_remove_refuses_an_id_it_does_not_find(tmp_path, capsys, te
         assert baseline.read_text(encoding="utf-8") == text
 
 
-def test_cli_baseline_remove_refuses_a_linked_baseline(tmp_path, capsys):
-    fid = _new(tmp_path / "store").stem
-    outside = tmp_path / "outside.json"
-    outside.write_text(json.dumps({"ids": [fid]}), encoding="utf-8")
-    findings.baseline_path(tmp_path / "store").symlink_to(outside)
-    assert findings.main(["baseline", "--root", str(tmp_path / "store"), "--remove", fid]) == 1
+@pytest.mark.parametrize("linked", ["baseline.json", ".lock"])
+def test_cli_baseline_remove_refuses_a_linked_file(tmp_path, capsys, linked):
+    store = tmp_path / "store"
+    fid = _new(store).stem
+    findings.write_baseline(store, [fid], "2026-07-10")
+    outside = (store / linked).rename(tmp_path / "outside")
+    before = outside.read_text(encoding="utf-8")
+    (store / linked).symlink_to(outside)
+    assert findings.main(["baseline", "--root", str(store), "--remove", fid]) == 1
     assert "symlink" in capsys.readouterr().err
-    assert json.loads(outside.read_text(encoding="utf-8")) == {"ids": [fid]}
+    assert outside.read_text(encoding="utf-8") == before
 
 
 @pytest.mark.parametrize("extra", [["--clear"], ["--force"]])
@@ -3891,6 +3894,81 @@ class TestStoreRefusesSymlinks:
         assert any("symlink" in e for e in errors)
         assert findings._ledger_summary(store) == {}
         assert any("symlink" in e for e in findings.validate_store(store))
+
+    def test_a_symlinked_baseline_waives_nothing(self, tmp_path, capsys):
+        store = tmp_path / "store"
+        fid = _new(store).stem
+        victim = _victim(tmp_path, text=json.dumps({"ids": [fid]}))
+        findings.baseline_path(store).symlink_to(victim)
+        errors: list[str] = []
+        assert findings.read_baseline(store, errors) == set()
+        assert len(errors) == 1 and "symlink" in errors[0]
+        assert findings.main(["list", "--root", str(store)]) == 0
+        out, err = capsys.readouterr()
+        assert fid in out and "not shown" not in out
+        assert "symlink" in err
+        assert "· baselined" not in findings.build_index(store)
+
+    @pytest.mark.parametrize("name", ["baseline.json", "INDEX.md", ".gitignore", ".gitattributes"])
+    def test_no_command_reads_a_store_file_through_a_link(self, tmp_path, monkeypatch, name):
+        """A committed link to a device that never ends would hang the read, or fill the memory."""
+        store = tmp_path / "store"
+        _new(store)
+        (store / name).symlink_to(_victim(tmp_path))
+        read = Path.read_text
+
+        def _not_through_a_link(path, *args, **kwargs):
+            """`Path.read_text`, but a read through a link fails the test instead."""
+            assert not path.is_symlink(), f"read through the link {path}"
+            return read(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", _not_through_a_link)
+        for command in ("list", "validate", "index"):
+            findings.main([command, "--root", str(store)])
+
+    def test_a_symlinked_index_does_not_make_a_project_root_a_store(self, tmp_path):
+        (tmp_path / "Makefile").write_text("", encoding="utf-8")
+        victim = _victim(tmp_path, text=findings._INDEX_SIGNATURE)
+        (tmp_path / "INDEX.md").symlink_to(victim)
+        with pytest.raises(findings.FindingError, match="project root"):
+            findings.write_index(tmp_path)
+
+    def test_a_symlinked_gitignore_of_the_repository_is_not_read(self, tmp_path, monkeypatch):
+        """Git does not follow one either, so without git the answer stays the same."""
+        (tmp_path / ".git").mkdir()
+        (tmp_path / ".gitignore").symlink_to(_victim(tmp_path, text="docs/audit/\n"))
+        store = tmp_path / "docs" / "audit" / "findings"
+        store.mkdir(parents=True)
+
+        def _missing(*_a, **_k):
+            """A machine without git."""
+            raise FileNotFoundError("git")
+
+        monkeypatch.setattr(findings.subprocess, "run", _missing)
+        assert findings.is_store_gitignored(store) is False
+
+    def test_a_symlinked_legacy_resolved_file_is_not_migrated(self, tmp_path):
+        store = tmp_path / "store"
+        path = _legacy_resolved(store, "audit", "N-001")
+        victim = _victim(tmp_path, text=path.read_text(encoding="utf-8"))
+        path.unlink()
+        path.symlink_to(victim)
+        with pytest.raises(findings.FindingError, match="symlink"):
+            findings.migrate_resolved(store)
+        assert path.is_symlink()
+        assert not findings.ledger_path(store).exists()
+
+    def test_a_symlinked_open_finding_is_not_taken_for_a_migrated_one(self, tmp_path):
+        src = tmp_path / "nitpicker-findings.md"
+        src.write_text(V1_DOC, encoding="utf-8")
+        store = tmp_path / "store"
+        findings.migrate_v1(src, store)
+        path = store / "audit" / "open" / "N-090.md"
+        victim = _victim(tmp_path, text=path.read_text(encoding="utf-8"))
+        path.unlink()
+        path.symlink_to(victim)
+        with pytest.raises(findings.FindingError, match="symlink"):
+            findings.migrate_v1(src, store)
 
     def test_a_symlinked_open_finding_is_not_read(self, tmp_path):
         store = tmp_path / "store"
