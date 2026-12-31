@@ -2659,22 +2659,38 @@ def test_cli_mutation_leaves_index_fresh(tmp_path, mutation):
     assert (tmp_path / "INDEX.md").read_text(encoding="utf-8") == after_mutation
 
 
-def test_cli_names_what_it_wrote_before_the_index_can_fail(tmp_path, monkeypatch, capsys):
-    """The change is on the disk by then, and its path is how the caller finds it."""
+@pytest.mark.parametrize(
+    "failure", [OSError(28, "No space left on device"), findings.FindingError("a linked INDEX.md")]
+)
+def test_cli_reports_a_stored_change_whose_index_fails(tmp_path, monkeypatch, capsys, failure):
+    """The change is on the disk by then: a traceback hides it, and the caller repeats it."""
 
-    def full(_root):
-        raise OSError(28, "No space left on device")
+    def _fail(_root):
+        """`write_index` on a store that cannot take the index."""
+        raise failure
 
-    monkeypatch.setattr(findings, "write_index", full)
-    root = ["--root", str(tmp_path)]
+    store = tmp_path / "store"
+    waived, fixed = _new(store).stem, _new(store, title="Second", area="src/b.py").stem
+    _legacy_resolved(store, "audit", "N-001")
+    v1 = tmp_path / "nitpicker-findings.md"
+    v1.write_text(V1_DOC, encoding="utf-8")
+    filed = findings.finding_id("security", "src/c.py", "Third")
     filing = ["--auditor", "security", "--severity", "high", "--category", "security"]
-    with pytest.raises(OSError, match="No space left"):
-        findings.main(["new", *root, *filing, "--area", "src/auth.py", "--body", BODY, "Bad"])
-    path = Path(capsys.readouterr().out.strip())
-    assert path.is_file()
-    with pytest.raises(OSError, match="No space left"):
-        findings.main(["resolve", *root, path.stem, "--status", "fixed", "--notes", "d"])
-    assert capsys.readouterr().out.strip() == str(findings.ledger_path(tmp_path))
+    monkeypatch.setattr(findings, "write_index", _fail)
+    for command, reported in (
+        (["new", *filing, "--area", "src/c.py", "--body", BODY, "Third"], f"{filed}.md"),
+        (["resolve", fixed, "--status", "fixed", "--notes", "d"], "resolved.jsonl"),
+        (["baseline"], "baselined 2 open finding(s)"),
+        (["baseline", "--remove", waived], f"{waived} is no longer baselined"),
+        (["baseline", "--clear"], "baseline cleared"),
+        (["migrate", str(v1)], "total: "),
+        (["migrate-resolved"], "migrated 1 resolved finding(s)"),
+    ):
+        assert findings.main([*command, "--root", str(store)]) == 1, command
+        out, err = capsys.readouterr()
+        assert reported in out, command
+        assert str(failure) in err and f"findings.py index --root {store}" in err, command
+    assert (store / "security" / "open" / f"{filed}.md").is_file()
 
 
 _TOO_DEEP = "[" * 1_000 + "]" * 1_000
@@ -3932,6 +3948,30 @@ class TestStoreRefusesSymlinks:
         (tmp_path / "INDEX.md").symlink_to(victim)
         with pytest.raises(findings.FindingError, match="project root"):
             findings.write_index(tmp_path)
+
+    def test_a_symlinked_index_does_not_hide_a_stored_change(self, tmp_path, capsys):
+        store = tmp_path / "store"
+        fid = _new(store).stem
+        victim = _victim(tmp_path)
+        before = victim.read_text(encoding="utf-8")
+        (store / "INDEX.md").symlink_to(victim)
+        assert findings.main(["baseline", "--root", str(store)]) == 1
+        out, err = capsys.readouterr()
+        assert "baselined 1 open finding(s)" in out
+        assert "symlink" in err and "is stored" in err
+        assert findings.read_baseline(store) == {fid}
+        assert victim.read_text(encoding="utf-8") == before
+
+    def test_a_symlinked_baseline_is_not_replaced(self, tmp_path, capsys):
+        store = tmp_path / "store"
+        _new(store)
+        victim = _victim(tmp_path)
+        before = victim.read_text(encoding="utf-8")
+        findings.baseline_path(store).symlink_to(victim)
+        assert findings.main(["baseline", "--root", str(store), "--force"]) == 1
+        out, err = capsys.readouterr()
+        assert not out and "symlink" in err
+        assert victim.read_text(encoding="utf-8") == before
 
     def test_a_symlinked_gitignore_of_the_repository_is_not_read(self, tmp_path, monkeypatch):
         """Git does not follow one either, so without git the answer stays the same."""

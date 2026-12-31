@@ -3040,6 +3040,25 @@ def gather_findings(
     return rows
 
 
+def _index_after(root: Path) -> int:
+    """Write the index after a change to the store: the exit code of the command that made it.
+
+    The change is on the disk by then. A traceback hides that, and a caller who repeats the
+    command changes the store twice or is refused.
+    """
+    try:
+        write_index(root)
+    except (FindingError, OSError) as e:
+        print(
+            f"ERROR  {e}\n"
+            "The change is stored, so do not repeat it. INDEX.md is out of date: repair the "
+            f"cause above, then run `findings.py index --root {root}`.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:  # noqa: C901
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -3268,12 +3287,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         # too, or the documented way to close a finding leaves a red build. After the
         # path: the finding is filed, whatever becomes of the index.
         print(path)
-        write_index(args.root)
+        code = _index_after(args.root)
         for line in overlapping_open_findings(
             args.root, args.auditor, args.area, path, args.location
         ):
             print(line, file=sys.stderr)
-        return 0
+        return code
 
     if args.cmd == "resolve":
         try:
@@ -3290,8 +3309,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             print(f"ERROR  {e}", file=sys.stderr)
             return 1
         print(path)
-        write_index(args.root)
-        return 0
+        return _index_after(args.root)
 
     if args.cmd == "recheck":
         rows = recheck_locations(args.root)
@@ -3407,9 +3425,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 print(f"ERROR  {e}", file=sys.stderr)
                 return 1
             print("baseline cleared" if cleared else "no baseline to clear")
-            if cleared:
-                write_index(args.root)
-            return 0
+            return _index_after(args.root) if cleared else 0
         if args.remove is not None:
             try:
                 removed = remove_from_baseline(args.root, args.remove)
@@ -3423,8 +3439,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
                 )
                 return 1
             print(f"{baseline_path(args.root)}: {args.remove} is no longer baselined")
-            write_index(args.root)
-            return 0
+            return _index_after(args.root)
         if baseline_path(args.root).exists() and not args.force:
             print(
                 f"ERROR  {baseline_path(args.root)} already exists; re-baselining can absorb "
@@ -3433,10 +3448,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
             )
             return 1
         open_ids = sorted(fm.get("id", path.stem) for path, fm, _ in iter_open(args.root))
-        out = write_baseline(args.root, open_ids, _today())
+        try:
+            out = write_baseline(args.root, open_ids, _today())
+        except FindingError as e:
+            print(f"ERROR  {e}", file=sys.stderr)
+            return 1
         print(f"{out}: baselined {len(open_ids)} open finding(s)")
-        write_index(args.root)
-        return 0
+        return _index_after(args.root)
 
     if args.cmd == "migrate":
         total = 0
@@ -3451,9 +3469,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         if args.dry_run:
             print(f"dry run: would migrate {total} finding(s) in total")
             return 0
-        write_index(args.root)
         print(f"total: {total}")
-        return 0
+        return _index_after(args.root)
 
     if args.cmd == "migrate-resolved":
         try:
@@ -3464,12 +3481,11 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         if args.dry_run:
             print(f"dry run: would migrate {appended} finding(s), remove {total} file(s)")
             return 0
-        write_index(args.root)
         print(
             f"migrated {appended} resolved finding(s) into {ledger_path(args.root)} "
             f"({total} file(s) removed)"
         )
-        return 0
+        return _index_after(args.root)
 
     return 2  # pragma: no cover
 
