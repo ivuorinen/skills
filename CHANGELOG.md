@@ -57,6 +57,24 @@ each new release directly beneath the header above, and these notes stay here.
 > itself is the maintainer's decision, made in the open, and the CI guard
 > prevents a repeat.
 
+## [3.3.0](https://github.com/ivuorinen/skills/compare/ivuorinen-skills-v3.2.0...ivuorinen-skills-v3.3.0) (2027-01-01)
+
+
+### Features
+
+* **context-pack:** report the project's formatters and format with them ([#231](https://github.com/ivuorinen/skills/issues/231)) ([f850270](https://github.com/ivuorinen/skills/commit/f85027070ec10c5f0811a128805738ca749d1210))
+* **ledger:** file a finding with its verdict in one call, and cut the protocol's token use ([#241](https://github.com/ivuorinen/skills/issues/241)) ([cc408c1](https://github.com/ivuorinen/skills/commit/cc408c15ccadc792ba828dad3981eb4aeac5d7ac))
+* **mcp:** persist the task list per git dir and validate open tasks ([#230](https://github.com/ivuorinen/skills/issues/230)) ([b938066](https://github.com/ivuorinen/skills/commit/b938066d817f4bca93f818188f6c8fb4d61a6e31))
+* record verification on findings and keep a per-run ledger ([#232](https://github.com/ivuorinen/skills/issues/232)) ([50957d0](https://github.com/ivuorinen/skills/commit/50957d0299ec46f9939f0ad68c08b87993a23407))
+* verify every candidate through a tiered protocol and the run ledger ([#233](https://github.com/ivuorinen/skills/issues/233)) ([4134c65](https://github.com/ivuorinen/skills/commit/4134c6578bf689458bb08a40011360d819fc68e1))
+
+
+### Bug Fixes
+
+* **deps:** install opengrep 2.1.0 through the github: backend ([#213](https://github.com/ivuorinen/skills/issues/213)) ([a594f4e](https://github.com/ivuorinen/skills/commit/a594f4ecd442ee7a1b4c98bd1655078d2eb6623a))
+* **findings:** leave baselined findings out of listings unless asked ([#243](https://github.com/ivuorinen/skills/issues/243)) ([3950ec3](https://github.com/ivuorinen/skills/commit/3950ec30f788b59eab58d2300bc76205847eb74e))
+* **mcp:** keep a symlink loop from failing a context pack on Python 3.11 and 3.12 ([#235](https://github.com/ivuorinen/skills/issues/235)) ([f0b7398](https://github.com/ivuorinen/skills/commit/f0b73981336f75789debae8aa429acb68b4fe641))
+
 ## [3.2.0](https://github.com/ivuorinen/skills/compare/ivuorinen-skills-v3.1.0...ivuorinen-skills-v3.2.0) (2026-10-27)
 
 
