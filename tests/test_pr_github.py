@@ -663,6 +663,30 @@ class TestOutOfThreadNotes:
         authors = [x["author"] for x in gh._fetch_summary_comments(_TARGET, 1, rest)]
         assert authors == ["coderabbitai", "a-human"]
 
+    @pytest.mark.parametrize(
+        ("user", "expected"),
+        [
+            ({"login": "a-human", "type": "User"}, "@a-human"),
+            # `@coderabbitai[bot]` is not a mention, and CodeRabbit reads `@coderabbitai`.
+            ({"login": "coderabbitai[bot]", "type": "Bot"}, "@coderabbitai"),
+            # A deleted account: no user at all, or GitHub's placeholder.
+            (None, ""),
+            ({"login": "ghost", "type": "User"}, ""),
+            # `@copilot` in a comment makes Copilot push commits, so it is named only.
+            ({"login": "Copilot", "type": "Bot"}, "Copilot"),
+            ({"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}, "Copilot"),
+            ({"login": "copilot-swe-agent[bot]", "type": "Bot"}, "Copilot"),
+            # A record without `type`: the login alone still decides.
+            ({"login": "copilot"}, "Copilot"),
+            # A person whose login only begins that way is a person.
+            ({"login": "copilot-fan", "type": "User"}, "@copilot-fan"),
+        ],
+    )
+    def test_both_out_of_thread_lists_say_how_to_mention_the_author(self, user, expected):
+        rest = MagicMock(return_value=[{"user": user, "body": "please fix"}])
+        assert gh._fetch_review_bodies(_TARGET, 1, rest)[0]["mention"] == expected
+        assert gh._fetch_summary_comments(_TARGET, 1, rest)[0]["mention"] == expected
+
     def test_each_half_survives_the_others_failure(self, capsys):
         # The outside-diff-range comments in review_bodies are what this fetch
         # exists to surface, so they must survive a summary-comment failure.

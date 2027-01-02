@@ -94,6 +94,12 @@ def _author(record: dict[str, Any]) -> str:
     return user.get("nickname") or user.get("display_name") or "unknown"
 
 
+def _mention(record: dict[str, Any]) -> str:
+    """`@{account_id}`, the one form Bitbucket Cloud reads as a mention, braces included."""
+    account_id = (record.get("user") or {}).get("account_id")
+    return f"@{{{account_id}}}" if account_id else ""
+
+
 def _body(record: dict[str, Any]) -> str:
     return ((record.get("content") or {}).get("raw")) or ""
 
@@ -157,12 +163,13 @@ def _split_comments(raw: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str
         if not inline:
             if _body(record).strip():
                 summary.append(
-                    {
-                        "author": _author(record),
-                        "created_at": record.get("created_on", ""),
-                        "updated_at": record.get("updated_on", ""),
-                        "body": _body(record),
-                    }
+                    pr_common.summary_comment(
+                        author=_author(record),
+                        mention=_mention(record),
+                        created_at=record.get("created_on", ""),
+                        updated_at=record.get("updated_on", ""),
+                        body=_body(record),
+                    )
                 )
             continue
 

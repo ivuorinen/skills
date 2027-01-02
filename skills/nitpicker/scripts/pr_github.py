@@ -438,6 +438,21 @@ def fetch_rest(target: pr_common.Target, pr_number: int, rest_list: Callable[[st
     return _group_rest_comments(rest_list(f"repos/{target.path}/pulls/{pr_number}/comments"))
 
 
+def _mention(user: dict[str, Any] | None) -> str:
+    """How a comment addresses this account; see `pr_common.summary_comment`.
+
+    Copilot is named without the `@`: `@copilot` in a comment on a pull request asks
+    it to change the code, and it pushes commits. Its accounts are `Copilot` and bots
+    whose login begins with `copilot`; a person's login can begin that way too.
+    """
+    login = (user or {}).get("login") or ""
+    name = login.removesuffix("[bot]")
+    is_bot = name != login or (user or {}).get("type") == "Bot"
+    if name.lower() == "copilot" or (is_bot and name.lower().startswith("copilot")):
+        return "Copilot"
+    return pr_common.at_mention(name)
+
+
 def _fetch_review_bodies(
     target: pr_common.Target, pr_number: int, rest_list: Callable[[str], list[Any]]
 ) -> list[dict[str, Any]]:
@@ -446,6 +461,7 @@ def _fetch_review_bodies(
     return [
         pr_common.review_body(
             author=(r.get("user") or {}).get("login", "unknown"),
+            mention=_mention(r.get("user")),
             state=r.get("state", ""),
             commit_id=r.get("commit_id") or "",
             submitted_at=r.get("submitted_at", ""),
@@ -472,12 +488,13 @@ def _fetch_summary_comments(
     """
     raw = rest_list(f"repos/{target.path}/issues/{pr_number}/comments")
     return [
-        {
-            "author": (c.get("user") or {}).get("login", "unknown"),
-            "created_at": c.get("created_at", ""),
-            "updated_at": c.get("updated_at", ""),
-            "body": c.get("body", ""),
-        }
+        pr_common.summary_comment(
+            author=(c.get("user") or {}).get("login", "unknown"),
+            mention=_mention(c.get("user")),
+            created_at=c.get("created_at", ""),
+            updated_at=c.get("updated_at", ""),
+            body=c.get("body", ""),
+        )
         for c in raw
         if isinstance(c, dict) and (c.get("body") or "").strip()
     ]

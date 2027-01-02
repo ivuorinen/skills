@@ -128,6 +128,7 @@ class TestSplitComments:
         assert summary == [
             {
                 "author": "reviewer",
+                "mention": "",
                 "created_at": "2024-01-01",
                 "updated_at": "2024-01-02",
                 "body": "please rebase",
@@ -218,6 +219,19 @@ class TestSplitComments:
         raw = [{"id": 1, "content": {"raw": "x"}, "user": None}]
         _threads, summary = bb._split_comments(raw)
         assert summary[0]["author"] == "unknown"
+        assert summary[0]["mention"] == ""
+
+    def test_a_mention_uses_the_account_id(self):
+        """Bitbucket mentions nobody by nickname; the comment text takes `@{account_id}`."""
+        user = {"nickname": "reviewer", "account_id": "557058:0a1b"}
+        _threads, summary = bb._split_comments([_comment(1, user=user)])
+        assert summary[0]["author"] == "reviewer"
+        assert summary[0]["mention"] == "@{557058:0a1b}"
+
+    def test_an_author_without_an_account_id_is_not_mentioned(self):
+        _threads, summary = bb._split_comments([_comment(1)])
+        assert summary[0]["author"] == "reviewer"
+        assert summary[0]["mention"] == ""
 
     def test_reply_whose_parent_is_missing_starts_its_own_thread(self):
         raw = [_comment(9, inline={"path": "f.py", "to": 1}, parent=404)]
