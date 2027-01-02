@@ -57,7 +57,7 @@ that run. The modifiers `inline` (nothing written to disk) and
 | _(none)_ / `audit` | Everything: code, tests, docs, config — the exhaustive review                                          |
 | `review`           | Bugs in a diff or file set — logic errors, edge cases, missing tests                                   |
 | `pr`               | PR defects; outputs copy-paste-ready GitHub review markdown                                            |
-| `cr`               | Unresolved PR review comments — evaluates and implements the valid ones                                |
+| `cr`               | Unresolved PR review comments — implements the valid ones and answers each; never resolves a thread    |
 | `complexity`       | Over-engineering; forces the laziest solution that works                                               |
 | `unwired`          | Implementations never wired in, or left incomplete; wires, merges, or removes with per-finding consent |
 | `dead-code`        | Unreferenced or unreachable code; reachability-proven, public and orphan removals approval-gated       |
@@ -67,7 +67,7 @@ that run. The modifiers `inline` (nothing written to disk) and
 | Command        | What it does                                                                                                                                                                          |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `plan`         | Turns a change request into a plan hardened by the audit lenses; writes a plan doc and stops for explicit approval before any implementation                                          |
-| `execute-plan` | Executes an approved plan task by task, verifying each task as it lands and stopping when blocked instead of guessing; finishes behind a gated commit/push menu. The sequel to `plan` |
+| `execute-plan` | Executes an approved plan task by task, stopping when blocked instead of guessing; complete only when every part is done and checked. Gated commit/push menu. The sequel to `plan`    |
 
 ### Learning
 

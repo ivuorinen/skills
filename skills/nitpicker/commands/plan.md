@@ -19,12 +19,16 @@ This command's deliverable is a **finalized, hardened plan**, never an implement
    - the original request to _plan_ — planning is not building;
    - any prior "build X" or "implement X" instruction that predates the presented plan — an instruction given before the plan existed is superseded by the gate, not carried through it;
    - any approval, blanket "autonomous" consent, or "just do it" given before the plan was presented, whether in an earlier session, an earlier run, or earlier in this same run — re-present the plan and require a fresh reply;
-   - approving or committing the plan document — that is agreement with the plan, not permission to code;
+   - approving or committing the plan document — that is agreement with the plan, not permission to code: mark it accepted, as below, and ask whether to implement it;
    - a sentence that merely contains a word like "go" or "approved" but refers to committing, revising, or anything other than starting implementation.
 
 2. **Change size never relaxes the gate.** If a change is trivial enough that a full plan is overkill, the plan is short — a one-line plan is still presented and still gated. Deciding a change is "too small to plan" is not license to implement it directly.
 
 3. **This overrides autonomous and goal-driven mode.** In auto or goal-driven development the goal of this command IS to produce and gate the plan — reaching a presented, gated plan is goal completion, not a step to rush past. This holds even when the outer goal is worded "implement X" or "ship X": within this command the gate converts that goal into "produce a gated plan and stop until the user approves". "Keep going to achieve the goal" does not license implementation here, exactly as the migration-consent gate in `_conventions.md` overrides autonomous and goal mode: silence, "later", or approval given before this plan was presented never count as the go-ahead.
+
+**Acceptance is recorded before anything else.** When the user accepts the plan, with or without a go-ahead to implement it, the first action is its status line: `Status: ACCEPTED on <YYYY-MM-DD>`. No branch, task list, commit or code comes before it. If the line cannot be written, say so and write no code. With a go-ahead, carry on as `/nitpicker execute-plan` on that file; without one, stop there.
+
+A plan whose goal, scope, tasks or checks are revised after that goes back to `Status: DRAFT` until the user accepts it again.
 
 ## Mindset
 
@@ -68,7 +72,7 @@ Every gap a lens surfaces is resolved **in the plan** — a revised task, an add
 
 ### 4. Finalize
 
-Assemble the plan document. It must carry the restated goal, the ordered task list with per-task verification, the lenses that ran and what each changed, a rollback or abort story, and an **Open questions & accepted risks** section naming every assumption made and every risk knowingly accepted. Unresolved _blocking_ unknowns keep the plan in draft — they never license starting implementation.
+Assemble the plan document. It must carry the restated goal, the ordered task list with per-task verification, the lenses that ran and what each changed, a rollback or abort story, and an **Open questions & accepted risks** section naming every assumption made and every risk knowingly accepted. No task, or part of one, is "optional", "later" or "if time allows": work is in the plan, or it is named under **Scope & constraints** as excluded. A task's check covers every part of its text; where one check cannot, give it more than one. Unresolved _blocking_ unknowns keep the plan in draft — they never license starting implementation.
 
 ### 5. Gate
 
@@ -105,7 +109,9 @@ Status: DRAFT — awaiting approval to implement
 - <assumption or accepted risk, and why it is acceptable>
 ```
 
-With the `inline` modifier, present the same structure in the response instead of writing the file. The gate still applies — `inline` does not weaken it.
+The status line has three states: `Status: DRAFT`, then `Status: ACCEPTED on <date>`, then `Status: IMPLEMENTED on <date>`, which only `/nitpicker execute-plan` sets, once the whole plan is in the tree and checked.
+
+With the `inline` modifier, present the same structure in the response instead of writing the file. The gate still applies — `inline` does not weaken it — and with no file to mark, state the acceptance in the response.
 
 After writing: ask "Commit the plan to git? (y/n)" — never commit silently. Committing the plan is not approval to implement.
 
@@ -114,6 +120,7 @@ After writing: ask "Commit the plan to git? (y/n)" — never commit silently. Co
 - Starting to implement because the plan "looks obviously right" — the gate is unconditional; finalizing the plan is where this command ends.
 - Treating the request to plan, a standing "build X" instruction from before the plan existed, a same-run "just do it", or approval of the plan document as the implementation go-ahead — the go-ahead is a fresh, explicit statement made after the plan is presented.
 - Matching a bare "go" or "approved" out of context — it authorizes implementation only when the sentence unambiguously says to start writing code.
+- Creating the branch, the task list or the first file of an accepted plan that still reads `DRAFT` — the status line comes first.
 - Continuing into implementation in auto or goal-driven mode "to finish the goal" — producing the gated plan IS the goal.
 - Hardening the plan silently, or with hollow "examined, no change" lines that name no subject — each lens entry must name what it examined and what it changed, or record why the lens does not apply; a missing entry keeps the plan in draft.
 - Skipping clarifying questions and burying the guesses as silent assumptions instead of recording them as Open questions.

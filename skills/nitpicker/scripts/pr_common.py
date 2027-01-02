@@ -925,8 +925,17 @@ def review(
     }
 
 
+def at_mention(name: str | None) -> str:
+    """`@name`, or "" where there is nobody to name.
+
+    `ghost` is the account GitHub and GitLab both show for a deleted author. It
+    exists, so mentioning it notifies somebody who wrote nothing.
+    """
+    return f"@{name}" if name and name.lower() != "ghost" else ""
+
+
 def review_body(
-    *, author: str, state: str, commit_id: str, submitted_at: str, body: str
+    *, author: str, mention: str, state: str, commit_id: str, submitted_at: str, body: str
 ) -> dict[str, Any]:
     """One non-empty review body — where a reviewer's outside-diff comments live.
 
@@ -934,13 +943,35 @@ def review_body(
     full SHA the review saw. A provider that shortened it made a review body's
     commit compare unequal to `head_sha` on every poll (contract-12074dd1).
     `state` is the platform's own spelling, unlike `review`'s normalised verdict.
+    `mention` is as in `summary_comment`.
     """
     return {
         "author": author or "unknown",
+        "mention": mention,
         "state": state,
         "commit_id": commit_id,
         "submitted_at": submitted_at,
         "body": body,
+    }
+
+
+def summary_comment(
+    *, author: str, mention: str, created_at: str = "", updated_at: str = "", body: str = ""
+) -> dict[str, Any]:
+    """One PR-level comment.
+
+    `mention` is the text that addresses the author in a reply. A reply outside a
+    thread notifies nobody by itself, and `author` is not always mentionable: GitHub
+    adds `[bot]` to it, and Bitbucket mentions an account id. It comes from the
+    platform's account data, never from a comment's text, and is "" where the
+    platform names no live account. Required, so that no provider can forget it.
+    """
+    return {
+        "author": author or "unknown",
+        "mention": mention,
+        "created_at": created_at or "",
+        "updated_at": updated_at or "",
+        "body": body or "",
     }
 
 

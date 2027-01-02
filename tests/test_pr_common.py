@@ -1141,10 +1141,11 @@ class TestSummaries:
         """One meaning of `commit_id` across `reviews[]` and `review_bodies[]`."""
         sha = "0123456789abcdef0123456789abcdef01234567"
         body = c.review_body(
-            author="", state="COMMENTED", commit_id=sha, submitted_at="t", body="b"
+            author="", mention="", state="COMMENTED", commit_id=sha, submitted_at="t", body="b"
         )
         assert body == {
             "author": "unknown",
+            "mention": "",
             "state": "COMMENTED",
             "commit_id": sha,
             "submitted_at": "t",
@@ -1153,6 +1154,24 @@ class TestSummaries:
         assert (
             body["commit_id"] == c.review(author="a", state="commented", commit_id=sha)["commit_id"]
         )
+
+    def test_a_summary_comment_always_carries_every_key(self):
+        """One builder for the three providers, so a key cannot go missing from one."""
+        assert c.summary_comment(author="", mention="") == {
+            "author": "unknown",
+            "mention": "",
+            "created_at": "",
+            "updated_at": "",
+            "body": "",
+        }
+
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [("reviewer", "@reviewer"), ("", ""), (None, ""), ("ghost", ""), ("Ghost", "")],
+    )
+    def test_a_mention_names_only_an_account_that_exists(self, name, expected):
+        """GitHub and GitLab both put the real account `ghost` in for a deleted one."""
+        assert c.at_mention(name) == expected
 
     def test_a_review_always_carries_every_key(self):
         # Present and empty, never absent: a caller comparing `commit_id` to the

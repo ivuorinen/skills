@@ -232,11 +232,18 @@ class TestSplitDiscussions:
         assert summary == [
             {
                 "author": "reviewer",
+                "mention": "@reviewer",
                 "created_at": "2024-01-01",
                 "updated_at": "2024-01-02",
                 "body": "please rebase",
             }
         ]
+
+    @pytest.mark.parametrize("author", [None, {}, {"username": "ghost"}])
+    def test_a_deleted_author_is_not_mentioned(self, author):
+        discussions = [{"id": "d1", "notes": [{**_note(body="please rebase"), "author": author}]}]
+        _threads, summary = gl._split_discussions(_TARGET, 7, discussions)
+        assert summary[0]["mention"] == ""
 
     def test_resolved_general_thread_is_not_a_summary_comment(self):
         """audit-97ad14c6: an MR-level "Start a thread" discussion is resolvable,

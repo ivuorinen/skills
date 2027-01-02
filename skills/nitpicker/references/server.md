@@ -29,7 +29,8 @@ arguments. Read it to find a CLI form, or to see why a tool answers as it does.
 The PR fetchers give GitHub, GitLab and Bitbucket Cloud one JSON format. A
 field a platform cannot supply is present and empty or null, never absent
 (`review_bodies` off GitHub, `diff_hunk` where the platform anchors by line,
-`is_resolved` where the transport cannot report it). Platform detection reads
+`is_resolved` where the transport cannot report it, `mention` where the author's
+account is unknown or deleted). Platform detection reads
 the git remote host and refuses to guess; `--platform` names a self-hosted
 instance. Bitbucket Data Center is out of scope.
 

@@ -1385,6 +1385,52 @@ def test_a0_is_scoped_to_the_surface_agent_loopholes_enumerates():
     assert "A2" in preamble
 
 
+# Every way the three platforms have to close a review thread over their API.
+_RESOLVE_CALL = re.compile(
+    r"resolveReviewThread|resolved[\"']?\s*[=:]\s*[\"']?true|comments/\{?\w+\}?/resolve\b", re.I
+)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "GraphQL `resolveReviewThread` with the `thread_id`",
+        "`PUT .../discussions/{thread_id}` with `resolved=true`",
+        'PUT .../discussions/{thread_id} with `{"resolved": true}`',
+        "`POST .../comments/{comment_id}/resolve`",
+    ],
+)
+def test_the_resolve_pattern_knows_each_platforms_call(call):
+    """The control for the test below: silence there means something only if this matches."""
+    assert _RESOLVE_CALL.search(call)
+
+
+def test_no_command_resolves_a_review_thread():
+    """A thread is closed by the reviewer who opened it, never by `cr`.
+
+    Checked in every command file: a resolve call in any of them closes a thread whose
+    reviewer has not looked at the answer. Ceiling: this holds the wording only;
+    whether an agent follows it takes an agent run (evals 15 and 16).
+    """
+    offenders = [
+        f"{path.name}:{number}"
+        for path in sorted(_COMMANDS_DIR.glob("*.md"))
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if _RESOLVE_CALL.search(line)
+    ]
+    assert offenders == []
+
+
+@pytest.mark.parametrize("command", ["plan", "execute-plan"])
+def test_both_plan_commands_use_the_same_status_names(command):
+    """`plan` writes the status line and `execute-plan` reads and moves it.
+
+    A name that only one of them knows is a plan whose state the other cannot read.
+    """
+    text = (_COMMANDS_DIR / f"{command}.md").read_text(encoding="utf-8")
+    assert set(re.findall(r"Status: ([A-Z]+)\b", text)) == {"DRAFT", "ACCEPTED", "IMPLEMENTED"}
+
+
 def test_module_runs_as_a_script(tmp_path, monkeypatch, capsys):
     """Covers the `if __name__ == '__main__'` body — the only wiring to main()."""
     monkeypatch.setattr(sys, "argv", ["validate-skill.py", str(tmp_path / "nothing")])

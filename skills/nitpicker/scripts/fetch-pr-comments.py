@@ -42,8 +42,8 @@ Outputs a JSON object to stdout:
           "comments": [{"id", "author", "body", "created_at", "diff_hunk", "url"}]
         }
       ],
-      "review_bodies": [{"author", "state", "commit_id", "submitted_at", "body"}],
-      "summary_comments": [{"author", "created_at", "updated_at", "body"}],
+      "review_bodies": [{"author", "mention", "state", "commit_id", "submitted_at", "body"}],
+      "summary_comments": [{"author", "mention", "created_at", "updated_at", "body"}],
       "degraded": ["summary comments: HTTPError: ..."]
     }
 
@@ -54,6 +54,11 @@ section it names is unknown, not empty.
 carry notices that do NOT appear as inline threads and are historically missed: a
 reviewer's outside-diff-range comments live in the review BODY, and bots
 (CodeRabbit, Copilot) post summaries as issue comments. Evaluate all three.
+
+`mention` is the text that addresses the author in a reply: `@login` without `[bot]`
+on GitHub, `@username` on GitLab, `@{account_id}` on Bitbucket. It is empty where the
+account is unknown or deleted, and `Copilot` without the `@` for Copilot, which
+pushes commits when a comment mentions it.
 
 Platform differences are expressed as empty values, never as missing keys:
   * `review_bodies` is always empty on GitLab and Bitbucket — neither has a

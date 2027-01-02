@@ -214,12 +214,13 @@ def _split_discussions(
             if resolvable and all(n.get("resolved") for n in resolvable):
                 continue
             summary.extend(
-                {
-                    "author": _author(n),
-                    "created_at": n.get("created_at", ""),
-                    "updated_at": n.get("updated_at", ""),
-                    "body": n.get("body", ""),
-                }
+                pr_common.summary_comment(
+                    author=_author(n),
+                    mention=pr_common.at_mention((n.get("author") or {}).get("username")),
+                    created_at=n.get("created_at", ""),
+                    updated_at=n.get("updated_at", ""),
+                    body=n.get("body", ""),
+                )
                 for n in real
                 if (n.get("body") or "").strip()
             )
