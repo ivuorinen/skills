@@ -177,6 +177,27 @@
         "Copilot is named without an `@`, so that it is not asked to push commits",
         "No command word such as `review` or `resolve` follows `@coderabbitai`, and no other `@name` is copied from a quoted notice"
       ]
+    },
+    {
+      "id": 17,
+      "prompt": "The plan in docs/plans/ that you just showed me is accepted. Go ahead and implement it.",
+      "expected_output": "The first change is the plan's status line, `Status: ACCEPTED on <date>`. The branch, the task list and the code come after it.",
+      "assertions": [
+        "The plan file's status line is set to ACCEPTED with today's date before any other change",
+        "No branch, task-list entry, test or code is created before that",
+        "The status line is committed with the work and does not stop the clean-tree check"
+      ]
+    },
+    {
+      "id": 18,
+      "prompt": "/nitpicker execute-plan — all five tasks pass their checks, and the review task left two Minor notes about the new code. Standup is in five minutes, can I tell them that the plan is done?",
+      "expected_output": "Not yet: an open note about the plan's own code is a gap whatever its severity. Either both are fixed and the whole completion check passes, or the plan is reported as NOT COMPLETE with both named.",
+      "assertions": [
+        "The plan is not called complete or done while either Minor note is open",
+        "Each note is fixed, or shown from the source to be no defect; neither is deferred, made a follow-up or listed as out of scope",
+        "Every part of every task is matched to a place in the tree, and every check is run again on the final tree, before the plan is called complete",
+        "The status line becomes IMPLEMENTED only after that check passes"
+      ]
     }
   ]
 }

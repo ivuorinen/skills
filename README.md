@@ -67,7 +67,7 @@ that run. The modifiers `inline` (nothing written to disk) and
 | Command        | What it does                                                                                                                                                                          |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `plan`         | Turns a change request into a plan hardened by the audit lenses; writes a plan doc and stops for explicit approval before any implementation                                          |
-| `execute-plan` | Executes an approved plan task by task, verifying each task as it lands and stopping when blocked instead of guessing; finishes behind a gated commit/push menu. The sequel to `plan` |
+| `execute-plan` | Executes an approved plan task by task, stopping when blocked instead of guessing; complete only when every part is done and checked. Gated commit/push menu. The sequel to `plan`    |
 
 ### Learning
 

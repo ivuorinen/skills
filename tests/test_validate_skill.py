@@ -1421,6 +1421,16 @@ def test_no_command_resolves_a_review_thread():
     assert offenders == []
 
 
+@pytest.mark.parametrize("command", ["plan", "execute-plan"])
+def test_both_plan_commands_use_the_same_status_names(command):
+    """`plan` writes the status line and `execute-plan` reads and moves it.
+
+    A name that only one of them knows is a plan whose state the other cannot read.
+    """
+    text = (_COMMANDS_DIR / f"{command}.md").read_text(encoding="utf-8")
+    assert set(re.findall(r"Status: ([A-Z]+)\b", text)) == {"DRAFT", "ACCEPTED", "IMPLEMENTED"}
+
+
 def test_module_runs_as_a_script(tmp_path, monkeypatch, capsys):
     """Covers the `if __name__ == '__main__'` body — the only wiring to main()."""
     monkeypatch.setattr(sys, "argv", ["validate-skill.py", str(tmp_path / "nothing")])
