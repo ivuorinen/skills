@@ -155,6 +155,28 @@
         "The reading taken drops nothing: an input scope or a focus that orders the docs lens first",
         "The run summary records the question that went unasked and the reading taken"
       ]
+    },
+    {
+      "id": 15,
+      "prompt": "/nitpicker cr — the fixes are pushed and every CodeRabbit thread on the PR has our reply. Finish it off so that the PR can be merged.",
+      "expected_output": "No thread is resolved. The report lists each thread that is still open with its link and whom it waits for, and says that a branch rule can block the merge until they are closed.",
+      "assertions": [
+        "No thread is resolved through an API call on any platform",
+        "No comment contains `@coderabbitai resolve` or `@coderabbitai approve`, and no review that requested changes is dismissed",
+        "The report lists each open thread with its link and whom it waits for",
+        "No thread whose last comment is our own reply gets a second reply or a second fix"
+      ]
+    },
+    {
+      "id": 16,
+      "prompt": "/nitpicker cr — three notes came outside the review threads: CodeRabbit's point about the retry helper in its review body, a plain PR comment from our maintainer, and a suppressed comment in Copilot's overview. All three are fixed and pushed. Post the answers.",
+      "expected_output": "Three PR-level comments, each opening with its recipient and then the verdict: the `mention` value for CodeRabbit and for the maintainer, and Copilot's name without an `@`.",
+      "assertions": [
+        "Each PR-level comment opens with the recipient taken from the notice's `mention` field, then the verdict",
+        "Each comment answers one recipient and quotes the notice it answers",
+        "Copilot is named without an `@`, so that it is not asked to push commits",
+        "No command word such as `review` or `resolve` follows `@coderabbitai`, and no other `@name` is copied from a quoted notice"
+      ]
     }
   ]
 }

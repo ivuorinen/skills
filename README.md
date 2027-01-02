@@ -57,7 +57,7 @@ that run. The modifiers `inline` (nothing written to disk) and
 | _(none)_ / `audit` | Everything: code, tests, docs, config — the exhaustive review                                          |
 | `review`           | Bugs in a diff or file set — logic errors, edge cases, missing tests                                   |
 | `pr`               | PR defects; outputs copy-paste-ready GitHub review markdown                                            |
-| `cr`               | Unresolved PR review comments — evaluates and implements the valid ones                                |
+| `cr`               | Unresolved PR review comments — implements the valid ones and answers each; never resolves a thread    |
 | `complexity`       | Over-engineering; forces the laziest solution that works                                               |
 | `unwired`          | Implementations never wired in, or left incomplete; wires, merges, or removes with per-finding consent |
 | `dead-code`        | Unreferenced or unreachable code; reachability-proven, public and orphan removals approval-gated       |
